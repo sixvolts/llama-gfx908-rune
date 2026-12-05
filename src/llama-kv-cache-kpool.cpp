@@ -230,8 +230,8 @@ static void llama_kv_cache_set_input_kpool_ref(
     float   * dst_bias       = bias ? (float *) bias->data : nullptr;
     float       * dst_pool_bias     = pool_bias->type == GGML_TYPE_F32 ? (float *) pool_bias->data : nullptr;
     ggml_fp16_t * dst_pool_bias_f16 = pool_bias->type == GGML_TYPE_F16 ? (ggml_fp16_t *) pool_bias->data : nullptr;
-    const ggml_fp16_t pb_zero16     = GGML_FP32_TO_FP16(0.0f);
-    const ggml_fp16_t pb_ninf16     = GGML_FP32_TO_FP16(-INFINITY);
+    const ggml_fp16_t pb_zero16     = ggml_fp32_to_fp16(0.0f);
+    const ggml_fp16_t pb_ninf16     = ggml_fp32_to_fp16(-INFINITY);
     char    * dst_sel_mask   = dense ? (char *) sel_mask ->data : nullptr;
     char    * dst_cand_mask  = dense ? (char *) cand_mask->data : nullptr;
     int32_t * dst_tail_cells = dense ? nullptr : (int32_t *) tail_cells->data;
@@ -626,8 +626,8 @@ static void kpool_set_input_stream(const kpool_stream_args & a, const int64_t s)
     char    * cur_cand_mask  = dense ? a.dst_cand_mask + s*(n_padq*n_kv)*mask_ts : nullptr;
     float       * cur_pool_bias     = a.dst_pool_bias     ? a.dst_pool_bias     + s*(n_tps*n_pools) : nullptr;
     ggml_fp16_t * cur_pool_bias_f16 = a.dst_pool_bias_f16 ? a.dst_pool_bias_f16 + s*(n_tps*n_pools) : nullptr;
-    const ggml_fp16_t pb_zero16     = GGML_FP32_TO_FP16(0.0f);
-    const ggml_fp16_t pb_ninf16     = GGML_FP32_TO_FP16(-INFINITY);
+    const ggml_fp16_t pb_zero16     = ggml_fp32_to_fp16(0.0f);
+    const ggml_fp16_t pb_ninf16     = ggml_fp32_to_fp16(-INFINITY);
     int32_t * cur_tail_cells = dense ? nullptr : a.dst_tail_cells + s*(n_tps*n_tail);
     float   * cur_tail_mask  = dense ? nullptr : a.dst_tail_mask  + s*(n_tps*n_tail);
     int32_t * cur_cell_pool  = a.dst_cell_pool ? a.dst_cell_pool + s*n_kv : nullptr;
@@ -1068,8 +1068,8 @@ static bool kpool_set_input_stream_inc(const kpool_stream_args & a, const int64_
 
         const bool full = cnt == (int32_t) r;
 
-        const ggml_fp16_t pb_zero16 = GGML_FP32_TO_FP16(0.0f);
-        const ggml_fp16_t pb_ninf16 = GGML_FP32_TO_FP16(-INFINITY);
+        const ggml_fp16_t pb_zero16 = ggml_fp32_to_fp16(0.0f);
+        const ggml_fp16_t pb_ninf16 = ggml_fp32_to_fp16(-INFINITY);
 
         st.filled[bo]    = cnt;
         st.pool_reps[bo] = full ? pc[r - 1] : 0;
@@ -1085,7 +1085,7 @@ static bool kpool_set_input_stream_inc(const kpool_stream_args & a, const int64_
     int32_t     * cur_pool_cells    = a.dst_pool_cells + s*(r*n_pools);
     float       * cur_pool_bias     = a.dst_pool_bias     ? a.dst_pool_bias     + s*(n_tps*n_pools) : nullptr;
     ggml_fp16_t * cur_pool_bias_f16 = a.dst_pool_bias_f16 ? a.dst_pool_bias_f16 + s*(n_tps*n_pools) : nullptr;
-    const ggml_fp16_t pb_ninf16     = GGML_FP32_TO_FP16(-INFINITY);
+    const ggml_fp16_t pb_ninf16     = ggml_fp32_to_fp16(-INFINITY);
     int32_t * cur_tail_cells = a.dst_tail_cells + s*(n_tps*n_tail);
     float   * cur_tail_mask  = a.dst_tail_mask  + s*(n_tps*n_tail);
     int32_t * cur_pool_reps  = a.dst_pool_reps  + s*n_pools;
@@ -1326,8 +1326,8 @@ static void llama_kv_cache_set_input_kpool_fast(
     float   * dst_bias       = bias ? (float *) bias->data : nullptr;
     float       * dst_pool_bias     = pool_bias->type == GGML_TYPE_F32 ? (float *) pool_bias->data : nullptr;
     ggml_fp16_t * dst_pool_bias_f16 = pool_bias->type == GGML_TYPE_F16 ? (ggml_fp16_t *) pool_bias->data : nullptr;
-    const ggml_fp16_t pb_zero16     = GGML_FP32_TO_FP16(0.0f);
-    const ggml_fp16_t pb_ninf16     = GGML_FP32_TO_FP16(-INFINITY);
+    const ggml_fp16_t pb_zero16     = ggml_fp32_to_fp16(0.0f);
+    const ggml_fp16_t pb_ninf16     = ggml_fp32_to_fp16(-INFINITY);
     char    * dst_sel_mask   = dense ? (char *) sel_mask ->data : nullptr;
     char    * dst_cand_mask  = dense ? (char *) cand_mask->data : nullptr;
     int32_t * dst_tail_cells = dense ? nullptr : (int32_t *) tail_cells->data;

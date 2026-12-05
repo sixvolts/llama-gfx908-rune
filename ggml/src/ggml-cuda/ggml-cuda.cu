@@ -2728,11 +2728,16 @@ static void ggml_cuda_split_timing_flush() {
                 continue;
             }
             float busy = -1.0f, gap = -1.0f;
-            if (cudaEventQuery(en.e) == cudaSuccess) {
+#if defined(GGML_USE_HIP)
+            auto ev_done = [](cudaEvent_t ev) { return hipEventQuery(ev) == hipSuccess; };
+#else
+            auto ev_done = [](cudaEvent_t ev) { return cudaEventQuery(ev) == cudaSuccess; };
+#endif
+            if (ev_done(en.e)) {
                 cudaEventElapsedTime(&busy, en.s, en.e);
                 const int jn = (j + 1) % K;
                 auto & nx = st->ent[d][jn];
-                if (off + 1 < K && nx.used && cudaEventQuery(nx.s) == cudaSuccess) {
+                if (off + 1 < K && nx.used && ev_done(nx.s)) {
                     cudaEventElapsedTime(&gap, en.e, nx.s);
                 }
                 fprintf(st->f, "%lld %d %d %lld %.0f %.0f\n", (long long) en.t_us, d, en.kind, (long long) en.n, busy * 1e3f, gap * 1e3f);
