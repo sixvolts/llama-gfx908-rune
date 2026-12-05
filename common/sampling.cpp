@@ -229,7 +229,7 @@ struct common_sampler {
         llama_sampler_reset(chain);
     }
 
-    void set_logits(struct llama_context * ctx, int idx) {
+    void set_logits(struct llama_context * ctx, int idx, bool allow_prefilter = true) {
         const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
         const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
         const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
@@ -254,8 +254,8 @@ struct common_sampler {
         } else {
             const auto * logits = llama_get_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
-            if (prefilter_topk > 0 && set_logits_prefilter(logits, n_vocab)) {
-                cur_p = { cur.data(), cur.size(), -1, false };
+            if (allow_prefilter && prefilter_topk > 0 && set_logits_prefilter(logits, n_vocab)) {
+                cur_p = { cur.data(), cur.size(), -1, true };
                 return;
             }
             cur.resize(n_vocab);
@@ -546,7 +546,9 @@ struct common_sampler * common_sampler_init(
     // (see common_sampler::set_logits_prefilter; the result is identical to the full path or it falls back)
     {
         static const bool pf_env = !getenv("COMMON_SAMPLER_PREFILTER") || atoi(getenv("COMMON_SAMPLER_PREFILTER")) != 0;
-        bool ok = pf_env && params.mirostat == 0 && !grmr && !rbudget &&
+        // Lazy/post-sample grammars (!grammar_first) do not touch cur_p before the chain: allow prefilter on the fast
+        // path and fall back to full set_logits(..., false) when grammar_first or grammar rejection triggers.
+        bool ok = pf_env && params.mirostat == 0 && !rbudget &&
                   params.top_k > 0 && params.top_k + 1 < common_sampler::PREFILTER_K;
         for (const auto & lb : params.logit_bias) {
             ok = ok && lb.bias == -INFINITY;   // suppression only; positive/finite biases can lift any token
@@ -668,7 +670,7 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
 }
 
 struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
-    return new common_sampler {
+    auto * res = new common_sampler {
         /* .params  = */ gsmpl->params,
         /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
@@ -678,6 +680,9 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur_p   = */ gsmpl->cur_p,
         /* .rng     = */ gsmpl->rng,
     };
+    res->prefilter_topk = gsmpl->prefilter_topk;
+    res->prefilter_skip = gsmpl->prefilter_skip;
+    return res;
 }
 
 void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
@@ -781,7 +786,8 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
-    gsmpl->set_logits(ctx, idx);
+    const bool apply_grmr_first = grammar_first && grammar_should_apply(gsmpl);
+    gsmpl->set_logits(ctx, idx, !apply_grmr_first);
     const int64_t tr2 = ggml_time_us();
 
     // Check if a backend sampler has already sampled a token in which case we
@@ -838,7 +844,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     // resampling:
     // if the token is not valid, sample again, but first apply the grammar sampler and then the sampling chain
-    gsmpl->set_logits(ctx, idx);
+    gsmpl->set_logits(ctx, idx, false);
 
     llama_sampler_apply(rbudget,  &cur_p);
 

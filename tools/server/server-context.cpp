@@ -2042,7 +2042,15 @@ private:
             return n_runs;
         };
 
-        if (ret != nullptr && task.id_slot == -1 && compact && !params_base.kv_unified && prompt_cache &&
+        // With LLAMA_DECODE_GROUPS_BY_SEQ=1 and groups >= n_slots, pure decode splits every stream into its own
+        // 1-sequence ubatch so gaps between busy slots no longer add decode passes: skip blocking prompt_save/load
+        // slot moves (keep free gap-minimizing idle slot selection below). LLAMA_SLOT_COMPACT_MOVE=1 forces moves.
+        static const bool dg_by_seq = getenv("LLAMA_DECODE_GROUPS_BY_SEQ") && atoi(getenv("LLAMA_DECODE_GROUPS_BY_SEQ")) != 0;
+        static const int  dg_n      = getenv("LLAMA_DECODE_GROUPS") ? atoi(getenv("LLAMA_DECODE_GROUPS")) : 0;
+        static const bool force_mv  = getenv("LLAMA_SLOT_COMPACT_MOVE") && atoi(getenv("LLAMA_SLOT_COMPACT_MOVE")) != 0;
+        const bool compact_move     = compact && (force_mv || !(dg_by_seq && dg_n >= (int) slots.size()));
+
+        if (ret != nullptr && task.id_slot == -1 && compact_move && !params_base.kv_unified && prompt_cache &&
             task.type == SERVER_TASK_TYPE_COMPLETION) {
             server_slot * best = nullptr;
             int best_runs = INT_MAX;
@@ -3789,7 +3797,11 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        if (common_speculative_needs_prompt(spec.get())) {
+                            slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        } else {
+                            slot.spec_prompt.clear();
+                        }
 
                         const bool spec_reject = slot.use_spec_rejection();
 
@@ -3884,11 +3896,13 @@ private:
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
 
-        // while other slots are generating (their tokens are already in the batch), cap the prompt tokens added in
-        // this iteration: every generating slot waits for the whole batch, so an 8192-token prefill chunk stalls their
-        // decode for seconds. LLAMA_SERVER_BUSY_PROMPT_CAP=<tokens> (0/unset = off, i.e. up to n_batch as upstream).
+        // while other slots are generating (their tokens are already in the batch), cap the total batch size to
+        // busy_prompt_cap (matching LLAMA_SPEC_PROMPT_CHUNK=2048) so mixed batches fit in a single view instead of
+        // spilling a 3..18-token orphan View 1 right after a full pipeline drain.
         static const int32_t busy_prompt_cap = getenv("LLAMA_SERVER_BUSY_PROMPT_CAP") ? atoi(getenv("LLAMA_SERVER_BUSY_PROMPT_CAP")) : 0;
-        const int32_t n_batch_prompt = (busy_prompt_cap > 0 && batch.size() > 0) ? std::min<int32_t>(n_batch, batch.size() + busy_prompt_cap) : n_batch;
+        const int32_t n_batch_prompt = (busy_prompt_cap > 0 && batch.size() > 0)
+            ? std::min<int32_t>(n_batch, std::max<int32_t>((int32_t) batch.size(), busy_prompt_cap))
+            : n_batch;
 
         // next, batch any pending prompts without exceeding n_batch
         if (params_base.cont_batching || batch.size() == 0) {
@@ -4631,10 +4645,12 @@ private:
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
             const uint64_t seq = llama_nextn_seq(ctx_tgt);
-            spec_push(batch_view, seq);
             if (has_output) {
-                spec_flush();                     // outputs follow: the draft must be caught up before drafting
+                spec_flush();                     // drain any earlier deferred prompt views first
+                spec_run(batch_view, seq);        // run this decode view directly (no spec_copy_view alloc/copy/free)
                 spec_tm(SPEC_TM_PROC1);
+            } else {
+                spec_push(batch_view, seq);
             }
         }
 
@@ -4791,7 +4807,10 @@ private:
 
             // verify and try to accept the draft
             {
-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+                const bool may_use_ckpt_tgt =
+                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+                common_sampler_ptr smpl_save(may_use_ckpt_tgt ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
                 GGML_ASSERT(slot.spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
