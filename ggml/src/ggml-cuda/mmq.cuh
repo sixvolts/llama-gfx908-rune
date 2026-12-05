@@ -982,8 +982,11 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         using XP = mmq_x_prefetch<type, J, fallback>;
         constexpr int NY = GGML_PAD(J * MMQ_TILE_Y_K, nwarps * warp_size) / (nwarps * warp_size);
         const int tid = threadIdx.y*warp_size + threadIdx.x;
-        auto kloop = [&](auto nyc_) {
-            constexpr int NYC = decltype(nyc_)::value;
+        // Pass compile-time J_CAP alongside NYC so vec_dot constant-folds NJ outside the K loop:
+        // collapses NYC x NJ code size 4-6x (fits MI100 32 KB L1I) and eliminates 2 runtime branches/K-iter.
+        auto kloop = [&](auto nyc_, auto j_cap_) {
+            constexpr int NYC   = decltype(nyc_)::value;
+            constexpr int J_CAP = decltype(j_cap_)::value;
             typename XP::regs xr;
             int y0r[NYC];
             int y1r[NYC];
@@ -1020,19 +1023,35 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
                 __builtin_amdgcn_sched_barrier(0); // keep the prefetch loads ahead of the MFMAs
 #endif // GGML_USE_HIP
 
-                vec_dot(tile_x, tile_y,  sum, 0,             j_lim);
-                vec_dot(tile_x, tile_y2, sum, MMQ_TILE_NE_K, j_lim);
+                vec_dot(tile_x, tile_y,  sum, 0,             J_CAP);
+                vec_dot(tile_x, tile_y2, sum, MMQ_TILE_NE_K, J_CAP);
 
                 __syncthreads();
             }
         };
-        const int ny = min(NY, (GGML_PAD(j_lim, 16)*MMQ_TILE_Y_K + nwarps*warp_size - 1) / (nwarps*warp_size));
-        if (ny <= 2) {
-            kloop(std::integral_constant<int, (NY < 2 ? NY : 2)>{});
-        } else if (ny <= 3) {
-            kloop(std::integral_constant<int, (NY < 3 ? NY : 3)>{});
+        constexpr int rpw    = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback);
+        constexpr int step   = (rpw >= 16) ? (rpw / 16) * 16 : 16;
+        constexpr int max_nj = (J + step - 1) / step;
+        constexpr int ny1_raw = (GGML_PAD(step < J ? step : J, 16)*MMQ_TILE_Y_K + nwarps*warp_size - 1) / (nwarps*warp_size);
+        constexpr int NY1    = ny1_raw < NY ? ny1_raw : NY;
+        constexpr int ny2_raw = (GGML_PAD(2*step < J ? 2*step : J, 16)*MMQ_TILE_Y_K + nwarps*warp_size - 1) / (nwarps*warp_size);
+        constexpr int NY2    = ny2_raw < NY ? ny2_raw : NY;
+        if constexpr (max_nj <= 1) {
+            kloop(std::integral_constant<int, NY>{}, std::integral_constant<int, J>{});
+        } else if constexpr (max_nj == 2) {
+            if (j_lim <= step) {
+                kloop(std::integral_constant<int, NY1>{}, std::integral_constant<int, step>{});
+            } else {
+                kloop(std::integral_constant<int, NY>{}, std::integral_constant<int, J>{});
+            }
         } else {
-            kloop(std::integral_constant<int, NY>{});
+            if (j_lim <= step) {
+                kloop(std::integral_constant<int, NY1>{}, std::integral_constant<int, step>{});
+            } else if (j_lim <= 2*step) {
+                kloop(std::integral_constant<int, NY2>{}, std::integral_constant<int, 2*step>{});
+            } else {
+                kloop(std::integral_constant<int, NY>{}, std::integral_constant<int, J>{});
+            }
         }
     } else {
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
@@ -1366,29 +1385,30 @@ static __global__ void mul_mat_q(
 // load dynamically, the row tiles of one expert run concurrently (activation tile shared in L2), and no tile is split
 // along K (no fixup pass). Numerics: every tile is the full-K sum in the same order as an unsplit stream-k tile; only
 // the tiles that stream-k happened to split at a CU boundary (fixup = partial + partial) round differently.
+// 1-wave prefix scan (zero barriers, zero LDS): replaces 1024-thread 20-barrier Hillis-Steele scan (126 launches/ubatch).
 static __global__ void mmq_moe_build_tile_list(
         const int32_t * __restrict__ expert_bounds, int2 * __restrict__ tile_list, const int n_experts, const int J, const int ntiles_max) {
-    __shared__ int s[1024];
+    constexpr int W = ggml_cuda_get_physical_warp_size();
+    const int lane = threadIdx.x;
     int carry = 0;
-    for (int e0 = 0; e0 < n_experts; e0 += blockDim.x) {
-        const int e = e0 + threadIdx.x;
+    for (int e0 = 0; e0 < n_experts; e0 += W) {
+        const int e = e0 + lane;
         const int n = e < n_experts ? (expert_bounds[e + 1] - expert_bounds[e] + J - 1) / J : 0;
-        s[threadIdx.x] = n;
-        __syncthreads();
-        for (int off = 1; off < (int) blockDim.x; off <<= 1) {
-            const int v = (int) threadIdx.x >= off ? s[threadIdx.x - off] : 0;
-            __syncthreads();
-            s[threadIdx.x] += v;
-            __syncthreads();
+        int inc = n;
+#pragma unroll
+        for (int off = 1; off < W; off <<= 1) {
+            const int v = __shfl_up(inc, off, W);
+            if (lane >= off) {
+                inc += v;
+            }
         }
-        const int start = carry + s[threadIdx.x] - n;
+        const int start = carry + inc - n;
         for (int i = 0; i < n && start + i < ntiles_max; ++i) {
             tile_list[start + i] = make_int2(e, i);
         }
-        carry += s[blockDim.x - 1];
-        __syncthreads();
+        carry += __shfl(inc, W - 1, W);
     }
-    for (int i = carry + threadIdx.x; i < ntiles_max; i += blockDim.x) {
+    for (int i = carry + lane; i < ntiles_max; i += W) {
         tile_list[i] = make_int2(-1, 0);
     }
 }
@@ -1659,7 +1679,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
         // sum_e ceil(rows_e/J) <= total_rows/J + n_experts
         const int ntiles_max = (int) (args.ncols_dst / config.J + args.nchannels_y);
         ggml_cuda_pool_alloc<int2> tile_list(ctx.pool(id), ntiles_max);
-        mmq_moe_build_tile_list<<<1, 1024, 0, stream>>>(args.expert_bounds, tile_list.ptr, (int) args.nchannels_y, config.J, ntiles_max);
+        mmq_moe_build_tile_list<<<1, ggml_cuda_info().devices[id].warp_size, 0, stream>>>(args.expert_bounds, tile_list.ptr, (int) args.nchannels_y, config.J, ntiles_max);
         CUDA_CHECK(cudaGetLastError());
         const dim3 block_nums_moe(nty, ntiles_max, 1);
         mul_mat_q_moe_tiled<type, J, fallback><<<block_nums_moe, block_dims, nbytes_shared, stream>>>

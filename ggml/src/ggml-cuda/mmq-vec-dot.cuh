@@ -170,9 +170,15 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma_impl(
         const int k0 = k00 + k01;
 
         tile_A A[ntx];
+        float  dA[ntx][tile_C::ne];
 #pragma unroll
         for (int n = 0; n < ntx; ++n) {
             load_ldmatrix(A[n], x_qs + (i0 + n*tile_A::I)*sram_stride + k0, sram_stride);
+#pragma unroll
+            for (int l = 0; l < tile_C::ne; ++l) {
+                const int i = i0 + n*tile_A::I + tile_C::get_i(l);
+                dA[n][l] = x_df[i*sram_stride + k0/QI8_0];
+            }
         }
 
 #pragma unroll
@@ -195,9 +201,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma_impl(
 
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
-                    const int i = i0 + n*tile_A::I + tile_C::get_i(l);
-                    const float dA = x_df[i*sram_stride + k0/QI8_0];
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l]*dA*dB;
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l]*dA[n][l]*dB;
                 }
             }
         }
@@ -287,16 +291,27 @@ template <ggml_type type, int J, bool fallback, mmq_q8_1_ds_layout ds_layout>
 static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
         const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_lim) {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-    constexpr int step = (ggml_cuda_mmq_get_rows_per_warp(type, J, fallback)/16) * 16; // ntx*tile_C::J (16x16 tiles)
-    const int nj = (j_lim + step - 1) / step;
-    if (nj <= 1) {
+    constexpr int rpw    = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback);
+    constexpr int step   = (rpw >= 16) ? (rpw / 16) * 16 : 16; // ntx*tile_C::J (16x16 tiles)
+    constexpr int max_nj = (J + step - 1) / step;
+    if constexpr (max_nj <= 1) {
+        GGML_UNUSED(j_lim);
         ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma_impl<type, J, fallback, ds_layout, 1>(x, y, sum, k00);
-    } else if (nj <= 2) {
-        ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma_impl<type, J, fallback, ds_layout, 2>(x, y, sum, k00);
-    } else if (nj <= 4) {
-        ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma_impl<type, J, fallback, ds_layout, 4>(x, y, sum, k00);
     } else {
-        ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma_impl<type, J, fallback, ds_layout, 1024>(x, y, sum, k00);
+        const int nj = (j_lim + step - 1) / step;
+        if (nj <= 1) {
+            ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma_impl<type, J, fallback, ds_layout, 1>(x, y, sum, k00);
+        } else if constexpr (max_nj == 2) {
+            ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma_impl<type, J, fallback, ds_layout, 2>(x, y, sum, k00);
+        } else if (nj <= 2) {
+            ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma_impl<type, J, fallback, ds_layout, 2>(x, y, sum, k00);
+        } else if constexpr (max_nj <= 4) {
+            ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma_impl<type, J, fallback, ds_layout, max_nj>(x, y, sum, k00);
+        } else if (nj <= 4) {
+            ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma_impl<type, J, fallback, ds_layout, 4>(x, y, sum, k00);
+        } else {
+            ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma_impl<type, J, fallback, ds_layout, 1024>(x, y, sum, k00);
+        }
     }
 #else
     GGML_UNUSED(j_lim);
@@ -368,9 +383,19 @@ template <ggml_type type, int J, bool fallback, int NJ> static __device__ __forc
         const int k0 = k00 + k01;
 
         tile_A A[ntx];
+        float2 dmA[ntx][tile_C::ne];
 #pragma unroll
         for (int n = 0; n < ntx; ++n) {
             load_ldmatrix(A[n], x_qs + (i0 + n*tile_A::I)*sram_stride + k0, sram_stride);
+#pragma unroll
+            for (int l = 0; l < tile_C::ne; ++l) {
+                const int i = i0 + n*tile_A::I + tile_C::get_i(l);
+                if constexpr (ggml_cuda_mmq_get_sram_layout(type, J, fallback) == GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1F) {
+                    dmA[n][l] = ((const float2 *) x_dm)[(i*sram_stride)/2 + k0/QI8_1];
+                } else {
+                    dmA[n][l] = __half22float2(x_dm[i*sram_stride + k0/QI8_1]);
+                }
+            }
         }
 
 #pragma unroll
@@ -388,15 +413,8 @@ template <ggml_type type, int J, bool fallback, int NJ> static __device__ __forc
 
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
-                    const int i = i0 + n*tile_A::I + tile_C::get_i(l);
-                    float2 dmA;
-                    if constexpr (ggml_cuda_mmq_get_sram_layout(type, J, fallback) == GGML_CUDA_MMQ_SRAM_LAYOUT_Q8_1F) {
-                        dmA = ((const float2 *) x_dm)[(i*sram_stride)/2 + k0/QI8_1];
-                    } else {
-                        dmA = __half22float2(x_dm[i*sram_stride + k0/QI8_1]);
-                    }
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += dmA.x*dsB.x*C.x[l];
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += dmA.y*dsB.y;
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += dmA[n][l].x*dsB.x*C.x[l];
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += dmA[n][l].y*dsB.y;
                 }
             }
         }
@@ -482,16 +500,27 @@ template <ggml_type type, int J, bool fallback>
 static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma(
         const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_lim) {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-    constexpr int step = (ggml_cuda_mmq_get_rows_per_warp(type, J, fallback)/16) * 16; // ntx*tile_C::J (16x16 tiles)
-    const int nj = (j_lim + step - 1) / step;
-    if (nj <= 1) {
+    constexpr int rpw    = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback);
+    constexpr int step   = (rpw >= 16) ? (rpw / 16) * 16 : 16; // ntx*tile_C::J (16x16 tiles)
+    constexpr int max_nj = (J + step - 1) / step;
+    if constexpr (max_nj <= 1) {
+        GGML_UNUSED(j_lim);
         ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma_impl<type, J, fallback, 1>(x, y, sum, k00);
-    } else if (nj <= 2) {
-        ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma_impl<type, J, fallback, 2>(x, y, sum, k00);
-    } else if (nj <= 4) {
-        ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma_impl<type, J, fallback, 4>(x, y, sum, k00);
     } else {
-        ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma_impl<type, J, fallback, 1024>(x, y, sum, k00);
+        const int nj = (j_lim + step - 1) / step;
+        if (nj <= 1) {
+            ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma_impl<type, J, fallback, 1>(x, y, sum, k00);
+        } else if constexpr (max_nj == 2) {
+            ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma_impl<type, J, fallback, 2>(x, y, sum, k00);
+        } else if (nj <= 2) {
+            ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma_impl<type, J, fallback, 2>(x, y, sum, k00);
+        } else if constexpr (max_nj <= 4) {
+            ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma_impl<type, J, fallback, max_nj>(x, y, sum, k00);
+        } else if (nj <= 4) {
+            ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma_impl<type, J, fallback, 4>(x, y, sum, k00);
+        } else {
+            ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma_impl<type, J, fallback, 1024>(x, y, sum, k00);
+        }
     }
 #else
     GGML_UNUSED(j_lim);
@@ -677,16 +706,27 @@ template <ggml_type type, int J, bool fallback>
 static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma(
         const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_lim) {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
-    constexpr int step = (ggml_cuda_mmq_get_rows_per_warp(type, J, fallback)/16) * 16; // ntx*tile_C::J (16x16 tiles)
-    const int nj = (j_lim + step - 1) / step;
-    if (nj <= 1) {
+    constexpr int rpw    = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback);
+    constexpr int step   = (rpw >= 16) ? (rpw / 16) * 16 : 16; // ntx*tile_C::J (16x16 tiles)
+    constexpr int max_nj = (J + step - 1) / step;
+    if constexpr (max_nj <= 1) {
+        GGML_UNUSED(j_lim);
         ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma_impl<type, J, fallback, 1>(x, y, sum, k00);
-    } else if (nj <= 2) {
-        ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma_impl<type, J, fallback, 2>(x, y, sum, k00);
-    } else if (nj <= 4) {
-        ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma_impl<type, J, fallback, 4>(x, y, sum, k00);
     } else {
-        ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma_impl<type, J, fallback, 1024>(x, y, sum, k00);
+        const int nj = (j_lim + step - 1) / step;
+        if (nj <= 1) {
+            ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma_impl<type, J, fallback, 1>(x, y, sum, k00);
+        } else if constexpr (max_nj == 2) {
+            ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma_impl<type, J, fallback, 2>(x, y, sum, k00);
+        } else if (nj <= 2) {
+            ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma_impl<type, J, fallback, 2>(x, y, sum, k00);
+        } else if constexpr (max_nj <= 4) {
+            ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma_impl<type, J, fallback, max_nj>(x, y, sum, k00);
+        } else if (nj <= 4) {
+            ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma_impl<type, J, fallback, 4>(x, y, sum, k00);
+        } else {
+            ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma_impl<type, J, fallback, 1024>(x, y, sum, k00);
+        }
     }
 #else
     GGML_UNUSED(j_lim);
@@ -815,16 +855,27 @@ template <ggml_type type, int J, bool fallback, mmq_q8_1_ds_layout ds_layout, bo
 static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_ps_mma(
         const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_lim) {
 #if defined(AMD_MFMA_AVAILABLE)
-    constexpr int step = (ggml_cuda_mmq_get_rows_per_warp(type, J, fallback)/16) * 16; // ntx*tile_C::J (16x16 tiles)
-    const int nj = (j_lim + step - 1) / step;
-    if (nj <= 1) {
+    constexpr int rpw    = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback);
+    constexpr int step   = (rpw >= 16) ? (rpw / 16) * 16 : 16; // ntx*tile_C::J (16x16 tiles)
+    constexpr int max_nj = (J + step - 1) / step;
+    if constexpr (max_nj <= 1) {
+        GGML_UNUSED(j_lim);
         ggml_cuda_mmq_vec_dot_ps_mma_impl<type, J, fallback, ds_layout, MINS, 1>(x, y, sum, k00);
-    } else if (nj <= 2) {
-        ggml_cuda_mmq_vec_dot_ps_mma_impl<type, J, fallback, ds_layout, MINS, 2>(x, y, sum, k00);
-    } else if (nj <= 4) {
-        ggml_cuda_mmq_vec_dot_ps_mma_impl<type, J, fallback, ds_layout, MINS, 4>(x, y, sum, k00);
     } else {
-        ggml_cuda_mmq_vec_dot_ps_mma_impl<type, J, fallback, ds_layout, MINS, 1024>(x, y, sum, k00);
+        const int nj = (j_lim + step - 1) / step;
+        if (nj <= 1) {
+            ggml_cuda_mmq_vec_dot_ps_mma_impl<type, J, fallback, ds_layout, MINS, 1>(x, y, sum, k00);
+        } else if constexpr (max_nj == 2) {
+            ggml_cuda_mmq_vec_dot_ps_mma_impl<type, J, fallback, ds_layout, MINS, 2>(x, y, sum, k00);
+        } else if (nj <= 2) {
+            ggml_cuda_mmq_vec_dot_ps_mma_impl<type, J, fallback, ds_layout, MINS, 2>(x, y, sum, k00);
+        } else if constexpr (max_nj <= 4) {
+            ggml_cuda_mmq_vec_dot_ps_mma_impl<type, J, fallback, ds_layout, MINS, max_nj>(x, y, sum, k00);
+        } else if (nj <= 4) {
+            ggml_cuda_mmq_vec_dot_ps_mma_impl<type, J, fallback, ds_layout, MINS, 4>(x, y, sum, k00);
+        } else {
+            ggml_cuda_mmq_vec_dot_ps_mma_impl<type, J, fallback, ds_layout, MINS, 1024>(x, y, sum, k00);
+        }
     }
 #else
     GGML_UNUSED_VARS(x, y, sum, k00, j_lim);
@@ -1342,16 +1393,27 @@ template <ggml_type type, int J, bool fallback>
 static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q6_K_q8_1_cdna(
         const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_lim) {
 #if defined(AMD_MFMA_AVAILABLE)
-    constexpr int step = (ggml_cuda_mmq_get_rows_per_warp(type, J, fallback)/16) * 16; // ntx*tile_C::J (16x16 tiles)
-    const int nj = (j_lim + step - 1) / step;
-    if (nj <= 1) {
+    constexpr int rpw    = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback);
+    constexpr int step   = (rpw >= 16) ? (rpw / 16) * 16 : 16; // ntx*tile_C::J (16x16 tiles)
+    constexpr int max_nj = (J + step - 1) / step;
+    if constexpr (max_nj <= 1) {
+        GGML_UNUSED(j_lim);
         ggml_cuda_mmq_vec_dot_q6_K_q8_1_cdna_impl<type, J, fallback, 1>(x, y, sum, k00);
-    } else if (nj <= 2) {
-        ggml_cuda_mmq_vec_dot_q6_K_q8_1_cdna_impl<type, J, fallback, 2>(x, y, sum, k00);
-    } else if (nj <= 4) {
-        ggml_cuda_mmq_vec_dot_q6_K_q8_1_cdna_impl<type, J, fallback, 4>(x, y, sum, k00);
     } else {
-        ggml_cuda_mmq_vec_dot_q6_K_q8_1_cdna_impl<type, J, fallback, 1024>(x, y, sum, k00);
+        const int nj = (j_lim + step - 1) / step;
+        if (nj <= 1) {
+            ggml_cuda_mmq_vec_dot_q6_K_q8_1_cdna_impl<type, J, fallback, 1>(x, y, sum, k00);
+        } else if constexpr (max_nj == 2) {
+            ggml_cuda_mmq_vec_dot_q6_K_q8_1_cdna_impl<type, J, fallback, 2>(x, y, sum, k00);
+        } else if (nj <= 2) {
+            ggml_cuda_mmq_vec_dot_q6_K_q8_1_cdna_impl<type, J, fallback, 2>(x, y, sum, k00);
+        } else if constexpr (max_nj <= 4) {
+            ggml_cuda_mmq_vec_dot_q6_K_q8_1_cdna_impl<type, J, fallback, max_nj>(x, y, sum, k00);
+        } else if (nj <= 4) {
+            ggml_cuda_mmq_vec_dot_q6_K_q8_1_cdna_impl<type, J, fallback, 4>(x, y, sum, k00);
+        } else {
+            ggml_cuda_mmq_vec_dot_q6_K_q8_1_cdna_impl<type, J, fallback, 1024>(x, y, sum, k00);
+        }
     }
 #else
     GGML_UNUSED_VARS(x, y, sum, k00, j_lim);
