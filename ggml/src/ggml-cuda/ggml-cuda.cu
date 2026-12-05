@@ -6459,6 +6459,14 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                     }
                 }
             }
+            // li_f16_idx (decode): keep GET_ROWS(pooled_rd, pool_reps)'s pool_reps alive across LIGHTNING_INDEXER
+            if (fuse_deps_extra && node->op == GGML_OP_GET_ROWS && node->src[1] != nullptr) {
+                const int jl = dsv4_hc_next(cgraph, i + 1);
+                if (jl < cgraph->n_nodes && cgraph->nodes[jl]->op == GGML_OP_LIGHTNING_INDEXER &&
+                        cgraph->nodes[jl]->src[1] != nullptr && cgraph->nodes[jl]->src[1]->view_src == node) {
+                    params->add_alloc_dep(params->user_data, node->src[1], cgraph->nodes[jl]);
+                }
+            }
             if (node->op == GGML_OP_MUL_MAT && i + 2 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT &&
                     cgraph->nodes[i + 2]->op == GGML_OP_GLU && node->src[1] == cgraph->nodes[i + 1]->src[1]) {
                 params->add_alloc_dep(params->user_data, node->src[1], cgraph->nodes[i + 2]);

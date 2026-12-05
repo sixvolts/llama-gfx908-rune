@@ -1737,6 +1737,9 @@ static const void * ggml_backend_sched_stage_input(ggml_backend_sched_t sched, c
     // share one staged pinned buffer & one host memcpy instead of duplicating 33.6 MB per copy.
     const ggml_tensor * key = (input->view_src != nullptr && input->data == input->view_src->data &&
                                ggml_nbytes(input->view_src) == nbytes) ? input->view_src : input;
+    if (key->name[0] == '\0') {
+        return nullptr;   // never collide unnamed tensors on an empty stage slot name
+    }
     ggml_backend_sched::ggml_sched_stage * st = nullptr;
     for (int i = 0; i < sched->n_stages; i++) {
         if (strncmp(sched->stages[i].name, key->name, GGML_MAX_NAME) == 0) {
@@ -1946,7 +1949,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 }
                 // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
                 if (sync_inputs || !waited_for_split) {
-                    if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+                    // On a non-rotating scheduler (n_copies == 1), events[b][0] is recorded at the end of compute_splits
+                    // BEFORE the caller's async output reads (e.g. t_candidates/t_logits get_tensor_async) on split_backend's
+                    // stream. A synchronous ggml_backend_tensor_copy runs on cudaStreamPerThread and would overwrite the
+                    // previous ubatch's gallocr output VRAM if we only waited on events[b][0]: sync the full stream instead.
+                    if (sched->rotating && sched->events[split_backend_id][sched->cur_copy] != NULL) {
                         ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
                     } else {
                         ggml_backend_synchronize(split_backend);
@@ -2074,7 +2081,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     // TODO: add public function to facilitate this, since applications do not have direct access to the backend interface
                     if (!split_backend->iface.cpy_tensor_async || !split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
                         ggml_backend_synchronize(input_backend);
-                        if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+                        if (sched->rotating && sched->events[split_backend_id][sched->cur_copy] != NULL) {
                             ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
                         } else {
                             ggml_backend_synchronize(split_backend);

@@ -1525,7 +1525,7 @@ struct ggml_backend_cuda_context {
         if (it == cuda_graphs.end()) {
             // keys carry every node shape (KV length buckets, batch shapes, input-copy rotation): cap the map, LRU
             static const int    harden   = getenv("GGML_CUDA_GRAPH_HARDEN") ? atoi(getenv("GGML_CUDA_GRAPH_HARDEN")) : 15;
-            static const size_t max_keys = getenv("GGML_CUDA_GRAPH_MAX_KEYS") ? (size_t) std::max(16, atoi(getenv("GGML_CUDA_GRAPH_MAX_KEYS"))) : 256;
+            static const size_t max_keys = getenv("GGML_CUDA_GRAPH_MAX_KEYS") ? (size_t) std::max(16, atoi(getenv("GGML_CUDA_GRAPH_MAX_KEYS"))) : 512;
             if ((harden & 8) && cuda_graphs.size() >= max_keys) {
                 auto victim = cuda_graphs.end();
                 for (auto jt = cuda_graphs.begin(); jt != cuda_graphs.end(); ++jt) {
