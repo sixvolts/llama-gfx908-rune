@@ -3148,7 +3148,10 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
                 CUDA_CHECK(cudaMemcpyPeerAsync(dst->data, dst_physical, src->data, src_physical, ggml_nbytes(dst), cuda_ctx_src->stream()));
             } else {
                 ggml_cuda_cpy_host_staged(cuda_ctx_src, cuda_ctx_dst, dst->data, src->data, ggml_nbytes(dst));
-                return true; // staged copy already ordered src->dst via r.d2h_done[i] and pulled on dst stream
+                static const bool skip_evt = !(getenv("GGML_CUDA_STAGED_SKIP_EVT") && atoi(getenv("GGML_CUDA_STAGED_SKIP_EVT")) == 0);
+                if (skip_evt) {
+                    return true; // staged copy already ordered src->dst via r.d2h_done[i] and pulled on dst stream
+                }
             }
 #endif // GGML_CUDA_NO_PEER_COPY
         }
@@ -4366,15 +4369,26 @@ static int ggml_cuda_try_fuse_hc_norm(ggml_backend_cuda_context * cuda_ctx, ggml
         ggml_tensor * m = cgraph->nodes[ir + 1];
         const ggml_tensor * v  = r->src[0];
         const ggml_tensor * wv = m->src[0] == r ? m->src[1] : (m->src[1] == r ? m->src[0] : nullptr);
-        bool ok = v->view_src == mix && v->view_offs == 0 && v->ne[0] == n_embd && v->ne[1] == nt &&
+        const bool norm_base_ok = v->view_src == mix && v->view_offs == 0 && v->ne[0] == n_embd && v->ne[1] == nt &&
             v->ne[2] == 1 && v->ne[3] == 1 && v->nb[0] == sizeof(float) && v->nb[1] == mix->nb[1] &&
             r->type == GGML_TYPE_F32 && dsv4_hc_uses1(cgraph, ir) &&
             wv && wv->type == GGML_TYPE_F32 && ggml_is_contiguous(wv) && wv->ne[0] == n_embd && ggml_nrows(wv) == 1 &&
-            m->type == GGML_TYPE_F32 && ggml_are_same_shape(m, r) && m->nb[0] == sizeof(float) &&
-            dsv4_hc_disjoint(m, x) && dsv4_hc_disjoint(m, mix) && dsv4_hc_disjoint(m, wv) &&
-            (!post || (dsv4_hc_disjoint(m, post->src[0]) && dsv4_hc_disjoint(m, post->src[1]) &&
-                       dsv4_hc_disjoint(m, post->src[2]) && dsv4_hc_disjoint(m, post->src[3])));
-        if (!ok && wv && dsv4_hc_uses1(cgraph, ir) && !(dsv4_hc_disjoint(m, x) && dsv4_hc_disjoint(m, mix) && dsv4_hc_disjoint(m, wv))) {
+            m->type == GGML_TYPE_F32 && ggml_are_same_shape(m, r) && m->nb[0] == sizeof(float);
+        const bool norm_mix_disjoint = dsv4_hc_disjoint(m, x) && dsv4_hc_disjoint(m, mix) && dsv4_hc_disjoint(m, wv);
+        const bool norm_post_disjoint = !post || (dsv4_hc_disjoint(m, post->src[0]) && dsv4_hc_disjoint(m, post->src[1]) &&
+                                                  dsv4_hc_disjoint(m, post->src[2]) && dsv4_hc_disjoint(m, post->src[3]));
+        // If fusing HC_POST would force dropping the fused norm tail (which is NOT bit-exact with standalone rms_norm),
+        // decline HC_POST instead (HC_POST standalone IS bit-exact) so HC_MIX + NORM still fuses on the next node.
+        // This closes the layout-dependent hc_post_norm_alias leak in GGML_CUDA_FUSE_DEPS=1 for all nt (prefill & decode).
+        static const bool fix_post_norm = !(getenv("GGML_CUDA_FUSE_DEPS_EXTRA") && atoi(getenv("GGML_CUDA_FUSE_DEPS_EXTRA")) == 0);
+        if (norm_base_ok && norm_mix_disjoint && !norm_post_disjoint) {
+            ggml_cuda_fusion_decline_count("hc_post_norm_alias", 0);
+            if (fix_post_norm) {
+                return 0;
+            }
+        }
+        bool ok = norm_base_ok && norm_mix_disjoint && norm_post_disjoint;
+        if (!ok && wv && dsv4_hc_uses1(cgraph, ir) && !norm_mix_disjoint) {
             ggml_cuda_fusion_decline_count("hc_norm_alias", 0);
         }
         // rune diagnostics: GGML_CUDA_DIAG_NO_HC_NORM_TAIL=1 takes the hc_norm_alias decline path everywhere (A/B)
@@ -6173,8 +6187,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
     if (use_cuda_graph) {
         ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+        static const bool skip_first_upd = !(getenv("GGML_CUDA_GRAPH_SKIP_FIRST_UPD") && atoi(getenv("GGML_CUDA_GRAPH_SKIP_FIRST_UPD")) == 0);
         if (graph->instance == nullptr) { // Create executable graph from captured graph.
             CUDA_CHECK(cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0));
+            if (!skip_first_upd && cuda_graph_update_required) {
+                ggml_cuda_graph_update_executable(cuda_ctx, graph_key);
+            }
         } else if (cuda_graph_update_required) { // Update graph executable
             ggml_cuda_graph_update_executable(cuda_ctx, graph_key);
         }
@@ -6391,9 +6409,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                     }
                 }
             }
+            static const bool fuse_deps_extra = !(getenv("GGML_CUDA_FUSE_DEPS_EXTRA") && atoi(getenv("GGML_CUDA_FUSE_DEPS_EXTRA")) == 0);
             // hc_post + hc_mix (+ norm tail) at decode widths (nt <= 8): keeping px/pr/pp/pc alive across mix/mul
             // costs only ~512 KiB at nt<=8 (avoids 32 MiB prefill overhead) and eliminates hc_post_check declines.
-            if (node->op == GGML_OP_DSV4_HC_POST && node->ne[2] <= 8) {
+            if (fuse_deps_extra && node->op == GGML_OP_DSV4_HC_POST && node->ne[2] <= 8) {
                 const int im = dsv4_hc_next(cgraph, i + 1);
                 if (im < cgraph->n_nodes && cgraph->nodes[im]->op == GGML_OP_DSV4_HC_MIX && cgraph->nodes[im]->src[0] == node) {
                     ggml_tensor * mix = cgraph->nodes[im];
@@ -6424,7 +6443,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 }
             }
             // kda_conv_l2 (decode, n_t <= 8): keep conv_in alive across silu/l2[0]/l2[1], and silu alive across l2[0]/l2[1]
-            if (node->op == GGML_OP_SSM_CONV && node->ne[1] <= 8 && node->src[0] != nullptr) {
+            if (fuse_deps_extra && node->op == GGML_OP_SSM_CONV && node->ne[1] <= 8 && node->src[0] != nullptr) {
                 const int j3 = dsv4_hc_next(cgraph, i + 1);
                 if (j3 < cgraph->n_nodes && dsv4_hc_unary(cgraph->nodes[j3], GGML_UNARY_OP_SILU) && cgraph->nodes[j3]->src[0] == node) {
                     ggml_tensor * silu = cgraph->nodes[j3];
