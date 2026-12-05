@@ -1508,11 +1508,12 @@ struct ggml_backend_cuda_context {
     ggml_cuda_graph * cuda_graph(const void * first_node_ptr) {
         const int64_t time_now = ggml_time_us();
 
-        // sweep every 5s, evicting cuda graphs unused for >=10s
-        if (time_now - last_graph_eviction_sweep >= 5'000'000) {
+        // sweep periodically, evicting cuda graphs unused for >= idle_sec (default 600s; 10s evicted all prompt graphs between turns)
+        static const int64_t idle_us = (getenv("GGML_CUDA_GRAPH_IDLE_SEC") ? (int64_t) atoi(getenv("GGML_CUDA_GRAPH_IDLE_SEC")) : 600) * 1'000'000LL;
+        if (idle_us > 0 && time_now - last_graph_eviction_sweep >= 5'000'000) {
             last_graph_eviction_sweep = time_now;
             for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
-                if (time_now - it->second->last_used_time >= 10'000'000) {
+                if (time_now - it->second->last_used_time >= idle_us) {
                     it = cuda_graphs.erase(it);
                 } else {
                     ++it;
@@ -1523,8 +1524,9 @@ struct ggml_backend_cuda_context {
         auto it = cuda_graphs.find(first_node_ptr);
         if (it == cuda_graphs.end()) {
             // keys carry every node shape (KV length buckets, batch shapes, input-copy rotation): cap the map, LRU
-            static const int harden = getenv("GGML_CUDA_GRAPH_HARDEN") ? atoi(getenv("GGML_CUDA_GRAPH_HARDEN")) : 15;
-            if ((harden & 8) && cuda_graphs.size() >= 64) {
+            static const int    harden   = getenv("GGML_CUDA_GRAPH_HARDEN") ? atoi(getenv("GGML_CUDA_GRAPH_HARDEN")) : 15;
+            static const size_t max_keys = getenv("GGML_CUDA_GRAPH_MAX_KEYS") ? (size_t) std::max(16, atoi(getenv("GGML_CUDA_GRAPH_MAX_KEYS"))) : 256;
+            if ((harden & 8) && cuda_graphs.size() >= max_keys) {
                 auto victim = cuda_graphs.end();
                 for (auto jt = cuda_graphs.begin(); jt != cuda_graphs.end(); ++jt) {
                     if (victim == cuda_graphs.end() || jt->second->last_used_time < victim->second->last_used_time) {

@@ -1730,6 +1730,9 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 static const void * ggml_backend_sched_stage_input(ggml_backend_sched_t sched, const ggml_tensor * input, int split_backend_id) {
     const int c = sched->cur_copy;
     const size_t nbytes = ggml_nbytes(input);
+    if (nbytes == 0) {
+        return nullptr;
+    }
     ggml_backend_sched::ggml_sched_stage * st = nullptr;
     for (int i = 0; i < sched->n_stages; i++) {
         if (strncmp(sched->stages[i].name, input->name, GGML_MAX_NAME) == 0) {
@@ -1763,15 +1766,39 @@ static const void * ggml_backend_sched_stage_input(ggml_backend_sched_t sched, c
         }
         if (st->buf[c] == NULL || ggml_backend_buffer_get_size(st->buf[c]) < nbytes) {
             if (ggml_host_trace_on()) { ggml_host_trace("stg_a", c, (int64_t) nbytes); }   // regrow (pinned free = device sync)
-            if (st->buf[c] != NULL) {
-                ggml_backend_buffer_free(st->buf[c]);
-                st->buf[c] = NULL;
-            }
             ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(sched->backends[split_backend_id]));
             if (host_buft == NULL) {
                 return nullptr;
             }
-            st->buf[c] = ggml_backend_buft_alloc_buffer(host_buft, nbytes);
+            const bool is_regrow = (st->buf[c] != NULL);
+            // On a regrow, grow all already-allocated copy slots together with 25% headroom so a fresh server pays
+            // one pinned-free drain per input instead of n_copies separate drains.
+            const size_t alloc_bytes = is_regrow ? (nbytes + nbytes / 4) : nbytes;
+            if (is_regrow && sched->n_copies > 1) {
+                for (int k = 0; k < sched->n_copies; k++) {
+                    if (st->buf[k] != NULL && ggml_backend_buffer_get_size(st->buf[k]) < nbytes) {
+                        for (int b = 0; b < sched->n_backends; b++) {
+                            if (st->used[k] & (1ull << b)) {
+                                if (sched->events[b][k] != NULL) {
+                                    ggml_backend_event_synchronize(sched->events[b][k]);
+                                } else {
+                                    ggml_backend_synchronize(sched->backends[b]);
+                                }
+                            }
+                        }
+                        ggml_backend_buffer_free(st->buf[k]);
+                        st->buf[k] = ggml_backend_buft_alloc_buffer(host_buft, alloc_bytes);
+                        st->used[k] = 0;
+                    }
+                }
+            }
+            if (st->buf[c] == NULL || ggml_backend_buffer_get_size(st->buf[c]) < nbytes) {
+                if (st->buf[c] != NULL) {
+                    ggml_backend_buffer_free(st->buf[c]);
+                    st->buf[c] = NULL;
+                }
+                st->buf[c] = ggml_backend_buft_alloc_buffer(host_buft, alloc_bytes);
+            }
             if (st->buf[c] == NULL) {
                 return nullptr;
             }
@@ -1877,15 +1904,22 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, split->inputs[input_id]);
             struct ggml_tensor * input = split->inputs[input_id];
             struct ggml_tensor * input_cpy = tensor_copy(input, split_backend_id, sched->cur_copy);
+            if (ggml_nbytes(input) == 0) {
+                continue;
+            }
 
             // GGML_SCHED_STAGE_VIEWS=1: a host-resident view of a user input (rune GLM-5.3: 'kpool_pool_cells (reshaped)',
             // a reshape the scheduler keeps on the CPU) is not flagged INPUT and took the generic path below: a wait for
             // the split's previous use plus a synchronous H2D on the per-thread stream, which blocked the host for
             // ~0.4 s at some prompt ubatches (w89: last stage, 128-256 KB) and drained the pipeline. Stage it like the
             // user input it views: the same bytes, snapshotted now and copied in the split stream's order.
+            // GGML_SCHED_STAGE_ALL=1 (default): also stage non-rotating multi-backend/decode-lane schedulers that have
+            // events[b][c] allocated, eliminating ~100 sync H2D waits per decode lane (and closing the SDMA H2D gap).
             static const bool stage_views = getenv("GGML_SCHED_STAGE_VIEWS") && atoi(getenv("GGML_SCHED_STAGE_VIEWS")) != 0;
+            static const bool stage_all   = !(getenv("GGML_SCHED_STAGE_ALL") && atoi(getenv("GGML_SCHED_STAGE_ALL")) == 0);
+            const bool can_stage_cur      = sched->rotating || (stage_all && sched->events[split_backend_id][sched->cur_copy] != NULL);
             if (stage_views && !(input->flags & GGML_TENSOR_FLAG_INPUT) && input->view_src != nullptr &&
-                (input->view_src->flags & GGML_TENSOR_FLAG_INPUT) && stage_inputs && sched->rotating && !sync_inputs &&
+                (input->view_src->flags & GGML_TENSOR_FLAG_INPUT) && stage_inputs && can_stage_cur && !sync_inputs &&
                 input->buffer != nullptr && ggml_backend_buffer_is_host(input->buffer) && split_backend->iface.set_tensor_async != NULL &&
                 ggml_is_contiguous(input) && ggml_is_contiguous(input_cpy) &&
                 ggml_backend_dev_type(ggml_backend_get_device(split_backend)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
@@ -1897,7 +1931,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 }
             }
             if (input->flags & GGML_TENSOR_FLAG_INPUT) {
-                if (stage_inputs && sched->rotating && !sync_inputs && ggml_backend_buffer_is_host(input->buffer) &&
+                if (stage_inputs && can_stage_cur && !sync_inputs && ggml_backend_buffer_is_host(input->buffer) &&
                     split_backend->iface.set_tensor_async != NULL && ggml_is_contiguous(input) && ggml_is_contiguous(input_cpy) &&
                     ggml_backend_dev_type(ggml_backend_get_device(split_backend)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
                     const void * staged = ggml_backend_sched_stage_input(sched, input, split_backend_id);
@@ -2174,7 +2208,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
         sched->bufts[b] = bufts ? bufts[b] : ggml_backend_get_default_buffer_type(backends[b]);
         GGML_ASSERT(ggml_backend_supports_buft(backends[b], sched->bufts[b]));
 
-        if (sched->n_copies > 1) {
+        if (sched->n_copies > 1 || sched->n_backends > 1) {
             for (int c = 0; c < sched->n_copies; c++) {
                 sched->events[b][c] = ggml_backend_event_new(backends[b]->device);
             }
