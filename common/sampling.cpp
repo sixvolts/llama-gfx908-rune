@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cfloat>
 #include <climits>
 #include <cmath>
 #include <cstdlib>
@@ -16,6 +17,212 @@
 #include <random>
 #include <unordered_map>
 #include <vector>
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#    include <immintrin.h>
+#    define COMMON_SAMPLING_X86_AVX2 1
+#endif
+
+#ifdef COMMON_SAMPLING_X86_AVX2
+__attribute__((target("avx2,fma")))
+static inline float hmax8_avx2(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 m  = _mm_max_ps(lo, hi);
+    m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+    m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
+    return _mm_cvtss_f32(m);
+}
+
+__attribute__((target("avx2,fma")))
+static inline void block_exp_bounds_64_avx2(const float * __restrict__ ptr, float max_l, double & out_lo, double & out_hi) {
+    const __m256 v_max   = _mm256_set1_ps(max_l);
+    const __m256 v_l2e   = _mm256_set1_ps(1.4426950408889634f);
+    const __m256 v_ymin  = _mm256_set1_ps(-30.0f);
+    const __m256 v_xmin  = _mm256_set1_ps(-20.79f);
+    const __m256 v_one   = _mm256_set1_ps(1.0f);
+    const __m256 v_c1    = _mm256_set1_ps(0.69314718f);
+    const __m256 v_c2    = _mm256_set1_ps(0.24022650f);
+    const __m256 v_c3lo  = _mm256_set1_ps(0.0550f);
+    const __m256 v_c3hi  = _mm256_set1_ps(0.0670f);
+    const __m256 v_slo_s = _mm256_set1_ps(0.9999f);
+    const __m256 v_shi_s = _mm256_set1_ps(1.0001f);
+    const __m256i v_127  = _mm256_set1_epi32(127);
+
+    __m256 acc_lo = _mm256_setzero_ps();
+    __m256 acc_hi = _mm256_setzero_ps();
+    for (int i = 0; i < 64; i += 8) {
+        const __m256 v    = _mm256_loadu_ps(ptr + i);
+        const __m256 x    = _mm256_sub_ps(v, v_max);
+        const __m256 y    = _mm256_max_ps(_mm256_mul_ps(x, v_l2e), v_ymin);
+        const __m256 kf   = _mm256_floor_ps(y);
+        const __m256 f    = _mm256_sub_ps(y, kf);
+        const __m256i ki  = _mm256_cvtps_epi32(kf);
+        const __m256 p2   = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(ki, v_127), 23));
+        const __m256 base = _mm256_fmadd_ps(f, _mm256_fmadd_ps(f, v_c2, v_c1), v_one);
+        const __m256 f3   = _mm256_mul_ps(_mm256_mul_ps(f, f), f);
+        const __m256 mask = _mm256_cmp_ps(x, v_xmin, _CMP_GE_OQ);
+        const __m256 elo  = _mm256_and_ps(mask, _mm256_mul_ps(_mm256_mul_ps(p2, _mm256_fmadd_ps(v_c3lo, f3, base)), v_slo_s));
+        const __m256 ehi  = _mm256_mul_ps(_mm256_mul_ps(p2, _mm256_fmadd_ps(v_c3hi, f3, base)), v_shi_s);
+        acc_lo = _mm256_add_ps(acc_lo, elo);
+        acc_hi = _mm256_add_ps(acc_hi, ehi);
+    }
+    alignas(32) float tlo[8], thi[8];
+    _mm256_store_ps(tlo, acc_lo);
+    _mm256_store_ps(thi, acc_hi);
+    double sl = 0.0, sh = 0.0;
+    for (int j = 0; j < 8; ++j) {
+        sl += (double) tlo[j];
+        sh += (double) thi[j];
+    }
+    out_lo += sl;
+    out_hi += sh;
+}
+
+__attribute__((target("avx2,fma")))
+static bool prefilter_minp_scan_avx2(
+        const float * logits,
+        int n_vocab,
+        float thr_minp,
+        float max_l,
+        bool has_topp,
+        const std::vector<uint8_t> & prefilter_skip,
+        const std::vector<llama_token> & prefilter_suppress_ids,
+        std::vector<llama_token_data> & cur,
+        double & s_mid_lo,
+        double & s_mid_hi,
+        int & n_tiny) {
+    constexpr int B = 64;
+    constexpr size_t MAX_KEEP = 4096;
+    constexpr float TAIL_DROP = 20.0f;
+    const float thr_tail = max_l - TAIL_DROP;
+    const double exp_tail = (double) expf(-TAIL_DROP);
+    const bool skip = !prefilter_skip.empty();
+    const int n_al = n_vocab & ~(B - 1);
+
+    for (int t0 = 0; t0 < n_al; t0 += B) {
+        __m256 m0 = _mm256_max_ps(_mm256_loadu_ps(logits + t0 +  0), _mm256_loadu_ps(logits + t0 +  8));
+        __m256 m1 = _mm256_max_ps(_mm256_loadu_ps(logits + t0 + 16), _mm256_loadu_ps(logits + t0 + 24));
+        __m256 m2 = _mm256_max_ps(_mm256_loadu_ps(logits + t0 + 32), _mm256_loadu_ps(logits + t0 + 40));
+        __m256 m3 = _mm256_max_ps(_mm256_loadu_ps(logits + t0 + 48), _mm256_loadu_ps(logits + t0 + 56));
+        const float bmax = hmax8_avx2(_mm256_max_ps(_mm256_max_ps(m0, m1), _mm256_max_ps(m2, m3)));
+        if (!has_topp) {
+            if (bmax >= thr_minp) {
+                for (int u = t0; u < t0 + B; ++u) {
+                    const float v = logits[u];
+                    if (v >= thr_minp && !(skip && prefilter_skip[u])) {
+                        if (cur.size() >= MAX_KEEP) {
+                            return false;
+                        }
+                        cur.push_back(llama_token_data{ u, v, 0.0f });
+                    }
+                }
+            }
+            continue;
+        }
+        if (bmax < thr_tail && bmax < thr_minp) {
+            n_tiny += B;
+            continue;
+        }
+        if (bmax < thr_minp) {
+            block_exp_bounds_64_avx2(logits + t0, max_l, s_mid_lo, s_mid_hi);
+            continue;
+        }
+        for (int u = t0; u < t0 + B; ++u) {
+            if (skip && prefilter_skip[u]) {
+                continue;
+            }
+            const float v = logits[u];
+            if (v >= thr_minp) {
+                if (cur.size() >= MAX_KEEP) {
+                    return false;
+                }
+                cur.push_back(llama_token_data{ u, v, 0.0f });
+            } else if (v >= thr_tail) {
+                const float e = expf(v - max_l);
+                s_mid_lo += (double) e;
+                s_mid_hi += (double) e;
+            } else {
+                ++n_tiny;
+            }
+        }
+    }
+    for (int u = n_al; u < n_vocab; ++u) {
+        if (skip && prefilter_skip[u]) {
+            continue;
+        }
+        const float v = logits[u];
+        if (v >= thr_minp) {
+            if (cur.size() >= MAX_KEEP) {
+                return false;
+            }
+            cur.push_back(llama_token_data{ u, v, 0.0f });
+        } else if (has_topp) {
+            if (v >= thr_tail) {
+                const float e = expf(v - max_l);
+                s_mid_lo += (double) e;
+                s_mid_hi += (double) e;
+            } else {
+                ++n_tiny;
+            }
+        }
+    }
+    if (has_topp && skip) {
+        // Conservatively subtract suppressed tokens that could have been counted inside block_exp_bounds_64_avx2
+        for (const llama_token id : prefilter_suppress_ids) {
+            if (id < n_al) {
+                const float v = logits[id];
+                if (v < thr_minp) {
+                    const float e = (v >= thr_tail) ? expf(v - max_l) : (float) exp_tail;
+                    s_mid_lo -= (double) e * 1.01;
+                }
+            }
+        }
+        if (s_mid_lo < 0.0) {
+            s_mid_lo = 0.0;
+        }
+    }
+    return true;
+}
+
+__attribute__((target("avx2,fma")))
+static bool prefilter_check_finite_and_max_avx2(const float * logits, int n_vocab, float & out_max) {
+    const __m256i exp_mask = _mm256_set1_epi32(0x7F800000);
+    __m256i v_bad = _mm256_setzero_si256();
+    __m256  v_max0 = _mm256_set1_ps(-FLT_MAX);
+    __m256  v_max1 = _mm256_set1_ps(-FLT_MAX);
+    const int n_al = n_vocab & ~15;
+    for (int t = 0; t < n_al; t += 16) {
+        const __m256 f0 = _mm256_loadu_ps(logits + t);
+        const __m256 f1 = _mm256_loadu_ps(logits + t + 8);
+        const __m256i b0 = _mm256_and_si256(_mm256_castps_si256(f0), exp_mask);
+        const __m256i b1 = _mm256_and_si256(_mm256_castps_si256(f1), exp_mask);
+        v_bad  = _mm256_or_si256(v_bad, _mm256_cmpeq_epi32(b0, exp_mask));
+        v_bad  = _mm256_or_si256(v_bad, _mm256_cmpeq_epi32(b1, exp_mask));
+        v_max0 = _mm256_max_ps(v_max0, f0);
+        v_max1 = _mm256_max_ps(v_max1, f1);
+    }
+    if (!_mm256_testz_si256(v_bad, v_bad)) {
+        return false;
+    }
+    __m256 vmax = _mm256_max_ps(v_max0, v_max1);
+    __m128 lo = _mm256_castps256_ps128(vmax);
+    __m128 hi = _mm256_extractf128_ps(vmax, 1);
+    __m128 m  = _mm_max_ps(lo, hi);
+    m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+    m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
+    float max_l = _mm_cvtss_f32(m);
+    const uint32_t * bits = (const uint32_t *) logits;
+    for (int t = n_al; t < n_vocab; ++t) {
+        if ((bits[t] & 0x7F800000u) == 0x7F800000u) {
+            return false;
+        }
+        max_l = std::max(max_l, logits[t]);
+    }
+    out_max = max_l;
+    return true;
+}
+#endif
 
 // the ring buffer works similarly to std::deque, but with a fixed capacity
 // TODO: deduplicate with llama-impl.h
@@ -134,7 +341,12 @@ struct common_sampler {
     // suppresses (-INFINITY) so they are never among the candidates. COMMON_SAMPLER_PREFILTER=0 disables it.
     static constexpr int PREFILTER_K = 64;
     int32_t prefilter_topk = 0;
-    std::vector<uint8_t> prefilter_skip;
+    float   prefilter_minp = 0.0f;
+    float   prefilter_topp = 1.0f;
+    size_t  prefilter_minp_min_keep = 1;
+    int32_t prefilter_minp_chain_skip = 0;
+    std::vector<uint8_t> prefilter_skip = {};
+    std::vector<llama_token> prefilter_suppress_ids = {};
 
     bool set_logits_prefilter(const float * logits, int n_vocab) {
         const int K = PREFILTER_K;
@@ -223,13 +435,252 @@ struct common_sampler {
         return true;
     }
 
+    // Exact SIMD prefilter for min_p (and top_p immediately followed by min_p) when top_k is disabled.
+    // Eliminates the O(n_vocab) copy, full-vocab expf(), and partial_sort() while guaranteeing bit-exact
+    // equivalence with the full chain; any non-finite logit, boundary uncertainty, or tie falls back.
+    bool set_logits_prefilter_minp(const float * logits, int n_vocab, bool & out_sorted) {
+        constexpr int B = 64;
+        constexpr size_t MAX_KEEP = 4096;
+        if (n_vocab <= 4 * B) {
+            return false;
+        }
+        // 1 & 2. Verify all logits finite and find max_l over non-suppressed tokens
+        float max_l = -FLT_MAX;
+#ifdef COMMON_SAMPLING_X86_AVX2
+        static const bool use_avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+        if (use_avx2) {
+            if (!prefilter_check_finite_and_max_avx2(logits, n_vocab, max_l)) {
+                return false;
+            }
+        } else
+#endif
+        {
+            const uint32_t * bits = (const uint32_t *) logits;
+            uint32_t bad = 0;
+            for (int t = 0; t < n_vocab; ++t) {
+                bad |= (uint32_t) ((bits[t] & 0x7F800000u) == 0x7F800000u);
+            }
+            if (bad) {
+                return false;
+            }
+            const int n_al = n_vocab & ~(B - 1);
+            float m[8] = { -FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX };
+            for (int t0 = 0; t0 < n_al; t0 += B) {
+                for (int i = 0; i < B; i += 8) {
+                    for (int j = 0; j < 8; ++j) {
+                        m[j] = std::max(m[j], logits[t0 + i + j]);
+                    }
+                }
+            }
+            for (int j = 0; j < 8; ++j) {
+                max_l = std::max(max_l, m[j]);
+            }
+            for (int t = n_al; t < n_vocab; ++t) {
+                max_l = std::max(max_l, logits[t]);
+            }
+        }
+        const bool skip = !prefilter_skip.empty();
+        if (skip) {
+            bool suppressed_hit = false;
+            for (const llama_token id : prefilter_suppress_ids) {
+                if (logits[id] == max_l) {
+                    suppressed_hit = true;
+                    break;
+                }
+            }
+            if (suppressed_hit) {
+                max_l = -FLT_MAX;
+                bool any_valid = false;
+                for (int t = 0; t < n_vocab; ++t) {
+                    if (!prefilter_skip[t]) {
+                        max_l = std::max(max_l, logits[t]);
+                        any_valid = true;
+                    }
+                }
+                if (!any_valid) {
+                    return false;
+                }
+            }
+        }
+
+        const float thr_minp = max_l + logf(prefilter_minp);
+        cur.clear();
+
+        const bool has_topp = prefilter_topp < 1.0f;
+        constexpr float TAIL_DROP = 20.0f;
+        const double exp_tail = (double) expf(-TAIL_DROP);
+        double s_mid_lo = 0.0;
+        double s_mid_hi = 0.0;
+        int n_tiny = 0;
+
+#ifdef COMMON_SAMPLING_X86_AVX2
+        if (use_avx2) {
+            if (!prefilter_minp_scan_avx2(logits, n_vocab, thr_minp, max_l, has_topp,
+                                          prefilter_skip, prefilter_suppress_ids,
+                                          cur, s_mid_lo, s_mid_hi, n_tiny)) {
+                return false;
+            }
+        } else
+#endif
+        {
+            const int n_al = n_vocab & ~(B - 1);
+            if (!has_topp) {
+                for (int t0 = 0; t0 < n_al; t0 += B) {
+                    float m[8];
+                    for (int j = 0; j < 8; ++j) {
+                        m[j] = logits[t0 + j];
+                    }
+                    for (int i = 8; i < B; i += 8) {
+                        for (int j = 0; j < 8; ++j) {
+                            m[j] = std::max(m[j], logits[t0 + i + j]);
+                        }
+                    }
+                    float bmax = m[0];
+                    for (int j = 1; j < 8; ++j) {
+                        bmax = std::max(bmax, m[j]);
+                    }
+                    if (bmax >= thr_minp) {
+                        for (int u = t0; u < t0 + B; ++u) {
+                            const float v = logits[u];
+                            if (v >= thr_minp && !(skip && prefilter_skip[u])) {
+                                if (cur.size() >= MAX_KEEP) {
+                                    return false;
+                                }
+                                cur.push_back(llama_token_data{ u, v, 0.0f });
+                            }
+                        }
+                    }
+                }
+                for (int u = n_al; u < n_vocab; ++u) {
+                    const float v = logits[u];
+                    if (v >= thr_minp && !(skip && prefilter_skip[u])) {
+                        if (cur.size() >= MAX_KEEP) {
+                            return false;
+                        }
+                        cur.push_back(llama_token_data{ u, v, 0.0f });
+                    }
+                }
+            } else {
+                const float thr_tail = max_l - TAIL_DROP;
+                const float thr_scan = std::min(thr_minp, thr_tail);
+                for (int t0 = 0; t0 < n_al; t0 += B) {
+                    float m[8];
+                    for (int j = 0; j < 8; ++j) {
+                        m[j] = logits[t0 + j];
+                    }
+                    for (int i = 8; i < B; i += 8) {
+                        for (int j = 0; j < 8; ++j) {
+                            m[j] = std::max(m[j], logits[t0 + i + j]);
+                        }
+                    }
+                    float bmax = m[0];
+                    for (int j = 1; j < 8; ++j) {
+                        bmax = std::max(bmax, m[j]);
+                    }
+                    if (bmax < thr_scan) {
+                        n_tiny += B;
+                        continue;
+                    }
+                    for (int u = t0; u < t0 + B; ++u) {
+                        if (skip && prefilter_skip[u]) {
+                            continue;
+                        }
+                        const float v = logits[u];
+                        if (v >= thr_minp) {
+                            if (cur.size() >= MAX_KEEP) {
+                                return false;
+                            }
+                            cur.push_back(llama_token_data{ u, v, 0.0f });
+                        } else if (v >= thr_tail) {
+                            const float e = expf(v - max_l);
+                            s_mid_lo += (double) e;
+                            s_mid_hi += (double) e;
+                        } else {
+                            ++n_tiny;
+                        }
+                    }
+                }
+                for (int u = n_al; u < n_vocab; ++u) {
+                    if (skip && prefilter_skip[u]) {
+                        continue;
+                    }
+                    const float v = logits[u];
+                    if (v >= thr_minp) {
+                        if (cur.size() >= MAX_KEEP) {
+                            return false;
+                        }
+                        cur.push_back(llama_token_data{ u, v, 0.0f });
+                    } else if (v >= thr_tail) {
+                        const float e = expf(v - max_l);
+                        s_mid_lo += (double) e;
+                        s_mid_hi += (double) e;
+                    } else {
+                        ++n_tiny;
+                    }
+                }
+            }
+        }
+
+        if (cur.size() < prefilter_minp_min_keep) {
+            return false;
+        }
+        if (!has_topp) {
+            out_sorted = false;
+            return true;
+        }
+
+        auto greater = [](const llama_token_data & a, const llama_token_data & b) { return a.logit > b.logit; };
+        std::stable_sort(cur.begin(), cur.end(), greater);
+
+        double s_kept = 0.0;
+        for (size_t i = 0; i < cur.size(); ++i) {
+            s_kept += (double) expf(cur[i].logit - max_l);
+        }
+
+        const double eps  = 1e-4 * (s_kept + s_mid_hi);
+        const double z_lo = std::max(s_kept, s_kept + s_mid_lo - eps);
+        const double z_hi = s_kept + s_mid_hi + (double) n_tiny * exp_tail + eps;
+
+        const double p_lo = std::max(0.0, (double) prefilter_topp - 1e-5);
+        const double p_hi = (double) prefilter_topp + 1e-5;
+
+        auto find_top_p_cut = [&](double z, double target_p) -> size_t {
+            double cum = 0.0;
+            for (size_t i = 0; i < cur.size(); ++i) {
+                cum += (double) expf(cur[i].logit - max_l) / z;
+                if (cum >= target_p && i + 1 >= prefilter_minp_min_keep) {
+                    return i + 1;
+                }
+            }
+            return cur.size();
+        };
+
+        const size_t cut_lo = find_top_p_cut(z_lo, p_lo);
+        const size_t cut_hi = find_top_p_cut(z_hi, p_hi);
+        if (cut_lo != cut_hi) {
+            return false;
+        }
+        // Require strictly distinct logits across the kept prefix (and at the cut boundary) so sort order
+        // matches llama_token_data_array_partial_sort identically.
+        const size_t check_end = std::min(cut_lo, cur.size() - 1);
+        for (size_t i = 0; i < check_end; ++i) {
+            if (!(cur[i].logit > cur[i + 1].logit)) {
+                return false;
+            }
+        }
+
+        cur.resize(cut_lo);
+        out_sorted = true;
+        return true;
+    }
+
     void reset() {
         prev.clear();
 
         llama_sampler_reset(chain);
     }
 
-    void set_logits(struct llama_context * ctx, int idx, bool allow_prefilter = true) {
+    int32_t set_logits(struct llama_context * ctx, int idx, bool allow_prefilter = true) {
         const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
         const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
         const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
@@ -256,7 +707,14 @@ struct common_sampler {
             GGML_ASSERT(logits != nullptr);
             if (allow_prefilter && prefilter_topk > 0 && set_logits_prefilter(logits, n_vocab)) {
                 cur_p = { cur.data(), cur.size(), -1, true };
-                return;
+                return 0;
+            }
+            if (allow_prefilter && prefilter_minp > 0.0f) {
+                bool is_sorted = false;
+                if (set_logits_prefilter_minp(logits, n_vocab, is_sorted)) {
+                    cur_p = { cur.data(), cur.size(), -1, is_sorted };
+                    return prefilter_minp_chain_skip;
+                }
             }
             cur.resize(n_vocab);
             for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
@@ -265,6 +723,7 @@ struct common_sampler {
         }
 
         cur_p = { cur.data(), cur.size(), -1, false };
+        return 0;
     }
 
     common_time_meas tm() {
@@ -429,6 +888,7 @@ struct common_sampler * common_sampler_init(
     }
 
     // logit bias: user biases + model suppress tokens (-INFINITY)
+    bool has_logit_bias_sampler = false;
     {
         std::vector<llama_logit_bias> merged = params.logit_bias;
 
@@ -440,6 +900,7 @@ struct common_sampler * common_sampler_init(
 
         if (!merged.empty()) {
             samplers.push_back(llama_sampler_init_logit_bias(llama_vocab_n_tokens(vocab), merged.size(), merged.data()));
+            has_logit_bias_sampler = true;
         }
     }
 
@@ -578,21 +1039,92 @@ struct common_sampler * common_sampler_init(
                     break;
             }
         }
-        if (ok && seen_top_k) {
+        auto populate_skip = [&]() {
             const int32_t n_vocab = llama_vocab_n_tokens(vocab);
             std::vector<uint8_t> skip(n_vocab, 0);
-            bool any = false;
+            std::vector<llama_token> suppress_ids;
             int32_t n_suppress = 0;
             const llama_token * suppress = llama_vocab_get_suppress_tokens(vocab, &n_suppress);
             for (int32_t i = 0; i < n_suppress; ++i) {
-                if (suppress[i] >= 0 && suppress[i] < n_vocab) { skip[suppress[i]] = 1; any = true; }
+                if (suppress[i] >= 0 && suppress[i] < n_vocab && !skip[suppress[i]]) {
+                    skip[suppress[i]] = 1;
+                    suppress_ids.push_back(suppress[i]);
+                }
             }
             for (const auto & lb : params.logit_bias) {
-                if (lb.token >= 0 && lb.token < n_vocab) { skip[lb.token] = 1; any = true; }
+                if (lb.token >= 0 && lb.token < n_vocab && !skip[lb.token]) {
+                    skip[lb.token] = 1;
+                    suppress_ids.push_back(lb.token);
+                }
             }
-            result->prefilter_topk = params.top_k;
-            if (any) {
+            if (!suppress_ids.empty()) {
                 result->prefilter_skip = std::move(skip);
+                result->prefilter_suppress_ids = std::move(suppress_ids);
+            }
+        };
+
+        if (ok && seen_top_k) {
+            result->prefilter_topk = params.top_k;
+            populate_skip();
+        } else if (pf_env && params.mirostat == 0 && !rbudget && !params.backend_sampling &&
+                   params.min_p > 0.0f && params.min_p < 1.0f) {
+            // Exact SIMD min_p (and top_p -> min_p) prefilter when top_k is disabled or after min_p.
+            bool ok_minp = true;
+            for (const auto & lb : params.logit_bias) {
+                ok_minp = ok_minp && lb.bias == -INFINITY;
+            }
+            bool seen_min_p = false;
+            bool seen_active_top_p = false;
+            int32_t chain_idx = has_logit_bias_sampler ? 1 : 0;
+            for (const auto t : params.samplers) {
+                if (!ok_minp) {
+                    break;
+                }
+                if (t == COMMON_SAMPLER_TYPE_MIN_P) {
+                    seen_min_p = true;
+                    ++chain_idx;
+                    break;
+                }
+                switch (t) {
+                    case COMMON_SAMPLER_TYPE_PENALTIES:
+                        ok_minp = params.penalty_last_n == 0 ||
+                                  (params.penalty_repeat == 1.0f && params.penalty_freq == 0.0f && params.penalty_present == 0.0f);
+                        ++chain_idx;
+                        break;
+                    case COMMON_SAMPLER_TYPE_DRY:
+                        ok_minp = params.dry_multiplier == 0.0f;
+                        ++chain_idx;
+                        break;
+                    case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
+                        ok_minp = params.top_n_sigma <= 0.0f;
+                        ++chain_idx;
+                        break;
+                    case COMMON_SAMPLER_TYPE_TOP_K:
+                        ok_minp = params.top_k <= 0;
+                        ++chain_idx;
+                        break;
+                    case COMMON_SAMPLER_TYPE_TYPICAL_P:
+                        ok_minp = params.typ_p >= 1.0f;
+                        ++chain_idx;
+                        break;
+                    case COMMON_SAMPLER_TYPE_TOP_P:
+                        if (params.top_p < 1.0f) {
+                            ok_minp = !seen_active_top_p && params.top_p > 0.0f;
+                            seen_active_top_p = true;
+                        }
+                        ++chain_idx;
+                        break;
+                    default:
+                        ok_minp = false;
+                        break;
+                }
+            }
+            if (ok_minp && seen_min_p) {
+                result->prefilter_minp = params.min_p;
+                result->prefilter_topp = seen_active_top_p ? params.top_p : 1.0f;
+                result->prefilter_minp_min_keep = std::max<size_t>(1, params.min_keep);
+                result->prefilter_minp_chain_skip = chain_idx;
+                populate_skip();
             }
         }
     }
@@ -681,7 +1213,12 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .rng     = */ gsmpl->rng,
     };
     res->prefilter_topk = gsmpl->prefilter_topk;
+    res->prefilter_minp = gsmpl->prefilter_minp;
+    res->prefilter_topp = gsmpl->prefilter_topp;
+    res->prefilter_minp_min_keep = gsmpl->prefilter_minp_min_keep;
+    res->prefilter_minp_chain_skip = gsmpl->prefilter_minp_chain_skip;
     res->prefilter_skip = gsmpl->prefilter_skip;
+    res->prefilter_suppress_ids = gsmpl->prefilter_suppress_ids;
     return res;
 }
 
@@ -704,6 +1241,13 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
     dst->rng        = src->rng;
     dst->t_total_us = src->t_total_us;
+    dst->prefilter_topk = src->prefilter_topk;
+    dst->prefilter_minp = src->prefilter_minp;
+    dst->prefilter_topp = src->prefilter_topp;
+    dst->prefilter_minp_min_keep = src->prefilter_minp_min_keep;
+    dst->prefilter_minp_chain_skip = src->prefilter_minp_chain_skip;
+    dst->prefilter_skip = src->prefilter_skip;
+    dst->prefilter_suppress_ids = src->prefilter_suppress_ids;
 }
 
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl) {
@@ -787,7 +1331,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
     const bool apply_grmr_first = grammar_first && grammar_should_apply(gsmpl);
-    gsmpl->set_logits(ctx, idx, !apply_grmr_first);
+    const int32_t skip_chain = gsmpl->set_logits(ctx, idx, !apply_grmr_first);
     const int64_t tr2 = ggml_time_us();
 
     // Check if a backend sampler has already sampled a token in which case we
@@ -820,7 +1364,14 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         llama_sampler_apply(grmr, &cur_p);
     }
 
-    llama_sampler_apply(chain, &cur_p);
+    if (skip_chain > 0) {
+        const int32_t n_chain = llama_sampler_chain_n(chain);
+        for (int32_t i = skip_chain; i < n_chain; ++i) {
+            llama_sampler_apply(llama_sampler_chain_get(chain, i), &cur_p);
+        }
+    } else {
+        llama_sampler_apply(chain, &cur_p);
+    }
 
     id = cur_p.data[cur_p.selected].id;
     sampler_trace(tr1 - tr0, tr2 - tr1, ggml_time_us() - tr2, cur_p.size, false);
