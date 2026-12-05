@@ -524,6 +524,38 @@ static __global__ void sparse_attn_combine(
         const int64_t n_rows, const int n_split) {
     const int64_t row = blockIdx.x;
 
+    __shared__ float sw[64];
+    __shared__ float s_inv;
+    if (n_split <= 64) {
+        if (threadIdx.x == 0) {
+            float M = -INFINITY;
+            for (int sp = 0; sp < n_split; ++sp) {
+                M = fmaxf(M, part_ml[sp*n_rows + row].x);
+            }
+            float L = 0.0f;
+            for (int sp = 0; sp < n_split; ++sp) {
+                const float2 ml = part_ml[sp*n_rows + row];
+                const float w = ml.x == -INFINITY ? 0.0f : expf(ml.x - M);
+                sw[sp] = w;
+                L += ml.x == -INFINITY ? 0.0f : ml.y*w;
+            }
+            s_inv = L > 0.0f ? 1.0f/L : 0.0f;
+        }
+        __syncthreads();
+        const float inv = s_inv;
+        for (int d = threadIdx.x; d < DV; d += blockDim.x) {
+            float acc = 0.0f;
+            for (int sp = 0; sp < n_split; ++sp) {
+                const float w = sw[sp];
+                if (w != 0.0f) {
+                    acc += part_o[(sp*n_rows + row)*DV + d]*w;
+                }
+            }
+            dst[row*DV + d] = acc*inv;
+        }
+        return;
+    }
+
     float M = -INFINITY;
     for (int sp = 0; sp < n_split; ++sp) {
         M = fmaxf(M, part_ml[sp*n_rows + row].x);

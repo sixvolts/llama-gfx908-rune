@@ -267,6 +267,7 @@ bool ggml_cuda_mm_thin_f16_supported(const ggml_tensor * src0, const ggml_tensor
         return false;
     }
     return src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32
+        && ggml_get_op_params_i32(dst, 0) != GGML_PREC_F32
         && (M <= max_m || K <= max_k || mmq_shape) && N >= min_n && K % 64 == 0
         && src0->ne[2] == src1->ne[2] && src0->ne[3] == 1 && src1->ne[3] == 1 && dst->ne[2] == src1->ne[2]
         && src0->nb[0] == ggml_type_size(src0->type) && src0->nb[1] == ggml_row_size(src0->type, K)

@@ -428,10 +428,6 @@ ggml_tensor * llama_model_glm5next::graph::build_indexer(
     ggml_tensor * pooled_rd = ggml_view_3d(ctx0, kbuf, d_idx, n_kv, n_stream,
             kbuf->nb[2], kbuf->nb[3], 2*d_idx*kbuf->nb[0]);
 
-    ggml_tensor * pool_k = ggml_get_rows(ctx0, pooled_rd, inp_kp->pool_reps);
-    pool_k = ggml_reshape_4d(ctx0, pool_k, d_idx, n_pools, 1, n_stream);
-    cb(pool_k, "indexer_pool_k", il);
-
     // no rope: n_rot() is 0 for the whole text tower
     ggml_tensor * iq = ggml_mul_mat(ctx0, layer.indexer_attn_q_b, qr);
     iq = ggml_reshape_4d(ctx0, iq, d_idx, n_ihead, n_tps, n_stream);
@@ -443,6 +439,12 @@ ggml_tensor * llama_model_glm5next::graph::build_indexer(
     w = ggml_reshape_4d(ctx0, w, n_ihead, n_tps, 1, n_stream);
     w = ggml_scale(ctx0, w, 1.0f/sqrtf(float(d_idx*n_ihead)));
     cb(w, "indexer_weights", il);
+
+    // Build pool_k right before ggml_lightning_indexer so the decode F16-indexed fusion
+    // (GET_ROWS -> RESHAPE -> RESHAPE -> LIGHTNING_INDEXER) matches contiguously in the graph.
+    ggml_tensor * pool_k = ggml_get_rows(ctx0, pooled_rd, inp_kp->pool_reps);
+    pool_k = ggml_reshape_4d(ctx0, pool_k, d_idx, n_pools, 1, n_stream);
+    cb(pool_k, "indexer_pool_k", il);
 
     ggml_tensor * pool_score = nullptr;
 

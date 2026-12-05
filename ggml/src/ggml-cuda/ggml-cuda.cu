@@ -2065,6 +2065,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         // mean KLD at 8k (0.0131 vs 0.0069) for ~1.7% of trunk GPU time; GGML_MMQ_DENSE_THIN_M=1024 re-enables it.
         static const int64_t thin_m = [] { const char * e = getenv("GGML_MMQ_DENSE_THIN_M"); return e ? atoll(e) : 0; }();
         if (GGML_CUDA_CC_IS_CDNA1(cc) && src0->type == GGML_TYPE_Q8_0 && ne11 > 128
+                && ggml_get_op_params_i32(dst, 0) != GGML_PREC_F32
                 && ((min_m > 0 && ne01 >= min_m) || (thin_m > 0 && ne01 <= thin_m))
                 && ne00 % 256 == 0 && ne02 == 1 && ne03 == 1 && ggml_is_contiguous(src0) && ggml_is_contiguous(src1)) {
             mm_path("mmq-dense-rule");
@@ -4713,6 +4714,62 @@ bool ggml_cuda_fd_buffer_is_cuda(ggml_backend_buffer_t buffer) {
     return ggml_backend_buffer_is_cuda(buffer);
 }
 
+#if defined(GGML_USE_HIP)
+// Decode fusion: GET_ROWS(pooled_rd [F16], pool_reps [I32]) -> (reshape views) -> LIGHTNING_INDEXER (n_batch <= 8).
+// Reads F16 pooled K directly via pool_reps and promotes to F32 on load (bit-exact with k_get_rows_float + decode_f32),
+// eliminating 12 get_rows launches/step and halving indexer K L2 footprint at 98k (12.6 -> 6.3 MB).
+// GGML_CUDA_LI_F16_FUSE=0 disables.
+static int ggml_cuda_try_fuse_li_f16_idx(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool on = !(getenv("GGML_CUDA_LI_F16_FUSE") && atoi(getenv("GGML_CUDA_LI_F16_FUSE")) == 0);
+    static const bool li_dec_on = !(getenv("GGML_CUDA_LI_DECODE") && atoi(getenv("GGML_CUDA_LI_DECODE")) == 0);
+    if (!on || !li_dec_on) {
+        return 0;
+    }
+    const ggml_tensor * gr = cgraph->nodes[i];
+    if (gr->op != GGML_OP_GET_ROWS || gr->type != GGML_TYPE_F32 || !dsv4_hc_uses1(cgraph, i)) {
+        return 0;
+    }
+    const ggml_tensor * k_f16 = gr->src[0];
+    const ggml_tensor * reps  = gr->src[1];
+    if (!k_f16 || !reps || k_f16->type != GGML_TYPE_F16 || reps->type != GGML_TYPE_I32 ||
+        k_f16->ne[0] != 128 || k_f16->nb[0] != sizeof(half) || reps->nb[0] != sizeof(int32_t) ||
+        ((uintptr_t) k_f16->data % 4) != 0 || (k_f16->nb[1] % 4) != 0 || (k_f16->nb[2] % 4) != 0) {
+        return 0;
+    }
+    const int j = dsv4_hc_next(cgraph, i + 1);
+    if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_LIGHTNING_INDEXER) {
+        return 0;
+    }
+    // Every intermediate view node between i and j must be a single-use view of gr
+    for (int u = i + 1; u < j; ++u) {
+        if (cgraph->nodes[u]->view_src != gr || !dsv4_hc_uses1(cgraph, u)) {
+            return 0;
+        }
+    }
+    ggml_tensor * li = cgraph->nodes[j];
+    const ggml_tensor * q = li->src[0];
+    const ggml_tensor * k = li->src[1];
+    const ggml_tensor * w = li->src[2];
+    const ggml_tensor * m = li->src[3];
+    if (!q || !k || !w || !m || k->view_src != gr ||
+        li->type != GGML_TYPE_F32 || q->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || m->type != GGML_TYPE_F16) {
+        return 0;
+    }
+    const int64_t n_embd   = q->ne[0];
+    const int64_t n_head   = q->ne[1];
+    const int64_t n_batch  = q->ne[2];
+    const int64_t n_stream = q->ne[3];
+    const int64_t n_pools  = li->ne[0];
+    if (n_embd != 128 || (n_head != 32 && n_head != 64) || n_batch < 1 || n_batch > 8 ||
+        reps->ne[0] != n_pools || reps->ne[1] != n_stream || k_f16->ne[2] != n_stream ||
+        !dsv4_hc_disjoint(li, k_f16) || !dsv4_hc_disjoint(li, reps)) {
+        return 0;
+    }
+    ggml_cuda_lightning_indexer_f16_idx(*cuda_ctx, li, k_f16, reps);
+    return j - i;
+}
+#endif
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     static bool disable_fusion = getenv("GGML_CUDA_DISABLE_FUSION") != nullptr && std::atoi(getenv("GGML_CUDA_DISABLE_FUSION"));
@@ -4750,6 +4807,14 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             ggml_cuda_fd_count(FD_KPOOL);
             return km.last - i;
         }
+#if defined(GGML_USE_HIP)
+        {
+            const int skip = ggml_cuda_try_fuse_li_f16_idx(cuda_ctx, cgraph, i);
+            if (skip > 0) {
+                return skip;
+            }
+        }
+#endif
     }
 
     if (node->op == GGML_OP_CONT) {
@@ -6321,6 +6386,28 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                     }
                 }
             }
+            // hc_post + hc_mix (+ norm tail) at decode widths (nt <= 8): keeping px/pr/pp/pc alive across mix/mul
+            // costs only ~512 KiB at nt<=8 (avoids 32 MiB prefill overhead) and eliminates hc_post_check declines.
+            if (node->op == GGML_OP_DSV4_HC_POST && node->ne[2] <= 8) {
+                const int im = dsv4_hc_next(cgraph, i + 1);
+                if (im < cgraph->n_nodes && cgraph->nodes[im]->op == GGML_OP_DSV4_HC_MIX && cgraph->nodes[im]->src[0] == node) {
+                    ggml_tensor * mix = cgraph->nodes[im];
+                    for (int s = 0; s < 4; ++s) {
+                        if (node->src[s] != nullptr) {
+                            params->add_alloc_dep(params->user_data, node->src[s], mix);
+                        }
+                    }
+                    const int ir = dsv4_hc_next(cgraph, im + 1);
+                    if (ir + 1 < cgraph->n_nodes && cgraph->nodes[ir]->op == GGML_OP_RMS_NORM && cgraph->nodes[ir + 1]->op == GGML_OP_MUL &&
+                            cgraph->nodes[ir]->src[0]->view_src == mix) {
+                        for (int s = 0; s < 4; ++s) {
+                            if (node->src[s] != nullptr) {
+                                params->add_alloc_dep(params->user_data, node->src[s], cgraph->nodes[ir + 1]);
+                            }
+                        }
+                    }
+                }
+            }
             // hc_mix + its pre-mix row's RMS_NORM -> MUL (ggml_cuda_try_fuse_hc_norm): the fused norm is not the
             // standalone rms_norm bit for bit, and the tail is declined when the MUL output lands on x / mix
             if (node->op == GGML_OP_DSV4_HC_MIX) {
@@ -6329,6 +6416,23 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                         cgraph->nodes[ir]->src[0]->view_src == node) {
                     params->add_alloc_dep(params->user_data, node->src[0], cgraph->nodes[ir + 1]);
                     params->add_alloc_dep(params->user_data, node, cgraph->nodes[ir + 1]);
+                }
+            }
+            // kda_conv_l2 (decode, n_t <= 8): keep conv_in alive across silu/l2[0]/l2[1], and silu alive across l2[0]/l2[1]
+            if (node->op == GGML_OP_SSM_CONV && node->ne[1] <= 8 && node->src[0] != nullptr) {
+                const int j3 = dsv4_hc_next(cgraph, i + 1);
+                if (j3 < cgraph->n_nodes && dsv4_hc_unary(cgraph->nodes[j3], GGML_UNARY_OP_SILU) && cgraph->nodes[j3]->src[0] == node) {
+                    ggml_tensor * silu = cgraph->nodes[j3];
+                    const int j4 = dsv4_hc_next(cgraph, j3 + 1);
+                    const int j5 = j4 < cgraph->n_nodes ? dsv4_hc_next(cgraph, j4 + 1) : cgraph->n_nodes;
+                    if (j5 < cgraph->n_nodes && cgraph->nodes[j4]->op == GGML_OP_L2_NORM && cgraph->nodes[j5]->op == GGML_OP_L2_NORM &&
+                            cgraph->nodes[j4]->src[0]->view_src == silu && cgraph->nodes[j5]->src[0]->view_src == silu) {
+                        params->add_alloc_dep(params->user_data, node->src[0], silu);
+                        params->add_alloc_dep(params->user_data, node->src[0], cgraph->nodes[j4]);
+                        params->add_alloc_dep(params->user_data, node->src[0], cgraph->nodes[j5]);
+                        params->add_alloc_dep(params->user_data, silu, cgraph->nodes[j4]);
+                        params->add_alloc_dep(params->user_data, silu, cgraph->nodes[j5]);
+                    }
                 }
             }
             if (node->op == GGML_OP_MUL_MAT && i + 2 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT &&
