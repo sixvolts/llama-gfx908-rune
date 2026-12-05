@@ -239,12 +239,12 @@ struct moe_q6K_half {
 };
 
 // N dwords from a 2-byte aligned address: N + 1 dword-aligned loads (N % 4 == 0: 16-byte vectors at dword alignment)
-// shifted by the address' byte offset. The extra dword stays inside the block for every use below.
+// shifted by the address' byte offset. Preserve addrspace(1) provenance via p - sh so gfx908 emits global_load
+// (flat_load increments lgkmcnt and stalls HBM prefetch at every LDS wait).
 template <int N>
 static __device__ __forceinline__ void moe_load_a2(const uint8_t * p, int (&out)[N]) {
-    const uintptr_t a  = (uintptr_t) p;
-    const int     * q  = (const int *) (a & ~(uintptr_t) 3);
-    const int       sh = a & 3;
+    const int   sh = (int) ((uintptr_t) p & 3);
+    const int * q  = (const int *) (p - sh);
     int raw[N + 1];
 #pragma unroll
     for (int i = 0; i < N/4; ++i) {

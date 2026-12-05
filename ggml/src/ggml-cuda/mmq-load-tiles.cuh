@@ -2184,10 +2184,11 @@ template <int J, bool fallback> struct mmq_x_prefetch<GGML_TYPE_Q6_K, J, fallbac
         return i;
     }
     // 5 dwords from the dword boundary at or below p, and p's byte offset to it
+    // Subtract sh from p instead of casting through uintptr_t so LLVM preserves addrspace(1) and emits global_load
+    // instead of flat_load (flat_load increments lgkmcnt on gfx908, stalling prefetch at the first ds_read wait).
     static __device__ __forceinline__ void load5(const uint8_t * p, int (&raw)[5], int & sh) {
-        const uintptr_t a = (uintptr_t) p;
-        const int * q = (const int *) (a & ~(uintptr_t) 3);
-        sh = a & 3;
+        sh = (int) ((uintptr_t) p & 3);
+        const int * q = (const int *) (p - sh);
         const int4 v = *((const int4 *) q);
         raw[0] = v.x; raw[1] = v.y; raw[2] = v.z; raw[3] = v.w;
         raw[4] = q[4];

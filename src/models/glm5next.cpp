@@ -501,6 +501,7 @@ ggml_tensor * llama_model_glm5next::graph::build_indexer(
         if (pb == nullptr) {
             pb = ggml_view_4d(ctx0, inp_kp->pool_bias, 1, n_pools, n_tps, n_stream,
                     ggml_element_size(inp_kp->pool_bias), inp_kp->pool_bias->nb[1], inp_kp->pool_bias->nb[2], 0);
+            ggml_set_name(pb, "kpool_pool_bias_4d");
             inp_kp->pool_bias_4d = pb;
         }
         ggml_tensor * pv = ggml_get_rows(ctx0, pb, sel); // F32 [1, select_k, n_tps, n_stream]

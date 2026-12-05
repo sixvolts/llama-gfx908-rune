@@ -1733,9 +1733,13 @@ static const void * ggml_backend_sched_stage_input(ggml_backend_sched_t sched, c
     if (nbytes == 0) {
         return nullptr;
     }
+    // Full-span views (e.g. kpool_pool_bias_f16 + kpool_pool_bias_4d) carry the exact same bytes as view_src:
+    // share one staged pinned buffer & one host memcpy instead of duplicating 33.6 MB per copy.
+    const ggml_tensor * key = (input->view_src != nullptr && input->data == input->view_src->data &&
+                               ggml_nbytes(input->view_src) == nbytes) ? input->view_src : input;
     ggml_backend_sched::ggml_sched_stage * st = nullptr;
     for (int i = 0; i < sched->n_stages; i++) {
-        if (strncmp(sched->stages[i].name, input->name, GGML_MAX_NAME) == 0) {
+        if (strncmp(sched->stages[i].name, key->name, GGML_MAX_NAME) == 0) {
             st = &sched->stages[i];
             break;
         }
@@ -1747,10 +1751,10 @@ static const void * ggml_backend_sched_stage_input(ggml_backend_sched_t sched, c
         sched->stages = (ggml_backend_sched::ggml_sched_stage *) realloc(sched->stages, (sched->n_stages + 1) * sizeof(sched->stages[0]));
         st = &sched->stages[sched->n_stages++];
         memset(st, 0, sizeof(*st));
-        strncpy(st->name, input->name, GGML_MAX_NAME - 1);
+        strncpy(st->name, key->name, GGML_MAX_NAME - 1);
     }
     if (st->gen[c] == sched->compute_gen) {
-        if (st->input[c] != input) {
+        if (st->input[c] != key) {
             return nullptr;   // two inputs with the same name in one graph: do not share the slot
         }
     } else {
@@ -1806,7 +1810,7 @@ static const void * ggml_backend_sched_stage_input(ggml_backend_sched_t sched, c
         if (ggml_host_trace_on()) { ggml_host_trace("stg_m", c, (int64_t) nbytes); }
         memcpy(ggml_backend_buffer_get_base(st->buf[c]), input->data, nbytes);
         st->gen[c]   = sched->compute_gen;
-        st->input[c] = input;
+        st->input[c] = key;
         st->used[c]  = 0;
     }
     st->used[c] |= 1ull << split_backend_id;

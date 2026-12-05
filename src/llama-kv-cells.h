@@ -71,8 +71,9 @@ struct llama_kv_inc_state {
 
     std::vector<int32_t> pool_cells; // kpool: [kpool*n_pools], as in the output
     std::vector<int32_t> pool_reps;  // kpool: [n_pools], as in the output
-    std::vector<int32_t> filled;     // kpool: [n_pools] cells per pool, 0 outside the run
-    std::vector<float>   vals;       // kpool: pool_bias row of a query that sees every pool; kv_pos: [n_kv] output
+    std::vector<int32_t>     filled;   // kpool: [n_pools] cells per pool, 0 outside the run
+    std::vector<float>       vals;     // kpool: pool_bias row (F32); kv_pos: [n_kv] output
+    std::vector<ggml_fp16_t> vals_f16; // kpool: pool_bias row (F16)
 };
 
 // meta information about KV cells that can be part of multiple sequences at the same time
