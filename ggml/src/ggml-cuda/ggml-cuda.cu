@@ -843,8 +843,192 @@ struct ggml_backend_cuda_buffer_context {
     }
 };
 
+// Persistent F16 weight side-cache for rocBLAS Q8_0 prefill GEMMs (Wave 3B).
+// Model Q8_0 weights are immutable; caching their exact dequantize_block_q8_0_f16 output eliminates
+// repeated full-weight dequantization on every prompt ubatch while remaining 100% bit-exact.
+// Off switch: GGML_CUDA_F16_WEIGHT_CACHE=0.
+struct ggml_cuda_f16_weight_key {
+    const void * src_ptr;
+    int64_t      nelements;
+    ggml_type    src_type;
+
+    bool operator<(const ggml_cuda_f16_weight_key & o) const {
+        if (src_ptr != o.src_ptr) return src_ptr < o.src_ptr;
+        if (nelements != o.nelements) return nelements < o.nelements;
+        return src_type < o.src_type;
+    }
+};
+
+struct ggml_cuda_f16_weight_entry {
+    half * ptr;
+    size_t nbytes;
+    size_t src_nbytes;
+};
+
+struct ggml_cuda_f16_weight_cache_dev {
+    std::mutex mutex;
+    std::atomic<bool> has_entries{false};
+    size_t used_bytes = 0;
+    std::map<ggml_cuda_f16_weight_key, ggml_cuda_f16_weight_entry> entries;
+};
+
+static ggml_cuda_f16_weight_cache_dev * ggml_cuda_f16_weight_cache() {
+    static auto * cache = new ggml_cuda_f16_weight_cache_dev[GGML_CUDA_MAX_DEVICES];
+    return cache;
+}
+
+static void ggml_cuda_f16_weight_cache_evict_range(int device, const void * base, size_t size) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || base == nullptr || size == 0) {
+        return;
+    }
+    auto & dev = ggml_cuda_f16_weight_cache()[device];
+    if (!dev.has_entries.load(std::memory_order_relaxed)) {
+        return;
+    }
+    const uintptr_t lo = (uintptr_t) base;
+    const uintptr_t hi = lo + size;
+    std::vector<half *> to_free;
+    {
+        std::lock_guard<std::mutex> lock(dev.mutex);
+        for (auto it = dev.entries.begin(); it != dev.entries.end(); ) {
+            const uintptr_t p = (uintptr_t) it->first.src_ptr;
+            if (p < hi && p + it->second.src_nbytes > lo) {
+                to_free.push_back(it->second.ptr);
+                dev.used_bytes -= it->second.nbytes;
+                it = dev.entries.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (dev.entries.empty()) {
+            dev.has_entries.store(false, std::memory_order_relaxed);
+        }
+    }
+    if (!to_free.empty()) {
+        int prev_dev = -1;
+        (void) cudaGetDevice(&prev_dev);
+        ggml_cuda_set_device(device);
+        for (half * p : to_free) {
+            (void) cudaFree(p);
+        }
+        if (prev_dev >= 0 && prev_dev != device) {
+            ggml_cuda_set_device(prev_dev);
+        }
+    }
+}
+
+static const half * ggml_cuda_f16_weight_cache_lookup_or_populate(
+        int device,
+        const ggml_tensor * src0,
+        to_fp16_cuda_t convert_func,
+        cudaStream_t main_stream) {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_F16_WEIGHT_CACHE");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    if (!enabled || device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return nullptr;
+    }
+    if (src0->type != GGML_TYPE_Q8_0 || src0->data == nullptr) {
+        return nullptr;
+    }
+    ggml_backend_buffer_t buf = src0->buffer ? src0->buffer : (src0->view_src ? src0->view_src->buffer : nullptr);
+    if (buf == nullptr || ggml_backend_buffer_get_usage(buf) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        return nullptr;
+    }
+
+    const int64_t ne = ggml_nelements(src0);
+    if (ne <= 0) {
+        return nullptr;
+    }
+    const size_t f16_bytes = (size_t) ne * sizeof(half);
+
+    static const size_t max_tensor_bytes = [] {
+        const char * e = getenv("GGML_CUDA_F16_WEIGHT_CACHE_MAX_TENSOR_MB");
+        const size_t mb = e ? (size_t) std::max(0, atoi(e)) : 128u;
+        return mb * 1024u * 1024u;
+    }();
+    static const size_t max_dev_bytes = [] {
+        const char * e = getenv("GGML_CUDA_F16_WEIGHT_CACHE_MB");
+        const size_t mb = e ? (size_t) std::max(0, atoi(e)) : 1024u;
+        return mb * 1024u * 1024u;
+    }();
+    static const size_t reserve_bytes = [] {
+        const char * e = getenv("GGML_CUDA_F16_WEIGHT_CACHE_RESERVE_MB");
+        const size_t mb = e ? (size_t) std::max(0, atoi(e)) : 1536u;
+        return mb * 1024u * 1024u;
+    }();
+
+    if (f16_bytes > max_tensor_bytes || f16_bytes > max_dev_bytes) {
+        return nullptr;
+    }
+
+    const ggml_cuda_f16_weight_key key{ src0->data, ne, src0->type };
+    auto & dev = ggml_cuda_f16_weight_cache()[device];
+
+    {
+        std::lock_guard<std::mutex> lock(dev.mutex);
+        auto it = dev.entries.find(key);
+        if (it != dev.entries.end()) {
+            return it->second.ptr;
+        }
+        if (dev.used_bytes + f16_bytes > max_dev_bytes) {
+            return nullptr;
+        }
+    }
+
+    // Never allocate during HIP/CUDA stream capture (the warmup call runs eagerly and populates the cache).
+#ifdef GGML_USE_HIP
+    hipStreamCaptureStatus cap_status = hipStreamCaptureStatusNone;
+    if (hipStreamIsCapturing(main_stream, &cap_status) != hipSuccess || cap_status != hipStreamCaptureStatusNone) {
+        return nullptr;
+    }
+#else
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(main_stream, &cap_status) != cudaSuccess || cap_status != cudaStreamCaptureStatusNone) {
+        return nullptr;
+    }
+#endif
+
+    size_t mem_free = 0, mem_total = 0;
+    if (cudaMemGetInfo(&mem_free, &mem_total) != cudaSuccess || mem_free < f16_bytes + reserve_bytes) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+
+    void * raw_ptr = nullptr;
+    if (cudaMalloc(&raw_ptr, f16_bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    half * f16_ptr = (half *) raw_ptr;
+
+    // Weights are immutable and already resident; dequantize on cudaStreamPerThread and sync so the cached
+    // F16 buffer is immediately visible to all streams and graph captures without draining main_stream.
+    convert_func(src0->data, f16_ptr, ne, cudaStreamPerThread);
+    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+
+    {
+        std::lock_guard<std::mutex> lock(dev.mutex);
+        auto it = dev.entries.find(key);
+        if (it != dev.entries.end()) {
+            (void) cudaFree(f16_ptr);
+            return it->second.ptr;
+        }
+        if (dev.used_bytes + f16_bytes > max_dev_bytes) {
+            (void) cudaFree(f16_ptr);
+            return nullptr;
+        }
+        dev.entries.emplace(key, ggml_cuda_f16_weight_entry{ f16_ptr, f16_bytes, ggml_nbytes(src0) });
+        dev.used_bytes += f16_bytes;
+        dev.has_entries.store(true, std::memory_order_relaxed);
+    }
+    return f16_ptr;
+}
+
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    ggml_cuda_f16_weight_cache_evict_range(ctx->device, ctx->dev_ptr, buffer->size);
     delete ctx;
 }
 
@@ -883,6 +1067,7 @@ static bool ggml_cuda_h2d_kernel_copy(int device, cudaStream_t stream, void * de
 
 static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    ggml_cuda_f16_weight_cache_evict_range(ctx->device, (const char *) tensor->data + offset, size);
 
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemsetAsync((char *) tensor->data + offset, value, size, cudaStreamPerThread));
@@ -891,6 +1076,7 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
 
 static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    ggml_cuda_f16_weight_cache_evict_range(ctx->device, (const char *) tensor->data + offset, size);
 
     ggml_cuda_set_device(ctx->device);
     if (!ggml_cuda_h2d_kernel_copy(ctx->device, cudaStreamPerThread, (char *) tensor->data + offset, data, size)) {
@@ -912,6 +1098,9 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
 static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    if (n_copies > 0) {
+        ggml_cuda_f16_weight_cache_evict_range(ctx->device, (const char *) tensor->data + offset, (n_copies - 1) * stride_tensor + size);
+    }
 
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemcpy2DAsync(
@@ -960,6 +1149,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
 
 static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    ggml_cuda_f16_weight_cache_evict_range(ctx->device, ctx->dev_ptr, buffer->size);
 
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemsetAsync(ctx->dev_ptr, value, buffer->size, cudaStreamPerThread));
@@ -1573,17 +1763,27 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     if (src0->type == compute_type) {
         src0_ptr = (const cuda_t *) src0->data;
     } else {
-        src0_alloc.alloc(ggml_nelements(src0));
-
         if (ggml_is_contiguously_allocated(src0)) {
             const auto convert_func = traits::convert(src0->type);
             GGML_ASSERT(convert_func != nullptr);
-            convert_func(src0->data, src0_alloc.get(), ggml_nelements(src0), main_stream);
+            const cuda_t * cached_ptr = nullptr;
+            if constexpr (compute_type == GGML_TYPE_F16) {
+                cached_ptr = (const cuda_t *) ggml_cuda_f16_weight_cache_lookup_or_populate(
+                    ctx.device, src0, convert_func, main_stream);
+            }
+            if (cached_ptr != nullptr) {
+                src0_ptr = cached_ptr;
+            } else {
+                src0_alloc.alloc(ggml_nelements(src0));
+                convert_func(src0->data, src0_alloc.get(), ggml_nelements(src0), main_stream);
+                src0_ptr = src0_alloc.get();
+            }
             const size_t src0_bs = ggml_blck_size(src0->type);
             s01 *= src0_bs;
             s02 *= src0_bs;
             s03 *= src0_bs;
         } else {
+            src0_alloc.alloc(ggml_nelements(src0));
             const auto convert_func = traits::convert_nc(src0->type);
             GGML_ASSERT(convert_func != nullptr);
             convert_func(src0->data, src0_alloc.get(), ne00, ne01, ne02, ne03, s01, s02, s03, main_stream);
@@ -1591,8 +1791,8 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
             s02 = ne01*s01;
             s03 = ne02*s02;
             is_src0_cont_2 = true;
+            src0_ptr = src0_alloc.get();
         }
-        src0_ptr = src0_alloc.get();
     }
 
     if (src1->type == compute_type) {
