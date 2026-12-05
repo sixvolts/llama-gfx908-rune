@@ -72,6 +72,141 @@ static __global__ void top_k_radix_init(top_k_radix_state * states, int nrows, i
 }
 
 template<int BLOCK_SIZE, int RADIX_BITS>
+static __global__ void top_k_radix_init_v2(
+        top_k_radix_state * __restrict__ states,
+        int * __restrict__ global_hist,
+        int k) {
+    constexpr int NBINS = 1 << RADIX_BITS;
+    static_assert(BLOCK_SIZE == NBINS, "one thread per bin");
+
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    global_hist[(size_t) row * NBINS + tid] = 0;
+    if (tid == 0) {
+        states[row] = {0, 0, k};
+    }
+}
+
+template<int BLOCK_SIZE, int RADIX_BITS>
+static __global__ void top_k_radix_histogram_v2(
+        const float * __restrict__ src,
+        const top_k_radix_state * __restrict__ states,
+        int * __restrict__ global_hist,
+        int ncols,
+        int blocks_per_row,
+        int shift) {
+    constexpr int NBINS = 1 << RADIX_BITS;
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    static_assert(BLOCK_SIZE == NBINS, "one thread per bin");
+
+    const int row = blockIdx.x / blocks_per_row;
+    const int row_block = blockIdx.x % blocks_per_row;
+    const int tid = threadIdx.x;
+    const int lane = tid % warp_size;
+    const float * row_src = src + (size_t) row * ncols;
+    __shared__ int histogram[NBINS];
+
+    histogram[tid] = 0;
+    __syncthreads();
+
+    const top_k_radix_state state = states[row];
+    const int stride = blocks_per_row * BLOCK_SIZE;
+    for (int base = row_block * BLOCK_SIZE; base < ncols; base += stride) {
+        const int col = base + tid;
+        bool valid = false;
+        int bin = 0;
+        if (col < ncols) {
+            const uint32_t key = top_k_float_to_ordered(row_src[col]);
+            valid = (key & state.prefix_mask) == state.prefix;
+            bin = (key >> shift) & (NBINS - 1);
+        }
+        unsigned long long act = __ballot(valid);
+        while (act) {
+            const int leader = __ffsll(act) - 1;
+            const int b = __shfl(bin, leader, warp_size);
+            const unsigned long long same = __ballot(valid && bin == b);
+            if (lane == leader) {
+                atomicAdd(&histogram[b], (int) __popcll(same));
+            }
+            if (bin == b) {
+                valid = false;
+            }
+            act &= ~same;
+        }
+    }
+    __syncthreads();
+
+    const int c = histogram[tid];
+    if (c != 0) {
+        atomicAdd(&global_hist[(size_t) row * NBINS + tid], c);
+    }
+}
+
+template<int BLOCK_SIZE, int RADIX_BITS>
+static __global__ void top_k_radix_select_v2(
+        int * __restrict__ global_hist,
+        top_k_radix_state * __restrict__ states,
+        int shift) {
+    constexpr int NBINS = 1 << RADIX_BITS;
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps = NBINS / warp_size;
+    static_assert(BLOCK_SIZE == NBINS, "one thread per bin");
+
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid % warp_size;
+    const int warp = tid / warp_size;
+    const size_t off = (size_t) row * NBINS + tid;
+
+    const int count = global_hist[off];
+    if (shift > 0) {
+        global_hist[off] = 0;
+    }
+
+    __shared__ int warp_total[nwarps];
+    __shared__ int warp_chosen[nwarps];
+
+    int sfx = count;
+#pragma unroll
+    for (int off_w = 1; off_w < warp_size; off_w <<= 1) {
+        const int v = __shfl_down(sfx, off_w, warp_size);
+        if (lane + off_w < warp_size) {
+            sfx += v;
+        }
+    }
+    if (lane == 0) {
+        warp_total[warp] = sfx;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int w = 0; w < nwarps; ++w) {
+        if (w > warp) {
+            sfx += warp_total[w];
+        }
+    }
+
+    const top_k_radix_state state0 = states[row];
+    const unsigned long long m = __ballot(tid > 0 && sfx >= state0.rank);
+    if (lane == 0) {
+        warp_chosen[warp] = m ? (warp * warp_size + (63 - __clzll(m))) : 0;
+    }
+    __syncthreads();
+
+    int chosen = 0;
+#pragma unroll
+    for (int w = 0; w < nwarps; ++w) {
+        chosen = max(chosen, warp_chosen[w]);
+    }
+    if (tid == chosen) {
+        top_k_radix_state state = state0;
+        state.rank -= sfx - count;
+        state.prefix |= (uint32_t) tid << shift;
+        state.prefix_mask |= (uint32_t) (NBINS - 1) << shift;
+        states[row] = state;
+    }
+}
+
+template<int BLOCK_SIZE, int RADIX_BITS>
 static __global__ void top_k_radix_histogram(
         const float * __restrict__ src,
         const top_k_radix_state * __restrict__ states,
@@ -208,22 +343,26 @@ static __global__ void top_k_radix_count_greater(
     const int row = blockIdx.x / blocks_per_row;
     const int row_block = blockIdx.x % blocks_per_row;
     const int tid = threadIdx.x;
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps = BLOCK_SIZE / warp_size;
+    const int lane = tid % warp_size;
+    const int warp = tid / warp_size;
     const float * row_src = src + (size_t) row * ncols;
     const uint32_t prefix = states[row].prefix;
-    __shared__ int total;
-    __shared__ int eq_total;   // ties of this block's contiguous chunk, for the parallel tie gather
-
-    if (tid == 0) {
-        total    = 0;
-        eq_total = 0;
-    }
-    __syncthreads();
+    __shared__ int warp_gt[nwarps];
+    __shared__ int warp_eq[nwarps];
 
     int count = 0;
     for (int col = row_block * BLOCK_SIZE + tid; col < ncols; col += blocks_per_row * BLOCK_SIZE) {
         count += top_k_float_to_ordered(row_src[col]) > prefix;
     }
-    atomicAdd(&total, count);   // integer: order-independent
+#pragma unroll
+    for (int off = warp_size / 2; off > 0; off >>= 1) {
+        count += __shfl_down(count, off, warp_size);
+    }
+    if (lane == 0) {
+        warp_gt[warp] = count;
+    }
     // the ties of this block's contiguous chunk [row_block*eq_chunk, ...) (eq_counts null: the serial
     // top_k_radix_gather_equal is used)
     if (eq_counts != nullptr) {
@@ -232,15 +371,31 @@ static __global__ void top_k_radix_count_greater(
         for (int col = row_block * eq_chunk + tid; col < c_end; col += BLOCK_SIZE) {
             eq += top_k_float_to_ordered(row_src[col]) == prefix;
         }
-        atomicAdd(&eq_total, eq);
+#pragma unroll
+        for (int off = warp_size / 2; off > 0; off >>= 1) {
+            eq += __shfl_down(eq, off, warp_size);
+        }
+        if (lane == 0) {
+            warp_eq[warp] = eq;
+        }
     }
     __syncthreads();
 
     if (tid == 0) {
-        if (eq_counts != nullptr) {
-            eq_counts[blockIdx.x] = eq_total;
+        int total = 0;
+#pragma unroll
+        for (int w = 0; w < nwarps; ++w) {
+            total += warp_gt[w];
         }
         block_counts[blockIdx.x] = total;
+        if (eq_counts != nullptr) {
+            int eq_total = 0;
+#pragma unroll
+            for (int w = 0; w < nwarps; ++w) {
+                eq_total += warp_eq[w];
+            }
+            eq_counts[blockIdx.x] = eq_total;
+        }
     }
 }
 
@@ -388,21 +543,38 @@ static void top_k_radix_cuda(
     const int blocks_per_row = std::min((ncols + 1023) / 1024, 64);
 
     ggml_cuda_pool_alloc<top_k_radix_state> states_alloc(pool, nrows);
-    ggml_cuda_pool_alloc<int> histograms_alloc(pool, (size_t) nrows * blocks_per_row * NBINS);
     top_k_radix_state * states = states_alloc.get();
-    int * histograms = histograms_alloc.get();
 
-    static const bool scan = [] { const char * e = getenv("GGML_CUDA_TOPK_SCAN"); return e == nullptr || atoi(e) != 0; }();
-
-    top_k_radix_init<<<(nrows + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(states, nrows, k);
-
+    static const bool radix_v2 = [] { const char * e = getenv("GGML_CUDA_TOPK_RADIX_V2"); return e == nullptr || atoi(e) != 0; }();
     const dim3 row_grid(blocks_per_row * nrows);
-    for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS) {
-        top_k_radix_histogram<BLOCK_SIZE, RADIX_BITS>
-            <<<row_grid, BLOCK_SIZE, 0, stream>>>(
-                src, states, histograms, ncols, blocks_per_row, shift);
-        top_k_radix_select<BLOCK_SIZE, RADIX_BITS>
-            <<<nrows, BLOCK_SIZE, 0, stream>>>(histograms, states, blocks_per_row, shift, scan);
+
+    if (radix_v2) {
+        ggml_cuda_pool_alloc<int> global_hist_alloc(pool, (size_t) nrows * NBINS);
+        int * global_hist = global_hist_alloc.get();
+
+        top_k_radix_init_v2<BLOCK_SIZE, RADIX_BITS><<<nrows, BLOCK_SIZE, 0, stream>>>(states, global_hist, k);
+        for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS) {
+            top_k_radix_histogram_v2<BLOCK_SIZE, RADIX_BITS>
+                <<<row_grid, BLOCK_SIZE, 0, stream>>>(
+                    src, states, global_hist, ncols, blocks_per_row, shift);
+            top_k_radix_select_v2<BLOCK_SIZE, RADIX_BITS>
+                <<<nrows, BLOCK_SIZE, 0, stream>>>(global_hist, states, shift);
+        }
+    } else {
+        ggml_cuda_pool_alloc<int> histograms_alloc(pool, (size_t) nrows * blocks_per_row * NBINS);
+        int * histograms = histograms_alloc.get();
+
+        static const bool scan = [] { const char * e = getenv("GGML_CUDA_TOPK_SCAN"); return e == nullptr || atoi(e) != 0; }();
+
+        top_k_radix_init<<<(nrows + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(states, nrows, k);
+
+        for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS) {
+            top_k_radix_histogram<BLOCK_SIZE, RADIX_BITS>
+                <<<row_grid, BLOCK_SIZE, 0, stream>>>(
+                    src, states, histograms, ncols, blocks_per_row, shift);
+            top_k_radix_select<BLOCK_SIZE, RADIX_BITS>
+                <<<nrows, BLOCK_SIZE, 0, stream>>>(histograms, states, blocks_per_row, shift, scan);
+        }
     }
 
     // The parallel tie gather re-reads every row once more in count_greater; it wins at decode row counts (1 + drafts per
