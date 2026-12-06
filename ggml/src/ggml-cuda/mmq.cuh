@@ -1385,30 +1385,29 @@ static __global__ void mul_mat_q(
 // load dynamically, the row tiles of one expert run concurrently (activation tile shared in L2), and no tile is split
 // along K (no fixup pass). Numerics: every tile is the full-K sum in the same order as an unsplit stream-k tile; only
 // the tiles that stream-k happened to split at a CU boundary (fixup = partial + partial) round differently.
-// 1-wave prefix scan (zero barriers, zero LDS): replaces 1024-thread 20-barrier Hillis-Steele scan (126 launches/ubatch).
 static __global__ void mmq_moe_build_tile_list(
         const int32_t * __restrict__ expert_bounds, int2 * __restrict__ tile_list, const int n_experts, const int J, const int ntiles_max) {
-    constexpr int W = ggml_cuda_get_physical_warp_size();
-    const int lane = threadIdx.x;
+    __shared__ int s[1024];
     int carry = 0;
-    for (int e0 = 0; e0 < n_experts; e0 += W) {
-        const int e = e0 + lane;
+    for (int e0 = 0; e0 < n_experts; e0 += blockDim.x) {
+        const int e = e0 + threadIdx.x;
         const int n = e < n_experts ? (expert_bounds[e + 1] - expert_bounds[e] + J - 1) / J : 0;
-        int inc = n;
-#pragma unroll
-        for (int off = 1; off < W; off <<= 1) {
-            const int v = __shfl_up(inc, off, W);
-            if (lane >= off) {
-                inc += v;
-            }
+        s[threadIdx.x] = n;
+        __syncthreads();
+        for (int off = 1; off < (int) blockDim.x; off <<= 1) {
+            const int v = (int) threadIdx.x >= off ? s[threadIdx.x - off] : 0;
+            __syncthreads();
+            s[threadIdx.x] += v;
+            __syncthreads();
         }
-        const int start = carry + inc - n;
+        const int start = carry + s[threadIdx.x] - n;
         for (int i = 0; i < n && start + i < ntiles_max; ++i) {
             tile_list[start + i] = make_int2(e, i);
         }
-        carry += __shfl(inc, W - 1, W);
+        carry += s[blockDim.x - 1];
+        __syncthreads();
     }
-    for (int i = carry + lane; i < ntiles_max; i += W) {
+    for (int i = carry + threadIdx.x; i < ntiles_max; i += blockDim.x) {
         tile_list[i] = make_int2(-1, 0);
     }
 }
@@ -1679,7 +1678,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
         // sum_e ceil(rows_e/J) <= total_rows/J + n_experts
         const int ntiles_max = (int) (args.ncols_dst / config.J + args.nchannels_y);
         ggml_cuda_pool_alloc<int2> tile_list(ctx.pool(id), ntiles_max);
-        mmq_moe_build_tile_list<<<1, ggml_cuda_info().devices[id].warp_size, 0, stream>>>(args.expert_bounds, tile_list.ptr, (int) args.nchannels_y, config.J, ntiles_max);
+        mmq_moe_build_tile_list<<<1, 1024, 0, stream>>>(args.expert_bounds, tile_list.ptr, (int) args.nchannels_y, config.J, ntiles_max);
         CUDA_CHECK(cudaGetLastError());
         const dim3 block_nums_moe(nty, ntiles_max, 1);
         mul_mat_q_moe_tiled<type, J, fallback><<<block_nums_moe, block_dims, nbytes_shared, stream>>>

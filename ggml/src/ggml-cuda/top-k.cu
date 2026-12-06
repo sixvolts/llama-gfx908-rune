@@ -96,13 +96,11 @@ static __global__ void top_k_radix_histogram_v2(
         int blocks_per_row,
         int shift) {
     constexpr int NBINS = 1 << RADIX_BITS;
-    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     static_assert(BLOCK_SIZE == NBINS, "one thread per bin");
 
     const int row = blockIdx.x / blocks_per_row;
     const int row_block = blockIdx.x % blocks_per_row;
     const int tid = threadIdx.x;
-    const int lane = tid % warp_size;
     const float * row_src = src + (size_t) row * ncols;
     __shared__ int histogram[NBINS];
 
@@ -110,28 +108,12 @@ static __global__ void top_k_radix_histogram_v2(
     __syncthreads();
 
     const top_k_radix_state state = states[row];
-    const int stride = blocks_per_row * BLOCK_SIZE;
-    for (int base = row_block * BLOCK_SIZE; base < ncols; base += stride) {
-        const int col = base + tid;
-        bool valid = false;
-        int bin = 0;
-        if (col < ncols) {
-            const uint32_t key = top_k_float_to_ordered(row_src[col]);
-            valid = (key & state.prefix_mask) == state.prefix;
-            bin = (key >> shift) & (NBINS - 1);
-        }
-        unsigned long long act = __ballot(valid);
-        while (act) {
-            const int leader = __ffsll(act) - 1;
-            const int b = __shfl(bin, leader, warp_size);
-            const unsigned long long same = __ballot(valid && bin == b);
-            if (lane == leader) {
-                atomicAdd(&histogram[b], (int) __popcll(same));
-            }
-            if (bin == b) {
-                valid = false;
-            }
-            act &= ~same;
+    for (int col = row_block * BLOCK_SIZE + tid;
+         col < ncols;
+         col += blocks_per_row * BLOCK_SIZE) {
+        const uint32_t key = top_k_float_to_ordered(row_src[col]);
+        if ((key & state.prefix_mask) == state.prefix) {
+            atomicAdd(&histogram[(key >> shift) & (NBINS - 1)], 1);
         }
     }
     __syncthreads();
