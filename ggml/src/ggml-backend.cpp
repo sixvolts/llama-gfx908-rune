@@ -1771,6 +1771,7 @@ static const void * ggml_backend_sched_stage_input(ggml_backend_sched_t sched, c
                 }
             }
         }
+        st->used[c] = 0;
         if (st->buf[c] == NULL || ggml_backend_buffer_get_size(st->buf[c]) < nbytes) {
             if (ggml_host_trace_on()) { ggml_host_trace("stg_a", c, (int64_t) nbytes); }   // regrow (pinned free = device sync)
             ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(sched->backends[split_backend_id]));

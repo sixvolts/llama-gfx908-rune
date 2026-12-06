@@ -882,7 +882,7 @@ static void ggml_cuda_f16_weight_cache_evict_range(int device, const void * base
         return;
     }
     auto & dev = ggml_cuda_f16_weight_cache()[device];
-    if (!dev.has_entries.load(std::memory_order_relaxed)) {
+    if (!dev.has_entries.load(std::memory_order_acquire)) {
         return;
     }
     const uintptr_t lo = (uintptr_t) base;
@@ -901,7 +901,7 @@ static void ggml_cuda_f16_weight_cache_evict_range(int device, const void * base
             }
         }
         if (dev.entries.empty()) {
-            dev.has_entries.store(false, std::memory_order_relaxed);
+            dev.has_entries.store(false, std::memory_order_release);
         }
     }
     if (!to_free.empty()) {
@@ -1021,7 +1021,7 @@ static const half * ggml_cuda_f16_weight_cache_lookup_or_populate(
         }
         dev.entries.emplace(key, ggml_cuda_f16_weight_entry{ f16_ptr, f16_bytes, ggml_nbytes(src0) });
         dev.used_bytes += f16_bytes;
-        dev.has_entries.store(true, std::memory_order_relaxed);
+        dev.has_entries.store(true, std::memory_order_release);
     }
     return f16_ptr;
 }
@@ -1122,6 +1122,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
     if (ggml_backend_buffer_is_cuda(src->buffer)) {
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
+        ggml_cuda_f16_weight_cache_evict_range(dst_ctx->device, dst->data, ggml_nbytes(src));
         // compare the backing physical devices: distinct virtual devices may share one physical GPU,
         // in which case a same-device copy (not a peer copy) is required
         const int src_physical = ggml_cuda_get_physical_device(src_ctx->device);
@@ -2859,6 +2860,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+    ggml_cuda_f16_weight_cache_evict_range(cuda_ctx->device, (const char *) tensor->data + offset, size);
 
     if (!ggml_cuda_h2d_kernel_copy(cuda_ctx->device, cuda_ctx->stream(), (char *) tensor->data + offset, data, size)) {
         CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
@@ -2882,6 +2884,9 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+    if (n_copies > 0) {
+        ggml_cuda_f16_weight_cache_evict_range(cuda_ctx->device, (const char *) tensor->data + offset, (n_copies - 1) * stride_tensor + size);
+    }
 
     CUDA_CHECK(cudaMemcpy2DAsync(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cuda_ctx->stream()));
@@ -3331,6 +3336,8 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
 #endif // NDEBUG
         return false;
     }
+
+    ggml_cuda_f16_weight_cache_evict_range(cuda_ctx_dst->device, dst->data, ggml_nbytes(dst));
 
     if (backend_src != backend_dst) {
         // copy on src stream

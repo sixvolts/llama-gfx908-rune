@@ -35,11 +35,11 @@ static inline float hmax8_avx2(__m256 v) {
 }
 
 __attribute__((target("avx2,fma")))
-static inline void block_exp_bounds_64_avx2(const float * __restrict__ ptr, float max_l, double & out_lo, double & out_hi) {
+static inline void block_exp_bounds_64_avx2(const float * __restrict__ ptr, float max_l, double & out_lo, double & out_hi, int & out_n_lo) {
     const __m256 v_max   = _mm256_set1_ps(max_l);
     const __m256 v_l2e   = _mm256_set1_ps(1.4426950408889634f);
     const __m256 v_ymin  = _mm256_set1_ps(-30.0f);
-    const __m256 v_xmin  = _mm256_set1_ps(-20.79f);
+    const __m256 v_xmin  = _mm256_set1_ps(-15.0f);
     const __m256 v_one   = _mm256_set1_ps(1.0f);
     const __m256 v_c1    = _mm256_set1_ps(0.69314718f);
     const __m256 v_c2    = _mm256_set1_ps(0.24022650f);
@@ -51,6 +51,7 @@ static inline void block_exp_bounds_64_avx2(const float * __restrict__ ptr, floa
 
     __m256 acc_lo = _mm256_setzero_ps();
     __m256 acc_hi = _mm256_setzero_ps();
+    int n_lo = 0;
     for (int i = 0; i < 64; i += 8) {
         const __m256 v    = _mm256_loadu_ps(ptr + i);
         const __m256 x    = _mm256_sub_ps(v, v_max);
@@ -62,6 +63,7 @@ static inline void block_exp_bounds_64_avx2(const float * __restrict__ ptr, floa
         const __m256 base = _mm256_fmadd_ps(f, _mm256_fmadd_ps(f, v_c2, v_c1), v_one);
         const __m256 f3   = _mm256_mul_ps(_mm256_mul_ps(f, f), f);
         const __m256 mask = _mm256_cmp_ps(x, v_xmin, _CMP_GE_OQ);
+        n_lo += __builtin_popcount((unsigned) _mm256_movemask_ps(mask));
         const __m256 elo  = _mm256_and_ps(mask, _mm256_mul_ps(_mm256_mul_ps(p2, _mm256_fmadd_ps(v_c3lo, f3, base)), v_slo_s));
         const __m256 ehi  = _mm256_mul_ps(_mm256_mul_ps(p2, _mm256_fmadd_ps(v_c3hi, f3, base)), v_shi_s);
         acc_lo = _mm256_add_ps(acc_lo, elo);
@@ -77,6 +79,7 @@ static inline void block_exp_bounds_64_avx2(const float * __restrict__ ptr, floa
     }
     out_lo += sl;
     out_hi += sh;
+    out_n_lo += n_lo;
 }
 
 __attribute__((target("avx2,fma")))
@@ -91,11 +94,14 @@ static bool prefilter_minp_scan_avx2(
         std::vector<llama_token_data> & cur,
         double & s_mid_lo,
         double & s_mid_hi,
+        int & n_mid_lo,
         int & n_tiny) {
     constexpr int B = 64;
     constexpr size_t MAX_KEEP = 4096;
     constexpr float TAIL_DROP = 20.0f;
+    constexpr float LO_DROP   = 15.0f;
     const float thr_tail = max_l - TAIL_DROP;
+    const float thr_lo   = max_l - LO_DROP;
     const double exp_tail = (double) expf(-TAIL_DROP);
     const bool skip = !prefilter_skip.empty();
     const int n_al = n_vocab & ~(B - 1);
@@ -125,7 +131,7 @@ static bool prefilter_minp_scan_avx2(
             continue;
         }
         if (bmax < thr_minp) {
-            block_exp_bounds_64_avx2(logits + t0, max_l, s_mid_lo, s_mid_hi);
+            block_exp_bounds_64_avx2(logits + t0, max_l, s_mid_lo, s_mid_hi, n_mid_lo);
             continue;
         }
         for (int u = t0; u < t0 + B; ++u) {
@@ -140,7 +146,10 @@ static bool prefilter_minp_scan_avx2(
                 cur.push_back(llama_token_data{ u, v, 0.0f });
             } else if (v >= thr_tail) {
                 const float e = expf(v - max_l);
-                s_mid_lo += (double) e;
+                if (v >= thr_lo) {
+                    s_mid_lo += (double) e;
+                    ++n_mid_lo;
+                }
                 s_mid_hi += (double) e;
             } else {
                 ++n_tiny;
@@ -160,7 +169,10 @@ static bool prefilter_minp_scan_avx2(
         } else if (has_topp) {
             if (v >= thr_tail) {
                 const float e = expf(v - max_l);
-                s_mid_lo += (double) e;
+                if (v >= thr_lo) {
+                    s_mid_lo += (double) e;
+                    ++n_mid_lo;
+                }
                 s_mid_hi += (double) e;
             } else {
                 ++n_tiny;
@@ -508,16 +520,18 @@ struct common_sampler {
 
         const bool has_topp = prefilter_topp < 1.0f;
         constexpr float TAIL_DROP = 20.0f;
+        constexpr float LO_DROP   = 15.0f;
         const double exp_tail = (double) expf(-TAIL_DROP);
         double s_mid_lo = 0.0;
         double s_mid_hi = 0.0;
+        int n_mid_lo = 0;
         int n_tiny = 0;
 
 #ifdef COMMON_SAMPLING_X86_AVX2
         if (use_avx2) {
             if (!prefilter_minp_scan_avx2(logits, n_vocab, thr_minp, max_l, has_topp,
                                           prefilter_skip, prefilter_suppress_ids,
-                                          cur, s_mid_lo, s_mid_hi, n_tiny)) {
+                                          cur, s_mid_lo, s_mid_hi, n_mid_lo, n_tiny)) {
                 return false;
             }
         } else
@@ -562,6 +576,7 @@ struct common_sampler {
                 }
             } else {
                 const float thr_tail = max_l - TAIL_DROP;
+                const float thr_lo   = max_l - LO_DROP;
                 const float thr_scan = std::min(thr_minp, thr_tail);
                 for (int t0 = 0; t0 < n_al; t0 += B) {
                     float m[8];
@@ -593,7 +608,10 @@ struct common_sampler {
                             cur.push_back(llama_token_data{ u, v, 0.0f });
                         } else if (v >= thr_tail) {
                             const float e = expf(v - max_l);
-                            s_mid_lo += (double) e;
+                            if (v >= thr_lo) {
+                                s_mid_lo += (double) e;
+                                ++n_mid_lo;
+                            }
                             s_mid_hi += (double) e;
                         } else {
                             ++n_tiny;
@@ -612,7 +630,10 @@ struct common_sampler {
                         cur.push_back(llama_token_data{ u, v, 0.0f });
                     } else if (v >= thr_tail) {
                         const float e = expf(v - max_l);
-                        s_mid_lo += (double) e;
+                        if (v >= thr_lo) {
+                            s_mid_lo += (double) e;
+                            ++n_mid_lo;
+                        }
                         s_mid_hi += (double) e;
                     } else {
                         ++n_tiny;
@@ -638,8 +659,13 @@ struct common_sampler {
         }
 
         const double eps  = 1e-4 * (s_kept + s_mid_hi);
-        const double z_lo = std::max(s_kept, s_kept + s_mid_lo - eps);
-        const double z_hi = s_kept + s_mid_hi + (double) n_tiny * exp_tail + eps;
+        // Account for worst-case FP32 round-to-nearest-even drift (+/- 0.5 ULP per add) in llama_sampler_softmax_impl
+        const double z_est = s_kept + s_mid_hi + (double) n_tiny * exp_tail + eps;
+        const double ulp_hi = (double) (std::nextafter((float) (z_est * 1.05), FLT_MAX) - (float) (z_est * 1.05));
+        const double fp32_slack_lo = (double) (n_mid_lo + (int) cur.size()) * 0.5 * ulp_hi;
+        const double fp32_slack_hi = (double) (n_vocab - n_tiny) * 0.5 * ulp_hi;
+        const double z_lo = std::max(s_kept * (1.0 - 1e-5), s_kept + s_mid_lo - eps - fp32_slack_lo);
+        const double z_hi = z_est + fp32_slack_hi;
 
         const double p_lo = std::max(0.0, (double) prefilter_topp - 1e-5);
         const double p_hi = (double) prefilter_topp + 1e-5;
@@ -1212,6 +1238,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur_p   = */ gsmpl->cur_p,
         /* .rng     = */ gsmpl->rng,
     };
+    res->cur_p.data = res->cur_p.data ? res->cur.data() : nullptr;
     res->prefilter_topk = gsmpl->prefilter_topk;
     res->prefilter_minp = gsmpl->prefilter_minp;
     res->prefilter_topp = gsmpl->prefilter_topp;
