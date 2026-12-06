@@ -336,3 +336,228 @@ void ggml_cuda_mm_thin_f16(ggml_backend_cuda_context & ctx, const ggml_tensor * 
         mm_thin_f16_launch<8, 32, 1>(ctx, src0, src1, dst);
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// gfx908 prefill: thin F32 x F32 projections (e.g. GLM-5.3 MoE router ffn_gate_inp [4096, 288] x [4096, 512]) on
+// v_mfma_f32_16x16x4f32. Pure FP32 inputs and FP32 accumulation (tolerance class: MFMA K-summation order only;
+// GGML_CUDA_F32_MFMA_ROUTER=0 restores rocBLAS SGEMM).
+//
+// Each 4-wave (256-thread) block computes ROWS = 16*R output rows x 64 tokens (16 tokens/wave), streaming double-
+// buffered KC = 64 float chunks of W into LDS (stride KC + 4 floats -> 16-byte aligned, optimal bank layout) and
+// loading X directly into registers via 16-byte float4 loads. Within each 16-wide k-step s, lane (l16, g) holds
+// k = c*KC + 16*s + 4*g + {0..3} for both X and W and runs 4 MFMAs (same permutation on both operands -> exact dot).
+// Split-K reuses mm_thin_f16_reduce (deterministic split order, no atomics).
+// ---------------------------------------------------------------------------------------------------------------------
+template <int R, int KC>
+__launch_bounds__(THIN_NW*64, 2)
+static __global__ void mm_thin_f32_mfma(
+        const float * __restrict__ W, const float * __restrict__ X, float * __restrict__ D, float * __restrict__ part,
+        const int M, const int K, const int N, const int64_t sw, const int64_t sx, const int64_t sd,
+        const int chunks_per_split) {
+#if defined(AMD_MFMA_AVAILABLE)
+    constexpr int ROWS = 16*R;
+    constexpr int LS   = KC + 4;                      // floats per LDS row: 16-byte aligned, 4-bank stagger
+    constexpr int NG   = ROWS*(KC/4) / (THIN_NW*64);  // float4 weight loads per thread per chunk
+    constexpr int NS   = KC/16;                       // 16-wide k-groups per chunk (4 MFMAs each)
+    static_assert(NG >= 1 && ROWS*(KC/4) % (THIN_NW*64) == 0, "bad thin f32 tile");
+    static_assert(KC % 16 == 0, "KC must be a multiple of 16");
+
+    __shared__ __align__(16) float sW[2][ROWS*LS];
+
+    const int tid  = threadIdx.x;
+    const int w    = tid / 64;
+    const int lane = tid % 64;
+    const int l16  = lane % 16;
+    const int g    = lane / 16;
+
+    const int tok0  = blockIdx.x*(16*THIN_NW) + 16*w;
+    const int row0  = blockIdx.y*ROWS;
+    const int split = blockIdx.z;
+
+    const int nchunks_total = K / KC;
+    const int c0 = split*chunks_per_split;
+    const int c1 = min(nchunks_total, c0 + chunks_per_split);
+
+    const float * xrow = X + (int64_t) min(tok0 + l16, N - 1)*sx;
+
+    const float * wptr[NG];
+    int           wlds[NG];
+#pragma unroll
+    for (int n = 0; n < NG; ++n) {
+        const int gi  = tid + THIN_NW*64*n;
+        const int r   = gi / (KC/4);
+        const int sub = gi % (KC/4);
+        const int row = min(row0 + r, M - 1);
+        wptr[n] = W + (int64_t) row*sw + 4*sub;
+        wlds[n] = r*LS + 4*sub;
+    }
+
+    thin_float4 xr[NS];
+    auto load_x = [&](const int c) {
+        const int64_t off = (int64_t) c*KC;
+#pragma unroll
+        for (int s = 0; s < NS; ++s) {
+            xr[s] = *(const thin_float4 *) (xrow + off + 16*s + 4*g);
+        }
+    };
+
+    thin_float4 acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        acc[r] = thin_float4{0.0f, 0.0f, 0.0f, 0.0f};
+    }
+
+    if (c0 < c1) {
+        const int64_t off0 = (int64_t) c0*KC;
+        thin_float4 w0[NG];
+#pragma unroll
+        for (int n = 0; n < NG; ++n) {
+            w0[n] = *(const thin_float4 *) (wptr[n] + off0);
+        }
+        load_x(c0);
+#pragma unroll
+        for (int n = 0; n < NG; ++n) {
+            *(thin_float4 *) &sW[0][wlds[n]] = w0[n];
+        }
+    }
+    __syncthreads();
+
+    for (int c = c0; c < c1; ++c) {
+        const int buf = (c - c0) & 1;
+
+        thin_float4 a[NS];
+#pragma unroll
+        for (int s = 0; s < NS; ++s) {
+            a[s] = xr[s];
+        }
+
+        const bool next = c + 1 < c1;
+        thin_float4 wnext[NG];
+        if (next) {
+            const int64_t off = (int64_t) (c + 1)*KC;
+#pragma unroll
+            for (int n = 0; n < NG; ++n) {
+                wnext[n] = *(const thin_float4 *) (wptr[n] + off);
+            }
+            load_x(c + 1);
+        }
+
+#pragma unroll
+        for (int s = 0; s < NS; ++s) {
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const thin_float4 b = *(const thin_float4 *) &sW[buf][(16*r + l16)*LS + 16*s + 4*g];
+                acc[r] = __builtin_amdgcn_mfma_f32_16x16x4f32(a[s][0], b[0], acc[r], 0, 0, 0);
+                acc[r] = __builtin_amdgcn_mfma_f32_16x16x4f32(a[s][1], b[1], acc[r], 0, 0, 0);
+                acc[r] = __builtin_amdgcn_mfma_f32_16x16x4f32(a[s][2], b[2], acc[r], 0, 0, 0);
+                acc[r] = __builtin_amdgcn_mfma_f32_16x16x4f32(a[s][3], b[3], acc[r], 0, 0, 0);
+            }
+        }
+
+        if (next) {
+#pragma unroll
+            for (int n = 0; n < NG; ++n) {
+                *(thin_float4 *) &sW[buf ^ 1][wlds[n]] = wnext[n];
+            }
+        }
+        __syncthreads();
+    }
+
+    // acc[r][v] = D[token tok0 + 4*g + v][row row0 + 16*r + l16]
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int row = row0 + 16*r + l16;
+        if (row >= M) {
+            continue;
+        }
+#pragma unroll
+        for (int v = 0; v < 4; ++v) {
+            const int tok = tok0 + 4*g + v;
+            if (tok >= N) {
+                continue;
+            }
+            if (part) {
+                part[((int64_t) split*N + tok)*M + row] = acc[r][v];
+            } else {
+                D[(int64_t) tok*sd + row] = acc[r][v];
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(W, X, D, part, M, K, N, sw, sx, sd, chunks_per_split);
+    NO_DEVICE_CODE;
+#endif // defined(AMD_MFMA_AVAILABLE)
+}
+
+bool ggml_cuda_mm_thin_f32_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) {
+    static const bool    on    = thin_env("GGML_CUDA_F32_MFMA_ROUTER", 1) != 0;
+    static const int64_t max_m = thin_env("GGML_CUDA_F32_MFMA_MAX_M", 512);
+    static const int64_t min_n = thin_env("GGML_CUDA_F32_MFMA_MIN_N", 64);
+    if (!on || !GGML_CUDA_CC_IS_CDNA1(cc)) {
+        return false;
+    }
+    const int64_t K = src0->ne[0];
+    const int64_t M = src0->ne[1];
+    const int64_t N = src1->ne[1];
+    return src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32
+        && M > 64 && M <= max_m && N >= min_n && K >= 64 && K % 64 == 0
+        && src0->ne[2] == 1 && src1->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[3] == 1
+        && dst->ne[2] == 1 && dst->ne[3] == 1
+        && src0->nb[0] == sizeof(float) && src0->nb[1] % 16 == 0 && (uintptr_t) src0->data % 16 == 0
+        && src1->nb[0] == sizeof(float) && src1->nb[1] % 16 == 0 && (uintptr_t) src1->data % 16 == 0
+        && dst->nb[0] == sizeof(float)
+        && N < INT32_MAX/4 && M*N < INT32_MAX;
+}
+
+template <int R, int KC>
+static void mm_thin_f32_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    const int M = src0->ne[1];
+    const int K = src0->ne[0];
+    const int N = src1->ne[1];
+    const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
+    cudaStream_t stream = ctx.stream();
+
+    const int ntok = (N + 16*THIN_NW - 1) / (16*THIN_NW);
+    const int nrow = (M + 16*R - 1) / (16*R);
+    const int nchk = K / KC;
+
+    static const int64_t target_per_cu = thin_env("GGML_CUDA_F32_MFMA_BLOCKS_PER_CU", 2);
+    static const int64_t min_chunks    = thin_env("GGML_CUDA_F32_MFMA_MIN_CHUNKS", 4);
+    const int64_t target = target_per_cu*nsm;
+    int ns = 1;
+    if ((int64_t) ntok*nrow < nsm) {
+        ns = (int) std::min<int64_t>((target + ntok*nrow - 1)/(ntok*nrow), std::max<int64_t>(1, nchk/min_chunks));
+    }
+    const int cps = (nchk + ns - 1) / ns;
+    ns = (nchk + cps - 1) / cps;
+
+    const float * W = (const float *) src0->data;
+    const float * X = (const float *) src1->data;
+    float       * D = (float *) dst->data;
+    const int64_t sw = src0->nb[1] / sizeof(float);
+    const int64_t sx = src1->nb[1] / sizeof(float);
+    const int64_t sd = dst->nb[1]  / sizeof(float);
+
+    ggml_cuda_pool_alloc<float> part(ctx.pool());
+    if (ns > 1) {
+        part.alloc((size_t) ns*N*M);
+    }
+    const dim3 grid(ntok, nrow, ns);
+    mm_thin_f32_mfma<R, KC><<<grid, THIN_NW*64, 0, stream>>>(
+        W, X, D, ns > 1 ? part.ptr : nullptr, M, K, N, sw, sx, sd, cps);
+    CUDA_CHECK(cudaGetLastError());
+    if (ns > 1) {
+        const int64_t n = (int64_t) N*M;
+        mm_thin_f16_reduce<<<(n + 255)/256, 256, 0, stream>>>(part.ptr, D, M, N, ns, sd);
+        CUDA_CHECK(cudaGetLastError());
+    }
+}
+
+void ggml_cuda_mm_thin_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    const int64_t M = src0->ne[1];
+    if (M % 48 == 0 || M % 32 != 0) {
+        mm_thin_f32_launch<3, 64>(ctx, src0, src1, dst);
+    } else {
+        mm_thin_f32_launch<2, 64>(ctx, src0, src1, dst);
+    }
+}

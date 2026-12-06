@@ -2229,6 +2229,13 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             return;
         }
     }
+    // gfx908 prefill: thin F32 x F32 projections (e.g. MoE router ffn_gate_inp [4096, 288] x [4096, 512]) on
+    // v_mfma_f32_16x16x4f32 (pure FP32; avoids rocBLAS SGEMM 20/120 CU under-occupancy). GGML_CUDA_F32_MFMA_ROUTER=0 disables.
+    if (ggml_cuda_mm_thin_f32_supported(src0, src1, dst, cc)) {
+        mm_path("thin-f32");
+        ggml_cuda_mm_thin_f32(ctx, src0, src1, dst);
+        return;
+    }
     if (ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
         mm_path("mmf");
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
