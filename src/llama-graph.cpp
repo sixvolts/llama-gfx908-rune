@@ -1190,8 +1190,10 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
     res &= inp_rs->s_copy_main->ne[0]  == params.ubatch.n_seqs;
     res &= inp_rs->s_copy_extra->ne[0] == mctx->get_recr()->get_n_rs() - params.ubatch.n_seqs;
 
-    res &= inp_rs->head == mctx->get_recr()->get_head();
-    res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    if (mctx->get_recr()->has_state()) {
+        res &= inp_rs->head == mctx->get_recr()->get_head();
+        res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    }
 
     return res;
 }
@@ -1234,8 +1236,10 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
     res &= inp_rs->s_copy_main->ne[0]  == params.ubatch.n_seqs;
     res &= inp_rs->s_copy_extra->ne[0] == mctx->get_recr()->get_n_rs() - params.ubatch.n_seqs;
 
-    res &= inp_rs->head == mctx->get_recr()->get_head();
-    res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    if (mctx->get_recr()->has_state()) {
+        res &= inp_rs->head == mctx->get_recr()->get_head();
+        res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    }
 
     return res;
 }
@@ -1322,8 +1326,10 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
     res &= inp_rs->s_copy_main->ne[0]  == params.ubatch.n_seqs;
     res &= inp_rs->s_copy_extra->ne[0] == mctx->get_recr()->get_n_rs() - params.ubatch.n_seqs;
 
-    res &= inp_rs->head == mctx->get_recr()->get_head();
-    res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    if (mctx->get_recr()->has_state()) {
+        res &= inp_rs->head == mctx->get_recr()->get_head();
+        res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    }
 
     return res;
 }
@@ -3609,10 +3615,13 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
     const int64_t n_seqs = ubatch.n_seqs;
 
     inp->s_copy = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_rs);
+    ggml_set_name(inp->s_copy, "rs_s_copy");
     ggml_set_input(inp->s_copy);
 
     inp->s_copy_main  = ggml_view_1d(ctx0, inp->s_copy, n_seqs, 0);
+    ggml_set_name(inp->s_copy_main, "rs_s_copy_main");
     inp->s_copy_extra = ggml_view_1d(ctx0, inp->s_copy, n_rs - n_seqs, n_seqs * inp->s_copy->nb[0]);
+    ggml_set_name(inp->s_copy_extra, "rs_s_copy_extra");
 
     inp->head = mctx_cur->get_head();
     inp->rs_z = mctx_cur->get_rs_z();
@@ -3744,15 +3753,25 @@ llm_graph_input_kpool * llm_graph_context::build_inp_kpool(
         ggml_set_input(inp->pool_cells);
         ggml_set_name(inp->pool_cells, "kpool_pool_cells");
 
-        inp->pool_bias = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_pools, n_tps, n_stream);
+        // When fused_lid is on, store pool_bias as F16 directly on host (0.0f and -INFINITY are exact in F16):
+        // pool_bias_f16 is then a zero-cost reshape view instead of a ggml_cast on ROCm0, eliminating the 5 non-peer
+        // ROCm0 -> ROCm4..8 host-staged ring transfers and ~270-537 MiB VRAM/GPU. LLAMA_KPOOL_BIAS_F16=0 reverts.
+        static const bool pb_f16 = !(getenv("LLAMA_KPOOL_BIAS_F16") && atoi(getenv("LLAMA_KPOOL_BIAS_F16")) == 0);
+        const ggml_type pb_type  = (cparams.fused_lid && pb_f16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+
+        inp->pool_bias = ggml_new_tensor_3d(ctx0, pb_type, n_pools, n_tps, n_stream);
         ggml_set_input(inp->pool_bias);
         ggml_set_name(inp->pool_bias, "kpool_pool_bias");
 
         // the fused indexer wants f16; built once, shared by every indexer layer
         if (cparams.fused_lid) {
-            inp->pool_bias_f16 = ggml_cast(ctx0,
-                    ggml_reshape_4d(ctx0, inp->pool_bias, n_pools, n_tps, 1, n_stream),
-                    GGML_TYPE_F16);
+            if (pb_type == GGML_TYPE_F16) {
+                inp->pool_bias_f16 = ggml_reshape_4d(ctx0, inp->pool_bias, n_pools, n_tps, 1, n_stream);
+            } else {
+                inp->pool_bias_f16 = ggml_cast(ctx0,
+                        ggml_reshape_4d(ctx0, inp->pool_bias, n_pools, n_tps, 1, n_stream),
+                        GGML_TYPE_F16);
+            }
             ggml_set_name(inp->pool_bias_f16, "kpool_pool_bias_f16");
         }
 

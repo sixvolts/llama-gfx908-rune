@@ -982,8 +982,11 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         using XP = mmq_x_prefetch<type, J, fallback>;
         constexpr int NY = GGML_PAD(J * MMQ_TILE_Y_K, nwarps * warp_size) / (nwarps * warp_size);
         const int tid = threadIdx.y*warp_size + threadIdx.x;
-        auto kloop = [&](auto nyc_) {
-            constexpr int NYC = decltype(nyc_)::value;
+        // Pass compile-time J_CAP alongside NYC so vec_dot constant-folds NJ outside the K loop:
+        // collapses NYC x NJ code size 4-6x (fits MI100 32 KB L1I) and eliminates 2 runtime branches/K-iter.
+        auto kloop = [&](auto nyc_, auto j_cap_) {
+            constexpr int NYC   = decltype(nyc_)::value;
+            constexpr int J_CAP = decltype(j_cap_)::value;
             typename XP::regs xr;
             int y0r[NYC];
             int y1r[NYC];
@@ -1020,19 +1023,35 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
                 __builtin_amdgcn_sched_barrier(0); // keep the prefetch loads ahead of the MFMAs
 #endif // GGML_USE_HIP
 
-                vec_dot(tile_x, tile_y,  sum, 0,             j_lim);
-                vec_dot(tile_x, tile_y2, sum, MMQ_TILE_NE_K, j_lim);
+                vec_dot(tile_x, tile_y,  sum, 0,             J_CAP);
+                vec_dot(tile_x, tile_y2, sum, MMQ_TILE_NE_K, J_CAP);
 
                 __syncthreads();
             }
         };
-        const int ny = min(NY, (GGML_PAD(j_lim, 16)*MMQ_TILE_Y_K + nwarps*warp_size - 1) / (nwarps*warp_size));
-        if (ny <= 2) {
-            kloop(std::integral_constant<int, (NY < 2 ? NY : 2)>{});
-        } else if (ny <= 3) {
-            kloop(std::integral_constant<int, (NY < 3 ? NY : 3)>{});
+        constexpr int rpw    = ggml_cuda_mmq_get_rows_per_warp(type, J, fallback);
+        constexpr int step   = (rpw >= 16) ? (rpw / 16) * 16 : 16;
+        constexpr int max_nj = (J + step - 1) / step;
+        constexpr int ny1_raw = (GGML_PAD(step < J ? step : J, 16)*MMQ_TILE_Y_K + nwarps*warp_size - 1) / (nwarps*warp_size);
+        constexpr int NY1    = ny1_raw < NY ? ny1_raw : NY;
+        constexpr int ny2_raw = (GGML_PAD(2*step < J ? 2*step : J, 16)*MMQ_TILE_Y_K + nwarps*warp_size - 1) / (nwarps*warp_size);
+        constexpr int NY2    = ny2_raw < NY ? ny2_raw : NY;
+        if constexpr (max_nj <= 1) {
+            kloop(std::integral_constant<int, NY>{}, std::integral_constant<int, J>{});
+        } else if constexpr (max_nj == 2) {
+            if (j_lim <= step) {
+                kloop(std::integral_constant<int, NY1>{}, std::integral_constant<int, step>{});
+            } else {
+                kloop(std::integral_constant<int, NY>{}, std::integral_constant<int, J>{});
+            }
         } else {
-            kloop(std::integral_constant<int, NY>{});
+            if (j_lim <= step) {
+                kloop(std::integral_constant<int, NY1>{}, std::integral_constant<int, step>{});
+            } else if (j_lim <= 2*step) {
+                kloop(std::integral_constant<int, NY2>{}, std::integral_constant<int, 2*step>{});
+            } else {
+                kloop(std::integral_constant<int, NY>{}, std::integral_constant<int, J>{});
+            }
         }
     } else {
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {

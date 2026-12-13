@@ -1574,14 +1574,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         std::fill(i_batch_end.begin(), i_batch_end.end(), -1);
 
         for (int k = 0; k < n_tokens; ++k) {
-            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                GGML_ASSERT(batch_in.n_seq_id[k] == 1);
-
-                if (batch_in.seq_id[k][0] == seq_id) {
-                    i_batch_end[seq_id] = k;
-                    if (i_batch_beg[seq_id] < 0) {
-                        i_batch_beg[seq_id] = k;
-                    }
+            GGML_ASSERT(batch_in.n_seq_id[k] == 1);
+            const llama_seq_id seq_id = batch_in.seq_id[k][0];
+            if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+                i_batch_end[seq_id] = k;
+                if (i_batch_beg[seq_id] < 0) {
+                    i_batch_beg[seq_id] = k;
                 }
             }
         }
@@ -1661,25 +1659,28 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
+        const float * h_base = nextn_seq_hint != 0 ? llama_get_embeddings_nextn_seq(ctx_tgt, nextn_seq_hint)
+                                                   : llama_get_embeddings_nextn(ctx_tgt);
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_batch_end[seq_id] < 0) {
                 continue;
             }
 
-            const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
-            verify_h_rows[seq_id] = n_rows;
-            verify_h[seq_id].resize((size_t) n_rows * n_embd);
-
-            // the target exports unmasked nextn rows densely by batch position: one base pointer, one copy.
-            // llama_get_embeddings_nextn_ith synchronizes the whole scheduler on EVERY call (4 stream syncs
-            // per prompt token on a 4-GPU layer split: ~2.4 s of host waiting on a 4k prompt).
-            const float * h_base = nextn_seq_hint != 0 ? llama_get_embeddings_nextn_seq(ctx_tgt, nextn_seq_hint)
-                                                       : llama_get_embeddings_nextn(ctx_tgt);
             GGML_ASSERT(h_base != nullptr);
-            std::memcpy(verify_h[seq_id].data(), h_base + (size_t) i_batch_beg[seq_id] * n_embd, row_bytes * n_rows);
-
-            std::memcpy(pending_h[seq_id].data(),
-                    verify_h[seq_id].data() + (size_t) (n_rows - 1) * n_embd, row_bytes);
+            const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
+            // accept() only indexes verify_h up to n_draft <= params.n_max; prompt chunks (n_rows > params.n_max + 1)
+            // never call accept(), so copy only the final row into pending_h instead of 32 MB per 2048-token view.
+            if (n_rows <= params.n_max + 1) {
+                verify_h_rows[seq_id] = n_rows;
+                verify_h[seq_id].resize((size_t) n_rows * n_embd);
+                std::memcpy(verify_h[seq_id].data(), h_base + (size_t) i_batch_beg[seq_id] * n_embd, row_bytes * n_rows);
+                std::memcpy(pending_h[seq_id].data(),
+                        verify_h[seq_id].data() + (size_t) (n_rows - 1) * n_embd, row_bytes);
+            } else {
+                verify_h_rows[seq_id] = 0;
+                std::memcpy(pending_h[seq_id].data(),
+                        h_base + (size_t) i_batch_end[seq_id] * n_embd, row_bytes);
+            }
         }
 
         return true;
@@ -1773,9 +1774,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 const int64_t t_s0 = ggml_time_us();
                 const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
-                const int64_t t_s1 = ggml_time_us();
-                const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
-                t_smp_us += t_s1 - t_s0; t_emb_us += ggml_time_us() - t_s1;
+                t_smp_us += ggml_time_us() - t_s0;
 
                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
 
@@ -1838,6 +1837,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     n_drafting--;
                     continue;
                 }
+
+                const int64_t t_e0 = ggml_time_us();
+                const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
+                t_emb_us += ggml_time_us() - t_e0;
 
                 if (chain_heads) {
                     // ref: https://github.com/ggml-org/llama.cpp/pull/24340#discussion_r3448031546
@@ -2523,6 +2526,20 @@ int32_t common_speculative_n_max(const common_speculative * spec) {
     }
 
     return n_max;
+}
+
+bool common_speculative_needs_prompt(const common_speculative * spec) {
+    if (spec == nullptr) {
+        return false;
+    }
+
+    for (const auto & impl : spec->impls) {
+        if (impl->type != COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 std::vector<double> common_speculative_synth_rates_resolve(const common_params_speculative * spec, int32_t n_max) {

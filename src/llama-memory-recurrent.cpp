@@ -1295,6 +1295,10 @@ int32_t llama_memory_recurrent_context::get_rs_z() const {
     return is_full ? 0 : mem->rs_z;
 }
 
+bool llama_memory_recurrent_context::has_state() const {
+    return mem && mem->has_state();
+}
+
 uint32_t llama_memory_recurrent_context::get_size() const {
     return mem->size;
 }

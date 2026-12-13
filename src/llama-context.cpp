@@ -1440,14 +1440,16 @@ bool llama_context::decode_lane_swap(uint32_t lane) {
     }
     auto & l = decode_lanes[lane];
     if (!l.sched) {
-        // same construction as the main scheduler; its buffers are reserved by the first graph it allocates
+        // Decode lanes never rotate copies (ubatch <= 32): create with parallel=false (n_copies=1) so cur_copy stays 0
+        // across graph rebuilds (eliminates 8x HIP graph key churn and saves ~7/8ths of split-input VRAM). Multi-backend
+        // schedulers still allocate events[b][0] so async staging and inter-stage event waits stay active.
         l.res.reset(new llm_graph_result(decode_lane_nodes));
-        l.sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), decode_lane_nodes, cparams.sched_copies, cparams.op_offload));
+        l.sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), decode_lane_nodes, false, cparams.op_offload));
         if (!l.sched) {
             l.res.reset();
             return false;
         }
-        LLAMA_LOG_WARN("%s: decode lane %u created\n", __func__, lane);
+        LLAMA_LOG_WARN("%s: decode lane %u created (n_copies=1)\n", __func__, lane);
     }
     std::swap(sched,       l.sched);
     std::swap(gf_res_prev, l.res);
@@ -2081,18 +2083,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
     do {
         const auto & ubatch = mctx->get_ubatch();
 
-        // swap the lane in for this ubatch (graph, compute, output copies) and back at the end of the iteration
-        struct lane_guard {
-            llama_context * ctx; uint32_t lane; bool on = false;
-            ~lane_guard() { if (on) { ctx->decode_lane_swap(lane); } }
-        } lane_g = { this, 0 };
-        if (n_groups_active > 1 && i_ubatch > 0 && i_ubatch < n_groups_active) {
-            lane_g.lane = i_ubatch - 1;
-            lane_g.on   = decode_lane_swap(lane_g.lane);
-        }
-        i_ubatch++;
-
-        // count the outputs in this ubatch
+        // count the outputs in this ubatch (needed before lane selection and graph build)
         {
             int32_t n_outputs_new = 0;
 
@@ -2107,6 +2098,34 @@ int llama_context::decode(const llama_batch & batch_inp) {
             // needs to happen before the graph is built
             n_outputs = n_outputs_new;
         }
+
+        // swap the lane in for this ubatch (graph, compute, output copies) and back at the end of the iteration:
+        //  - pipeline-parallel single-seq decode (n_tokens <= 32): dedicated lane keyed by seq_id (isolates decode from
+        //    main prefill sched so LLAMA_PP_RESERVE_FULL never re-reserves on mixed load, and finishing slots never shift
+        //    remaining slots' lanes)
+        //  - pipeline-parallel multi-seq decode groups fallback: positional lane offset past n_seq_max
+        //  - non-pipeline-parallel (e.g. MTP drafter): separate lane 0 for small output-bearing draft() steps vs main
+        //    sched for zero-output process() catch-up (stops alternating graph rebuilds every step)
+        struct lane_guard {
+            llama_context * ctx; uint32_t lane; bool on = false;
+            ~lane_guard() { if (on) { ctx->decode_lane_swap(lane); } }
+        } lane_g = { this, 0 };
+        if (decode_lanes_on) {
+            if (cparams.pipeline_parallel) {
+                if (ubatch.n_seqs == 1 && ubatch.n_tokens <= 32 && ubatch.seq_id && ubatch.seq_id[0] &&
+                    ubatch.seq_id[0][0] >= 0 && (uint32_t) ubatch.seq_id[0][0] < cparams.n_seq_max) {
+                    lane_g.lane = (uint32_t) ubatch.seq_id[0][0];
+                    lane_g.on   = decode_lane_swap(lane_g.lane);
+                } else if (n_groups_active > 1 && i_ubatch > 0 && i_ubatch < n_groups_active) {
+                    lane_g.lane = cparams.n_seq_max + i_ubatch - 1;
+                    lane_g.on   = decode_lane_swap(lane_g.lane);
+                }
+            } else if (ubatch.n_tokens <= 32 && n_outputs > 0) {
+                lane_g.lane = 0;
+                lane_g.on   = decode_lane_swap(lane_g.lane);
+            }
+        }
+        i_ubatch++;
 
         // A ubatch with no outputs would shrink the last layer's tail to 0 rows, which changes the scheduler's
         // split layout and forces a graph reallocation (draining every device) on each prompt ubatch, defeating

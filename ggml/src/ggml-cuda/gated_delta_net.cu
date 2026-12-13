@@ -154,11 +154,13 @@ gated_delta_net_cuda(const float * q,
             }
         } else {
             // kv[col] = sum_i g[i] * S[i][col] * k[i]
+            float eg_reg[rows_per_lane];
             float kv_shard = 0.0f;
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
                 const int i = r * warp_size + lane;
-                kv_shard += expf(NPRE > 0 ? g_pre[NPRE > 0 ? t : 0][KDA ? r : 0] : g_t[i]) * s_shard[r] * k_reg[r];
+                eg_reg[r] = expf(NPRE > 0 ? g_pre[NPRE > 0 ? t : 0][KDA ? r : 0] : g_t[i]);
+                kv_shard += eg_reg[r] * s_shard[r] * k_reg[r];
             }
 
             float kv_col = warp_reduce_sum<warp_size>(kv_shard);
@@ -171,8 +173,7 @@ gated_delta_net_cuda(const float * q,
             float attn_partial = 0.0f;
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
-                const int i = r * warp_size + lane;
-                s_shard[r]  = expf(NPRE > 0 ? g_pre[NPRE > 0 ? t : 0][KDA ? r : 0] : g_t[i]) * s_shard[r] + k_reg[r] * delta_col;
+                s_shard[r]  = eg_reg[r] * s_shard[r] + k_reg[r] * delta_col;
                 attn_partial += s_shard[r] * q_reg[r];
             }
 
@@ -832,15 +833,16 @@ static void launch_gated_delta_net(
             break;
         }
         case 128: {
-            // 1 token per sequence over several sequences (multi-stream decode, KDA): CPW columns per wave
+            // KDA decode (1..4 tokens, any n_seqs >= 1): CPW columns per wave shares q/k/expf(g) 4x (bit-exact)
+            // With H=64, cpw=4, num_warps=4: grid=(64, n_seqs, 8) = 512*n_seqs blocks = 2048*n_seqs waves on MI100.
             static const bool dec_on = !getenv("GGML_GDN_DEC") || atoi(getenv("GGML_GDN_DEC")) != 0;
             static const int  dec_cpw = getenv("GGML_GDN_DEC_CPW") ? atoi(getenv("GGML_GDN_DEC_CPW")) : 4;
-            if (KDA && dec_on && n_tokens == 1 && n_seqs >= 2) {
+            if (KDA && dec_on && n_tokens >= 1 && n_tokens <= 4) {
                 static const bool verify = getenv("GGML_GDN_DEC_VERIFY") && atoi(getenv("GGML_GDN_DEC_VERIFY"));
                 const size_t n_dst = (size_t) S_v * H * n_tokens * n_seqs;
                 const size_t n_st  = (size_t) S_v * S_v * H * n_seqs;   // the one state slot a 1-token step writes
                 std::unique_ptr<ggml_cuda_pool_alloc<float>> rdst, rst;
-                if (verify && pool != nullptr) {
+                if (verify && n_tokens == 1 && pool != nullptr) {
                     // reference into scratch first (it only reads q/k/v/g/beta/curr_state), then the decode kernel
                     rdst = std::make_unique<ggml_cuda_pool_alloc<float>>(*pool, n_dst);
                     rst  = std::make_unique<ggml_cuda_pool_alloc<float>>(*pool, n_st);

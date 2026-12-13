@@ -164,7 +164,7 @@ static bool fd_topk_mask_find(const ggml_cgraph * g, int i, fd_topk_mask_match &
     ggml_tensor * g2 = at(j, GGML_OP_GET_ROWS);
     if (!g2 || g2->type != GGML_TYPE_F32 || g2->src[1] != c) { return false; }
     const ggml_tensor * pb = g2->src[0];
-    if (pb->type != GGML_TYPE_F32 || pb->ne[0] != 1 || pb->ne[1] != pc->ne[1] || pb->ne[2] != n_tps || pb->ne[3] != ns) { return false; }
+    if ((pb->type != GGML_TYPE_F32 && pb->type != GGML_TYPE_F16) || pb->ne[0] != 1 || pb->ne[1] != pc->ne[1] || pb->ne[2] != n_tps || pb->ne[3] != ns) { return false; }
 
     j = fd_next(g, j + 1);
     ggml_tensor * rep = at(j, GGML_OP_REPEAT);
@@ -215,6 +215,7 @@ static bool fd_topk_mask_find(const ggml_cgraph * g, int i, fd_topk_mask_match &
     return true;
 }
 
+template <bool PB_F16>
 static __global__ void fd_topk_mask_kernel(
         const int32_t * __restrict__ topk, const int64_t tk_s1, const int64_t tk_s2,
         const char * __restrict__ pc, const int64_t pc_nb1, const int64_t pc_nb2,
@@ -237,7 +238,11 @@ static __global__ void fd_topk_mask_kernel(
         if (i < r*sk) {
             const int32_t p = topk[i/r + t*tk_s1 + s*tk_s2];
             cell = *(const int32_t *) (pc + (i % r)*sizeof(int32_t) + p*pc_nb1 + s*pc_nb2);
-            m    = *(const float *) (pb + p*pb_nb1 + t*pb_nb2 + s*pb_nb3);
+            if constexpr (PB_F16) {
+                m = __half2float(*(const half *) (pb + p*pb_nb1 + t*pb_nb2 + s*pb_nb3));
+            } else {
+                m = *(const float *) (pb + p*pb_nb1 + t*pb_nb2 + s*pb_nb3);
+            }
         } else {
             const int it = i - r*sk;
             cell = *(const int32_t *) (tc + it*sizeof(int32_t) + t*tc_nb1 + s*tc_nb2);
@@ -279,16 +284,23 @@ int ggml_cuda_fd_try_topk_mask(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     const int64_t n_all = (int64_t) m.n_sel*n_tps*ns;
     const int nth = 256;
     const int nblk = (int) std::min<int64_t>((n_all + nth - 1)/nth, 960);   // grid-stride; stays off the 1024-block cliff
-    fd_topk_mask_kernel<<<nblk, nth, 0, ctx.stream()>>>(
-        (const int32_t *) m.topk->data, m.topk->nb[1]/sizeof(int32_t), m.topk->nb[2]/sizeof(int32_t),
-        (const char *) m.pc->data, m.pc->nb[1], m.pc->nb[2],
-        (const char *) m.pb->data, m.pb->nb[1], m.pb->nb[2], m.pb->nb[3],
-        (const char *) m.tc->data, m.tc->nb[1], m.tc->nb[2],
-        (const char *) m.tm->data, m.tm->nb[1], m.tm->nb[2],
-        (const char *) m.kvp->data, m.kvp->nb[1], m.kvp->nb[3],
-        (const char *) m.qp->data, (int) m.qp->ne[0], (int) m.qp->ne[1], (int) m.qp->ne[2], m.qp->nb[0], m.qp->nb[1], m.qp->nb[2],
-        (int32_t *) m.idx->data, (float *) m.mask->data,
-        m.r, m.sk, m.n_sel, (int) n_tps, n_all, m.scale, m.bias);
+    auto launch = [&](auto kern) {
+        kern<<<nblk, nth, 0, ctx.stream()>>>(
+            (const int32_t *) m.topk->data, m.topk->nb[1]/sizeof(int32_t), m.topk->nb[2]/sizeof(int32_t),
+            (const char *) m.pc->data, m.pc->nb[1], m.pc->nb[2],
+            (const char *) m.pb->data, m.pb->nb[1], m.pb->nb[2], m.pb->nb[3],
+            (const char *) m.tc->data, m.tc->nb[1], m.tc->nb[2],
+            (const char *) m.tm->data, m.tm->nb[1], m.tm->nb[2],
+            (const char *) m.kvp->data, m.kvp->nb[1], m.kvp->nb[3],
+            (const char *) m.qp->data, (int) m.qp->ne[0], (int) m.qp->ne[1], (int) m.qp->ne[2], m.qp->nb[0], m.qp->nb[1], m.qp->nb[2],
+            (int32_t *) m.idx->data, (float *) m.mask->data,
+            m.r, m.sk, m.n_sel, (int) n_tps, n_all, m.scale, m.bias);
+    };
+    if (m.pb->type == GGML_TYPE_F16) {
+        launch(fd_topk_mask_kernel<true>);
+    } else {
+        launch(fd_topk_mask_kernel<false>);
+    }
     CUDA_CHECK(cudaGetLastError());
     ggml_cuda_fd_count(FD_TOPK_MASK);
     return m.last - i;

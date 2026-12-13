@@ -518,11 +518,45 @@ static __global__ void sparse_attn_mfma_hg2(
 }
 
 // merge the split partials of one (token, head) row: O = sum_s O_s e^(m_s - M) / sum_s l_s e^(m_s - M)
-template <int DV>
+template <int DV, bool USE_SMEM = true>
 static __global__ void sparse_attn_combine(
         const float * __restrict__ part_o, const float2 * __restrict__ part_ml, float * __restrict__ dst,
         const int64_t n_rows, const int n_split) {
     const int64_t row = blockIdx.x;
+
+    __shared__ float sw[64];
+    __shared__ float s_inv;
+    if constexpr (USE_SMEM) {
+        if (n_split <= 64) {
+        if (threadIdx.x == 0) {
+            float M = -INFINITY;
+            for (int sp = 0; sp < n_split; ++sp) {
+                M = fmaxf(M, part_ml[sp*n_rows + row].x);
+            }
+            float L = 0.0f;
+            for (int sp = 0; sp < n_split; ++sp) {
+                const float2 ml = part_ml[sp*n_rows + row];
+                const float w = ml.x == -INFINITY ? 0.0f : expf(ml.x - M);
+                sw[sp] = w;
+                L += ml.x == -INFINITY ? 0.0f : ml.y*w;
+            }
+            s_inv = L > 0.0f ? 1.0f/L : 0.0f;
+        }
+        __syncthreads();
+        const float inv = s_inv;
+        for (int d = threadIdx.x; d < DV; d += blockDim.x) {
+            float acc = 0.0f;
+            for (int sp = 0; sp < n_split; ++sp) {
+                const float w = sw[sp];
+                if (w != 0.0f) {
+                    acc += part_o[(sp*n_rows + row)*DV + d]*w;
+                }
+            }
+            dst[row*DV + d] = acc*inv;
+        }
+        return;
+        }
+    }
 
     float M = -INFINITY;
     for (int sp = 0; sp < n_split; ++sp) {
@@ -658,6 +692,11 @@ static void ggml_cuda_sparse_attn_launch(ggml_backend_cuda_context & ctx, ggml_t
             n_head, n_q, n_kv, n_sel, scale, tiles_per_split);
     CUDA_CHECK(cudaGetLastError());
 
-    sparse_attn_combine<DV><<<n_rows, 128, 0, stream>>>(part_o.get(), part_ml.get(), (float *) dst->data, n_rows, n_split);
+    static const bool sa_comb_smem = !(getenv("GGML_CUDA_SA_COMB_SMEM") && atoi(getenv("GGML_CUDA_SA_COMB_SMEM")) == 0);
+    if (sa_comb_smem) {
+        sparse_attn_combine<DV, true><<<n_rows, 128, 0, stream>>>(part_o.get(), part_ml.get(), (float *) dst->data, n_rows, n_split);
+    } else {
+        sparse_attn_combine<DV, false><<<n_rows, 128, 0, stream>>>(part_o.get(), part_ml.get(), (float *) dst->data, n_rows, n_split);
+    }
     CUDA_CHECK(cudaGetLastError());
 }

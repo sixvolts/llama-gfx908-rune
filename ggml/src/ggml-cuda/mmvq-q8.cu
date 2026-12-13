@@ -213,10 +213,12 @@ static void mmvq_q8_0_v2_rpb(int rpb, const void * vx, const void * vy, float * 
     // 48.6 chunk 1). GGML_MMVQ_Q8_CH24=<c> overrides, 0 = all up front
     if constexpr (NB >= 256 && ncols > 1) {
         static const int ch_env = getenv("GGML_MMVQ_Q8_CH24") ? atoi(getenv("GGML_MMVQ_Q8_CH24")) : -1;
-        const int ch = ch_env >= 0 ? ch_env : (NB >= 384 ? 1 : 0);
+        const int ch = ch_env >= 0 ? ch_env : (NB >= 256 ? 1 : 0);
 #define MMVQ_Q8_CH24(R, C) mmvq_q8_0_v2_launch<NB, ncols, R, 2, C>(vx, vy, dst, nrows, stride_row_x, stride_col_y, stride_col_dst, stream)
         if (ch > 0) {
-            if (rpb == 4) {
+            if (rpb == 1) {
+                ch == 1 ? MMVQ_Q8_CH24(1, 1) : ch == 2 ? MMVQ_Q8_CH24(1, 2) : MMVQ_Q8_CH24(1, 4);
+            } else if (rpb == 4) {
                 ch == 1 ? MMVQ_Q8_CH24(4, 1) : ch == 2 ? MMVQ_Q8_CH24(4, 2) : MMVQ_Q8_CH24(4, 4);
             } else {
                 ch == 1 ? MMVQ_Q8_CH24(2, 1) : ch == 2 ? MMVQ_Q8_CH24(2, 2) : MMVQ_Q8_CH24(2, 4);
@@ -265,10 +267,13 @@ static void mmvq_q8_0_v2_wide(int nrows, const void * vx, const void * vy, float
 template <int NB>
 static void mmvq_q8_0_v2_ncols(int ncols, const void * vx, const void * vy, float * dst, int nrows, int stride_row_x,
         int stride_col_y, int stride_col_dst, cudaStream_t stream) {
-    static const int rpb_env = getenv("GGML_MMVQ_Q8_RPB") ? atoi(getenv("GGML_MMVQ_Q8_RPB")) : 0;
-    // measured on MI100 (bit-exact for any value): 1 row per block for one column, 4 for 2..4 columns on wide
-    // matrices (6144 rows x 2560: 28.3 -> 24.0 us at 3 columns, 33.4 -> 26.6 at 4), 2 for narrow ones
-    const int rpb = mmvq_q8_glu_gate != nullptr ? mmvq_q8_glu_rpb() : rpb_env > 0 ? rpb_env : (ncols == 1 ? 1 : (nrows >= 2048 ? 4 : 2));
+    static const int rpb_env   = getenv("GGML_MMVQ_Q8_RPB")       ? atoi(getenv("GGML_MMVQ_Q8_RPB"))       : 0;
+    static const int rpb_small = getenv("GGML_MMVQ_Q8_RPB_SMALL") ? atoi(getenv("GGML_MMVQ_Q8_RPB_SMALL")) : 1;
+    // measured on MI100 (bit-exact for any value): 1 row per block for 1 column or thin M <= 512 (avoids 12-64 block
+    // CU starvation on hc_*_fn/ssm_beta/f_a/g_a/idx at MTP ncols=3), 4 for M >= 2048, 2 for middle shapes
+    const int rpb = mmvq_q8_glu_gate != nullptr ? mmvq_q8_glu_rpb()
+                  : rpb_env > 0 ? rpb_env
+                  : (ncols == 1 ? 1 : (rpb_small > 0 && nrows <= 512 ? rpb_small : (nrows >= 2048 ? 4 : 2)));
     switch (ncols) {
         case 1: mmvq_q8_0_v2_rpb<NB, 1>(rpb, vx, vy, dst, nrows, stride_row_x, stride_col_y, stride_col_dst, stream); break;
         case 2: mmvq_q8_0_v2_rpb<NB, 2>(rpb, vx, vy, dst, nrows, stride_row_x, stride_col_y, stride_col_dst, stream); break;

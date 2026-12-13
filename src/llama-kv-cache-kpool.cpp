@@ -124,7 +124,7 @@ static void llama_kv_cache_set_input_kpool_ref(
     GGML_ASSERT(ggml_backend_buffer_is_host(pool_bias ->buffer));
 
     GGML_ASSERT(pool_cells->type == GGML_TYPE_I32);
-    GGML_ASSERT(pool_bias ->type == GGML_TYPE_F32);
+    GGML_ASSERT(pool_bias ->type == GGML_TYPE_F32 || pool_bias->type == GGML_TYPE_F16);
 
     GGML_ASSERT(ggml_is_contiguous(pool_cells));
     GGML_ASSERT(ggml_is_contiguous(pool_bias));
@@ -228,7 +228,10 @@ static void llama_kv_cache_set_input_kpool_ref(
     int32_t * dst_cell_pool  = cell_pool ? (int32_t *) cell_pool->data : nullptr;
     int32_t * dst_pool_cells = (int32_t *) pool_cells->data;
     float   * dst_bias       = bias ? (float *) bias->data : nullptr;
-    float   * dst_pool_bias  = (float   *) pool_bias ->data;
+    float       * dst_pool_bias     = pool_bias->type == GGML_TYPE_F32 ? (float *) pool_bias->data : nullptr;
+    ggml_fp16_t * dst_pool_bias_f16 = pool_bias->type == GGML_TYPE_F16 ? (ggml_fp16_t *) pool_bias->data : nullptr;
+    const ggml_fp16_t pb_zero16     = ggml_fp32_to_fp16(0.0f);
+    const ggml_fp16_t pb_ninf16     = ggml_fp32_to_fp16(-INFINITY);
     char    * dst_sel_mask   = dense ? (char *) sel_mask ->data : nullptr;
     char    * dst_cand_mask  = dense ? (char *) cand_mask->data : nullptr;
     int32_t * dst_tail_cells = dense ? nullptr : (int32_t *) tail_cells->data;
@@ -254,7 +257,8 @@ static void llama_kv_cache_set_input_kpool_ref(
         int32_t * cur_pool_cells = dst_pool_cells + s*(r*n_pools);
         char    * cur_sel_mask   = dense ? dst_sel_mask  + s*(n_padq*n_kv)*mask_ts : nullptr;
         char    * cur_cand_mask  = dense ? dst_cand_mask + s*(n_padq*n_kv)*mask_ts : nullptr;
-        float   * cur_pool_bias  = dst_pool_bias  + s*(n_tps*n_pools);
+        float       * cur_pool_bias     = dst_pool_bias     ? dst_pool_bias     + s*(n_tps*n_pools) : nullptr;
+        ggml_fp16_t * cur_pool_bias_f16 = dst_pool_bias_f16 ? dst_pool_bias_f16 + s*(n_tps*n_pools) : nullptr;
         int32_t * cur_tail_cells = dense ? nullptr : dst_tail_cells + s*(n_tps*n_tail);
         float   * cur_tail_mask  = dense ? nullptr : dst_tail_mask  + s*(n_tps*n_tail);
 
@@ -264,7 +268,11 @@ static void llama_kv_cache_set_input_kpool_ref(
         }
 
         std::fill(cur_pool_cells, cur_pool_cells + r*n_pools, 0);
-        std::fill(cur_pool_bias,  cur_pool_bias  + n_tps*n_pools, -INFINITY);
+        if (cur_pool_bias_f16) {
+            std::fill(cur_pool_bias_f16, cur_pool_bias_f16 + n_tps*n_pools, pb_ninf16);
+        } else {
+            std::fill(cur_pool_bias, cur_pool_bias + n_tps*n_pools, -INFINITY);
+        }
 
         int32_t * cur_pool_reps = kcache ? dst_pool_reps + s*n_pools        : nullptr;
         int32_t * cur_new_cells = kcache ? dst_new_cells + s*(r*n_new_max)  : nullptr;
@@ -544,13 +552,20 @@ static void llama_kv_cache_set_input_kpool_ref(
                     }
                 }
 
-                float * q_pool_bias = cur_pool_bias + ii*n_pools + run_off[ps];
-
-                for (int64_t p = 0; p < n_run; ++p) {
-                    const bool valid   = filled[p] == (int32_t) r;
-                    const bool visible = p < bo_vis;
-
-                    q_pool_bias[p] = valid && visible ? 0.0f : -INFINITY;
+                if (cur_pool_bias_f16) {
+                    ggml_fp16_t * q_pool_bias = cur_pool_bias_f16 + ii*n_pools + run_off[ps];
+                    for (int64_t p = 0; p < n_run; ++p) {
+                        const bool valid   = filled[p] == (int32_t) r;
+                        const bool visible = p < bo_vis;
+                        q_pool_bias[p] = valid && visible ? pb_zero16 : pb_ninf16;
+                    }
+                } else {
+                    float * q_pool_bias = cur_pool_bias + ii*n_pools + run_off[ps];
+                    for (int64_t p = 0; p < n_run; ++p) {
+                        const bool valid   = filled[p] == (int32_t) r;
+                        const bool visible = p < bo_vis;
+                        q_pool_bias[p] = valid && visible ? 0.0f : -INFINITY;
+                    }
                 }
             }
         }
@@ -588,7 +603,7 @@ struct kpool_stream_args {
     const uint32_t * strm_of;
     const llama_ubatch * ubatch;
     int32_t * dst_pool_reps; int32_t * dst_new_cells; int64_t * dst_new_reps;
-    int32_t * dst_cell_pool; int32_t * dst_pool_cells; float * dst_bias; float * dst_pool_bias;
+    int32_t * dst_cell_pool; int32_t * dst_pool_cells; float * dst_bias; float * dst_pool_bias; ggml_fp16_t * dst_pool_bias_f16;
     char * dst_sel_mask; char * dst_cand_mask; int32_t * dst_tail_cells; float * dst_tail_mask;
     // LLAMA_KPOOL_INC: [n_ns] state to seed from this full rebuild (nullptr = none); only with n_ps == 1
     llama_kv_inc_state * const * seed;
@@ -609,7 +624,10 @@ static void kpool_set_input_stream(const kpool_stream_args & a, const int64_t s)
     int32_t * cur_pool_cells = a.dst_pool_cells + s*(r*n_pools);
     char    * cur_sel_mask   = dense ? a.dst_sel_mask  + s*(n_padq*n_kv)*mask_ts : nullptr;
     char    * cur_cand_mask  = dense ? a.dst_cand_mask + s*(n_padq*n_kv)*mask_ts : nullptr;
-    float   * cur_pool_bias  = a.dst_pool_bias  + s*(n_tps*n_pools);
+    float       * cur_pool_bias     = a.dst_pool_bias     ? a.dst_pool_bias     + s*(n_tps*n_pools) : nullptr;
+    ggml_fp16_t * cur_pool_bias_f16 = a.dst_pool_bias_f16 ? a.dst_pool_bias_f16 + s*(n_tps*n_pools) : nullptr;
+    const ggml_fp16_t pb_zero16     = ggml_fp32_to_fp16(0.0f);
+    const ggml_fp16_t pb_ninf16     = ggml_fp32_to_fp16(-INFINITY);
     int32_t * cur_tail_cells = dense ? nullptr : a.dst_tail_cells + s*(n_tps*n_tail);
     float   * cur_tail_mask  = dense ? nullptr : a.dst_tail_mask  + s*(n_tps*n_tail);
     int32_t * cur_cell_pool  = a.dst_cell_pool ? a.dst_cell_pool + s*n_kv : nullptr;
@@ -620,7 +638,11 @@ static void kpool_set_input_stream(const kpool_stream_args & a, const int64_t s)
     }
 
     std::fill(cur_pool_cells, cur_pool_cells + r*n_pools, 0);
-    std::fill(cur_pool_bias,  cur_pool_bias  + n_tps*n_pools, -INFINITY);
+    if (cur_pool_bias_f16) {
+        std::fill(cur_pool_bias_f16, cur_pool_bias_f16 + n_tps*n_pools, pb_ninf16);
+    } else {
+        std::fill(cur_pool_bias, cur_pool_bias + n_tps*n_pools, -INFINITY);
+    }
 
     int32_t * cur_pool_reps = kcache ? a.dst_pool_reps + s*n_pools       : nullptr;
     int32_t * cur_new_cells = kcache ? a.dst_new_cells + s*(r*n_new_max) : nullptr;
@@ -851,8 +873,11 @@ static void kpool_set_input_stream(const kpool_stream_args & a, const int64_t s)
             st.pool_cells.assign(cur_pool_cells, cur_pool_cells + r*n_pools);
             st.pool_reps .assign(cur_pool_reps,  cur_pool_reps  + n_pools);
             st.vals.resize(n_pools);
+            st.vals_f16.resize(n_pools);
             for (int64_t p = 0; p < n_pools; ++p) {
-                st.vals[p] = p < n_run && filled[p] == (int32_t) r ? 0.0f : -INFINITY;
+                const bool ok = p < n_run && filled[p] == (int32_t) r;
+                st.vals[p]     = ok ? 0.0f : -INFINITY;
+                st.vals_f16[p] = ok ? pb_zero16 : pb_ninf16;
             }
         }
 
@@ -910,13 +935,20 @@ static void kpool_set_input_stream(const kpool_stream_args & a, const int64_t s)
                 }
             }
 
-            float * q_pool_bias = cur_pool_bias + ii*n_pools + run_off[ps];
-
-            for (int64_t p = 0; p < n_run; ++p) {
-                const bool valid   = filled[p] == (int32_t) r;
-                const bool visible = p < bo_vis;
-
-                q_pool_bias[p] = valid && visible ? 0.0f : -INFINITY;
+            if (cur_pool_bias_f16) {
+                ggml_fp16_t * q_pool_bias = cur_pool_bias_f16 + ii*n_pools + run_off[ps];
+                for (int64_t p = 0; p < n_run; ++p) {
+                    const bool valid   = filled[p] == (int32_t) r;
+                    const bool visible = p < bo_vis;
+                    q_pool_bias[p] = valid && visible ? pb_zero16 : pb_ninf16;
+                }
+            } else {
+                float * q_pool_bias = cur_pool_bias + ii*n_pools + run_off[ps];
+                for (int64_t p = 0; p < n_run; ++p) {
+                    const bool valid   = filled[p] == (int32_t) r;
+                    const bool visible = p < bo_vis;
+                    q_pool_bias[p] = valid && visible ? 0.0f : -INFINITY;
+                }
             }
         }
     }
@@ -1036,16 +1068,24 @@ static bool kpool_set_input_stream_inc(const kpool_stream_args & a, const int64_
 
         const bool full = cnt == (int32_t) r;
 
+        const ggml_fp16_t pb_zero16 = ggml_fp32_to_fp16(0.0f);
+        const ggml_fp16_t pb_ninf16 = ggml_fp32_to_fp16(-INFINITY);
+
         st.filled[bo]    = cnt;
         st.pool_reps[bo] = full ? pc[r - 1] : 0;
         st.vals[bo]      = full ? 0.0f : -INFINITY;
+        if ((int64_t) st.vals_f16.size() == n_pools) {
+            st.vals_f16[bo] = full ? pb_zero16 : pb_ninf16;
+        }
     }
 
     st.n_run = n_run;
     st.n_mut = n_mut;
 
-    int32_t * cur_pool_cells = a.dst_pool_cells + s*(r*n_pools);
-    float   * cur_pool_bias  = a.dst_pool_bias  + s*(n_tps*n_pools);
+    int32_t     * cur_pool_cells    = a.dst_pool_cells + s*(r*n_pools);
+    float       * cur_pool_bias     = a.dst_pool_bias     ? a.dst_pool_bias     + s*(n_tps*n_pools) : nullptr;
+    ggml_fp16_t * cur_pool_bias_f16 = a.dst_pool_bias_f16 ? a.dst_pool_bias_f16 + s*(n_tps*n_pools) : nullptr;
+    const ggml_fp16_t pb_ninf16     = ggml_fp32_to_fp16(-INFINITY);
     int32_t * cur_tail_cells = a.dst_tail_cells + s*(n_tps*n_tail);
     float   * cur_tail_mask  = a.dst_tail_mask  + s*(n_tps*n_tail);
     int32_t * cur_pool_reps  = a.dst_pool_reps  + s*n_pools;
@@ -1066,9 +1106,15 @@ static bool kpool_set_input_stream_inc(const kpool_stream_args & a, const int64_
         const int64_t bo_vis = std::max<int64_t>(0, tail_start/r - b_base);
         const int64_t n_vis  = std::min(bo_vis, n_pools);
 
-        float * row = cur_pool_bias + ii*n_pools;
-        memcpy(row, st.vals.data(), n_vis*sizeof(float));
-        std::fill(row + n_vis, row + n_pools, -INFINITY);
+        if (cur_pool_bias_f16) {
+            ggml_fp16_t * row = cur_pool_bias_f16 + ii*n_pools;
+            memcpy(row, st.vals_f16.data(), n_vis*sizeof(ggml_fp16_t));
+            std::fill(row + n_vis, row + n_pools, pb_ninf16);
+        } else {
+            float * row = cur_pool_bias + ii*n_pools;
+            memcpy(row, st.vals.data(), n_vis*sizeof(float));
+            std::fill(row + n_vis, row + n_pools, -INFINITY);
+        }
 
         int32_t * tc = cur_tail_cells + ii*n_tail;
         float   * tm = cur_tail_mask  + ii*n_tail;
@@ -1174,7 +1220,7 @@ static void llama_kv_cache_set_input_kpool_fast(
     GGML_ASSERT(ggml_backend_buffer_is_host(pool_bias ->buffer));
 
     GGML_ASSERT(pool_cells->type == GGML_TYPE_I32);
-    GGML_ASSERT(pool_bias ->type == GGML_TYPE_F32);
+    GGML_ASSERT(pool_bias ->type == GGML_TYPE_F32 || pool_bias->type == GGML_TYPE_F16);
 
     GGML_ASSERT(ggml_is_contiguous(pool_cells));
     GGML_ASSERT(ggml_is_contiguous(pool_bias));
@@ -1278,7 +1324,10 @@ static void llama_kv_cache_set_input_kpool_fast(
     int32_t * dst_cell_pool  = cell_pool ? (int32_t *) cell_pool->data : nullptr;
     int32_t * dst_pool_cells = (int32_t *) pool_cells->data;
     float   * dst_bias       = bias ? (float *) bias->data : nullptr;
-    float   * dst_pool_bias  = (float   *) pool_bias ->data;
+    float       * dst_pool_bias     = pool_bias->type == GGML_TYPE_F32 ? (float *) pool_bias->data : nullptr;
+    ggml_fp16_t * dst_pool_bias_f16 = pool_bias->type == GGML_TYPE_F16 ? (ggml_fp16_t *) pool_bias->data : nullptr;
+    const ggml_fp16_t pb_zero16     = ggml_fp32_to_fp16(0.0f);
+    const ggml_fp16_t pb_ninf16     = ggml_fp32_to_fp16(-INFINITY);
     char    * dst_sel_mask   = dense ? (char *) sel_mask ->data : nullptr;
     char    * dst_cand_mask  = dense ? (char *) cand_mask->data : nullptr;
     int32_t * dst_tail_cells = dense ? nullptr : (int32_t *) tail_cells->data;
@@ -1295,7 +1344,7 @@ static void llama_kv_cache_set_input_kpool_fast(
     args.strm_of = strm_of; args.ubatch = ubatch;
     args.dst_pool_reps = dst_pool_reps; args.dst_new_cells = dst_new_cells; args.dst_new_reps = dst_new_reps;
     args.dst_cell_pool = dst_cell_pool; args.dst_pool_cells = dst_pool_cells; args.dst_bias = dst_bias;
-    args.dst_pool_bias = dst_pool_bias; args.dst_sel_mask = dst_sel_mask; args.dst_cand_mask = dst_cand_mask;
+    args.dst_pool_bias = dst_pool_bias; args.dst_pool_bias_f16 = dst_pool_bias_f16; args.dst_sel_mask = dst_sel_mask; args.dst_cand_mask = dst_cand_mask;
     args.dst_tail_cells = dst_tail_cells; args.dst_tail_mask = dst_tail_mask;
     args.seed = nullptr;
 

@@ -428,9 +428,17 @@ ggml_tensor * llama_model_glm5next::graph::build_indexer(
     ggml_tensor * pooled_rd = ggml_view_3d(ctx0, kbuf, d_idx, n_kv, n_stream,
             kbuf->nb[2], kbuf->nb[3], 2*d_idx*kbuf->nb[0]);
 
-    ggml_tensor * pool_k = ggml_get_rows(ctx0, pooled_rd, inp_kp->pool_reps);
-    pool_k = ggml_reshape_4d(ctx0, pool_k, d_idx, n_pools, 1, n_stream);
-    cb(pool_k, "indexer_pool_k", il);
+    // Only defer pool_k right before ggml_lightning_indexer for decode widths (n_tps <= 8) when F16-indexed decode
+    // fusion is enabled; keeping prefill's original node order avoids perturbing prefill buffer layout.
+    static const bool li_f16_on = !(getenv("GGML_CUDA_LI_F16_FUSE") && atoi(getenv("GGML_CUDA_LI_F16_FUSE")) == 0);
+    const bool defer_pool_k = cparams.fused_lid && li_f16_on && n_tps <= 8;
+
+    ggml_tensor * pool_k = nullptr;
+    if (!defer_pool_k) {
+        pool_k = ggml_get_rows(ctx0, pooled_rd, inp_kp->pool_reps);
+        pool_k = ggml_reshape_4d(ctx0, pool_k, d_idx, n_pools, 1, n_stream);
+        cb(pool_k, "indexer_pool_k", il);
+    }
 
     // no rope: n_rot() is 0 for the whole text tower
     ggml_tensor * iq = ggml_mul_mat(ctx0, layer.indexer_attn_q_b, qr);
@@ -447,8 +455,20 @@ ggml_tensor * llama_model_glm5next::graph::build_indexer(
     ggml_tensor * pool_score = nullptr;
 
     if (cparams.fused_lid) {
-        // pool_k stays f32 so the kernel takes its f32 path; f16 wmma would undo the prec
-        ggml_tensor * pool_kf = ggml_reshape_4d(ctx0, pool_k, d_idx, 1, n_pools, n_stream);
+        ggml_tensor * pool_kf = nullptr;
+        if (defer_pool_k) {
+            // Expand iq, w, and pool_bias_f16 first so pool_k's GET_ROWS + single reshape land immediately before
+            // ggml_lightning_indexer in cgraph->nodes (required for ggml_cuda_try_fuse_li_f16_idx to match).
+            ggml_build_forward_expand(gf, iq);
+            ggml_build_forward_expand(gf, w);
+            ggml_build_forward_expand(gf, inp_kp->pool_bias_f16);
+            ggml_tensor * pool_gr = ggml_get_rows(ctx0, pooled_rd, inp_kp->pool_reps);
+            pool_kf = ggml_reshape_4d(ctx0, pool_gr, d_idx, 1, n_pools, n_stream);
+            cb(pool_kf, "indexer_pool_k", il);
+        } else {
+            // pool_k stays f32 so the kernel takes its f32 path; f16 wmma would undo the prec
+            pool_kf = ggml_reshape_4d(ctx0, pool_k, d_idx, 1, n_pools, n_stream);
+        }
 
         pool_score = ggml_lightning_indexer(ctx0, iq, pool_kf, w, inp_kp->pool_bias_f16);
         cb(pool_score, "indexer_pool_score", il);
@@ -501,6 +521,7 @@ ggml_tensor * llama_model_glm5next::graph::build_indexer(
         if (pb == nullptr) {
             pb = ggml_view_4d(ctx0, inp_kp->pool_bias, 1, n_pools, n_tps, n_stream,
                     ggml_element_size(inp_kp->pool_bias), inp_kp->pool_bias->nb[1], inp_kp->pool_bias->nb[2], 0);
+            ggml_set_name(pb, "kpool_pool_bias_4d");
             inp_kp->pool_bias_4d = pb;
         }
         ggml_tensor * pv = ggml_get_rows(ctx0, pb, sel); // F32 [1, select_k, n_tps, n_stream]
@@ -788,9 +809,11 @@ llama_model_glm5next::graph_mtp::graph_mtp(const llama_model & model, const llm_
     auto inp = std::make_unique<llm_graph_input_embd_h>(hparams.n_embd);
 
     inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+    ggml_set_name(inp->tokens, "mtp_inp_tokens");
     ggml_set_input(inp->tokens);
 
     inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd_inp(), n_tokens);
+    ggml_set_name(inp->embd, "mtp_inp_embd");
     ggml_set_input(inp->embd);
 
     ggml_tensor * tok_embd;

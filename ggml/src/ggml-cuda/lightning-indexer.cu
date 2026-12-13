@@ -839,6 +839,122 @@ static __global__ void __launch_bounds__(li_dec::NT, 1) lightning_indexer_kernel
     }
 }
 
+// Direct F16 indexed decode kernel: reads pooled K directly from the F16 indexer KV cache via pool_reps,
+// promoting to F32 on load (bit-exact with k_get_rows_float<half,float> + lightning_indexer_kernel_decode_f32).
+// Halves K memory footprint at 98k (12.6 -> 6.3 MB, fits MI100 8 MB L2) and eliminates 12 get_rows launches/step.
+template <int64_t N_HEAD, int NQ, int HC>
+static __global__ void __launch_bounds__(li_dec::NT, 1) lightning_indexer_kernel_decode_f16_idx(
+        const float * Q, const char * K, const char * reps, const float * W, const half * M, float * dst,
+        int64_t n_stream, int64_t n_batch, int64_t n_kv,
+        size_t nb1, size_t nb2, size_t nb3,
+        size_t nbq1, size_t nbq2, size_t nbq3,
+        size_t nbk1, size_t nbk2, size_t nbr1,
+        size_t nbw1, size_t nbw2, size_t nbw3,
+        size_t nbm1, size_t nbm2, size_t nbm3,
+        int64_t nem3) {
+    using namespace li_dec;
+    GGML_UNUSED_VARS(n_stream, nb2, nbw2, nbm2);
+    static_assert(N_HEAD % HC == 0, "head chunks");
+
+    const int tid      = threadIdx.x;
+    const int g        = tid % 4;
+    const int r        = ((g & 1) << 1) | (g >> 1);
+    const int ip       = blockIdx.x*KPB + tid/4;
+    const int i_stream = blockIdx.z;
+    const int q0       = blockIdx.y*NQ;
+
+    float mval[NQ];
+    int visible = 0;
+    const char * m_base = (const char *) M + (i_stream % nem3)*nbm3;
+#pragma unroll
+    for (int i = 0; i < NQ; ++i) {
+        float mv = -INFINITY;
+        if (q0 + i < n_batch && ip < n_kv) {
+            const half * m_row = (const half *) (m_base + (int64_t) (q0 + i)*nbm1);
+            mv = __half2float(m_row[ip]);
+        }
+        mval[i] = mv;
+        visible |= !(isinf(mv) && mv < 0.0f);
+    }
+    if (!__syncthreads_or(visible)) {
+        if (g == 0 && ip < n_kv) {
+#pragma unroll
+            for (int i = 0; i < NQ; ++i) {
+                if (q0 + i < n_batch) {
+                    ((float *) ((char *) dst + (int64_t) (q0 + i)*nb1 + i_stream*nb3))[ip] = mval[i];
+                }
+            }
+        }
+        return;
+    }
+
+    float4 kr[8];
+    if (ip < n_kv) {
+        const int32_t cell = ((const int32_t *) (reps + (int64_t) i_stream*nbr1))[ip];
+        const half2 * k_row = (const half2 *) (K + (int64_t) cell*nbk1 + (int64_t) i_stream*nbk2);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int c4 = 4*bitrev3(j) + r;
+            const float2 lo = __half22float2(k_row[2*c4 + 0]);
+            const float2 hi = __half22float2(k_row[2*c4 + 1]);
+            kr[j] = make_float4(lo.x, lo.y, hi.x, hi.y);
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            kr[j] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    }
+
+    __shared__ __align__(16) float4 q_s[NQ][HC][32];
+    __shared__ float w_s[NQ][N_HEAD];
+    for (int e = tid; e < NQ*N_HEAD; e += NT) {
+        const int i = e / N_HEAD;
+        const int h = e % N_HEAD;
+        w_s[i][h] = q0 + i < n_batch ? ((const float *) ((const char *) W + (int64_t) (q0 + i)*nbw1 + i_stream*nbw3))[h] : 0.0f;
+    }
+
+    const char * q_base = (const char *) Q + i_stream*nbq3;
+    float score[NQ];
+#pragma unroll
+    for (int i = 0; i < NQ; ++i) {
+        score[i] = 0.0f;
+    }
+
+    for (int h0 = 0; h0 < N_HEAD; h0 += HC) {
+        __syncthreads();
+        for (int e = tid; e < NQ*HC*32; e += NT) {
+            const int i  = e / (HC*32);
+            const int hh = (e / 32) % HC;
+            const int c4 = e % 32;
+            q_s[i][hh][c4] = q0 + i < n_batch ? ((const float4 *) (q_base + (int64_t) (q0 + i)*nbq2 + (int64_t) (h0 + hh)*nbq1))[c4]
+                                              : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        __syncthreads();
+#pragma unroll 4
+        for (int hh = 0; hh < HC; ++hh) {
+#pragma unroll
+            for (int i = 0; i < NQ; ++i) {
+                float t = sub<0, 8>::run(kr, q_s[i][hh], r);
+                t = t + __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(t), 0xB1, 0xF, 0xF, false));
+                t = t + __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(t), 0x4E, 0xF, 0xF, false));
+                const float w_val = w_s[i][h0 + hh];
+                float sum = (t > 0.0f) ? t : 0.0f;
+                score[i] += sum * w_val;
+            }
+        }
+    }
+
+    if (g == 0 && ip < n_kv) {
+#pragma unroll
+        for (int i = 0; i < NQ; ++i) {
+            if (q0 + i < n_batch) {
+                ((float *) ((char *) dst + (int64_t) (q0 + i)*nb1 + i_stream*nb3))[ip] = score[i] + mval[i];
+            }
+        }
+    }
+}
+
 static bool lightning_indexer_use_decode(const ggml_tensor * k, int64_t n_batch) {
     static const bool on = [] { const char * e = getenv("GGML_CUDA_LI_DECODE"); return e == nullptr || atoi(e) != 0; }();
     return on && k->type == GGML_TYPE_F32 && n_batch >= 1 && n_batch <= 8;
@@ -1396,6 +1512,57 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     } else {
         GGML_ABORT("fatal error");
     }
+}
+
+void ggml_cuda_lightning_indexer_f16_idx(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * k_f16, const ggml_tensor * reps) {
+#if defined(GGML_USE_HIP)
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * w = dst->src[2];
+    const ggml_tensor * m = dst->src[3];
+
+    GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
+    GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
+    GGML_TENSOR_LOCALS(size_t,  nbw, w,   nb)
+    GGML_TENSOR_LOCALS(int64_t, nem, m,   ne)
+    GGML_TENSOR_LOCALS(size_t,  nbm, m,   nb)
+    GGML_TENSOR_LOCALS(size_t,  nb,  dst, nb)
+
+    const int n_head   = (int) neq1;
+    const int n_batch  = (int) neq2;
+    const int n_stream = (int) neq3;
+    const int n_kv     = (int) dst->ne[0];
+
+    const float * q_d    = (const float *) q->data;
+    const char  * k_d    = (const char  *) k_f16->data;
+    const char  * reps_d = (const char  *) reps->data;
+    const float * w_d    = (const float *) w->data;
+    const half  * m_d    = (const half  *) m->data;
+    float       * dst_d  = (      float *) dst->data;
+
+    dim3 block(li_dec::NT, 1, 1);
+    constexpr int NQ = 1;
+    dim3 grid((n_kv + li_dec::KPB - 1) / li_dec::KPB, (n_batch + NQ - 1) / NQ, n_stream);
+    auto launch = [&](auto kern) {
+        kern<<<grid, block, 0, ctx.stream()>>>(
+            q_d, k_d, reps_d, w_d, m_d, dst_d,
+            n_stream, n_batch, n_kv,
+            nb1, nb2, nb3,
+            nbq1, nbq2, nbq3,
+            k_f16->nb[1], k_f16->nb[2], reps->nb[1],
+            nbw1, nbw2, nbw3,
+            nbm1, nbm2, nbm3,
+            nem3);
+    };
+    if (n_head == 64) {
+        launch(lightning_indexer_kernel_decode_f16_idx<64, NQ, 32>);
+    } else {
+        launch(lightning_indexer_kernel_decode_f16_idx<32, NQ, 32>);
+    }
+    CUDA_CHECK(cudaGetLastError());
+#else
+    GGML_UNUSED_VARS(ctx, dst, k_f16, reps);
+    GGML_ABORT("ggml_cuda_lightning_indexer_f16_idx is HIP-only");
+#endif
 }
 
 bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) {

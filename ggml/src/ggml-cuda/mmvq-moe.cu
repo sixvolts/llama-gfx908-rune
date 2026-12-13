@@ -234,17 +234,20 @@ static __device__ __forceinline__ float moe_q5K_dot(const moe_q5K_pair & w, cons
 struct moe_q6K_half {
     static constexpr int IPS = 2;
     static constexpr int NS8 = 2;
-    int   q[4][8];              // sub-block j: 32 6-bit quants as bytes
-    float dsc[8];               // d*scales[8h + i], i = 16-weight group
+    int   ql_a[8];              // packed low nibbles for sub-blocks 0, 2 (27 VGPRs vs 40 unpacked -> stays <= 128 VGPRs)
+    int   ql_b[8];              // packed low nibbles for sub-blocks 1, 3
+    int   qh[8];                // packed high 2-bit pairs for sub-blocks 0..3
+    int2  sc;                   // 8 signed 8-bit sub-block scales
+    float d;                    // superblock scale
 };
 
 // N dwords from a 2-byte aligned address: N + 1 dword-aligned loads (N % 4 == 0: 16-byte vectors at dword alignment)
-// shifted by the address' byte offset. The extra dword stays inside the block for every use below.
+// shifted by the address' byte offset. Preserve addrspace(1) provenance via p - sh so gfx908 emits global_load
+// (flat_load increments lgkmcnt and stalls HBM prefetch at every LDS wait).
 template <int N>
 static __device__ __forceinline__ void moe_load_a2(const uint8_t * p, int (&out)[N]) {
-    const uintptr_t a  = (uintptr_t) p;
-    const int     * q  = (const int *) (a & ~(uintptr_t) 3);
-    const int       sh = a & 3;
+    const int   sh = (int) ((uintptr_t) p & 3);
+    const int * q  = (const int *) (p - sh);
     int raw[N + 1];
 #pragma unroll
     for (int i = 0; i < N/4; ++i) {
@@ -259,26 +262,13 @@ static __device__ __forceinline__ void moe_load_a2(const uint8_t * p, int (&out)
 }
 
 static __device__ __forceinline__ void moe_q6K_load(const block_q6_K * __restrict__ b, const int h, moe_q6K_half & w) {
-    int ql_a[8], ql_b[8], qh[8];
-    moe_load_a2<8>(b->ql + 64*h,      ql_a);
-    moe_load_a2<8>(b->ql + 64*h + 32, ql_b);
-    moe_load_a2<8>(b->qh + 32*h,      qh);
+    moe_load_a2<8>(b->ql + 64*h,      w.ql_a);
+    moe_load_a2<8>(b->ql + 64*h + 32, w.ql_b);
+    moe_load_a2<8>(b->qh + 32*h,      w.qh);
     // scales[8h..8h+7] as 2-byte loads (an extra dword could run past the tensor's last block)
     const uint16_t * s2 = (const uint16_t *) (b->scales + 8*h);
-    const int2 sc  = make_int2((int) (s2[0] | ((uint32_t) s2[1] << 16)), (int) (s2[2] | ((uint32_t) s2[3] << 16)));
-    const float d  = __half2float(b->d);
-#pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        w.q[0][k] = ( ql_a[k]       & 0x0F0F0F0F) | (((qh[k] >> 0) & 0x03030303) << 4);
-        w.q[1][k] = ( ql_b[k]       & 0x0F0F0F0F) | (((qh[k] >> 2) & 0x03030303) << 4);
-        w.q[2][k] = ((ql_a[k] >> 4) & 0x0F0F0F0F) | (((qh[k] >> 4) & 0x03030303) << 4);
-        w.q[3][k] = ((ql_b[k] >> 4) & 0x0F0F0F0F) | (((qh[k] >> 6) & 0x03030303) << 4);
-    }
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        w.dsc[i]     = d*(float) (int8_t) (sc.x >> (8*i));
-        w.dsc[i + 4] = d*(float) (int8_t) (sc.y >> (8*i));
-    }
+    w.sc = make_int2((int) (s2[0] | ((uint32_t) s2[1] << 16)), (int) (s2[2] | ((uint32_t) s2[3] << 16)));
+    w.d  = __half2float(b->d);
 }
 
 // y: the 4 q8_1 blocks of the half; s16: their 8 staged 32*d8*sum(q8) terms
@@ -286,15 +276,24 @@ static __device__ __forceinline__ float moe_q6K_dot(const moe_q6K_half & w, cons
     float r = 0.0f;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
+        const int * ql    = (j & 1) ? w.ql_b : w.ql_a;
+        const int   ql_sh = (j & 2) ? 4 : 0;
+        const int   qh_sh = 2 * j;
         const int * u = (const int *) y[j].qs;
         int d0 = 0, d1 = 0;
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            d0 = ggml_cuda_dp4a(w.q[j][k],     u[k],     d0);
-            d1 = ggml_cuda_dp4a(w.q[j][k + 4], u[k + 4], d1);
+            const int q0 = ((ql[k]     >> ql_sh) & 0x0F0F0F0F) | (((w.qh[k]     >> qh_sh) & 0x03030303) << 4);
+            const int q1 = ((ql[k + 4] >> ql_sh) & 0x0F0F0F0F) | (((w.qh[k + 4] >> qh_sh) & 0x03030303) << 4);
+            d0 = ggml_cuda_dp4a(q0, u[k],     d0);
+            d1 = ggml_cuda_dp4a(q1, u[k + 4], d1);
         }
+        const int   sc_word = (j < 2) ? w.sc.x : w.sc.y;
+        const int   sc_sh   = 16 * (j & 1);
+        const float dsc0    = w.d * (float) (int8_t) (sc_word >> sc_sh);
+        const float dsc1    = w.d * (float) (int8_t) (sc_word >> (sc_sh + 8));
         const float d8 = __low2float(y[j].ds);
-        r += w.dsc[2*j]*(d8*d0 - s16[2*j]) + w.dsc[2*j + 1]*(d8*d1 - s16[2*j + 1]);
+        r += dsc0 * (d8 * d0 - s16[2*j]) + dsc1 * (d8 * d1 - s16[2*j + 1]);
     }
     return r;
 }
