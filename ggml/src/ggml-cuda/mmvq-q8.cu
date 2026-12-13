@@ -269,18 +269,11 @@ static void mmvq_q8_0_v2_ncols(int ncols, const void * vx, const void * vy, floa
         int stride_col_y, int stride_col_dst, cudaStream_t stream) {
     static const int rpb_env   = getenv("GGML_MMVQ_Q8_RPB")       ? atoi(getenv("GGML_MMVQ_Q8_RPB"))       : 0;
     static const int rpb_small = getenv("GGML_MMVQ_Q8_RPB_SMALL") ? atoi(getenv("GGML_MMVQ_Q8_RPB_SMALL")) : 1;
-    // Long-K (NB >= 256, K >= 8192) with M <= 4096: rpb=4 launches only 1024 blocks across 120 CUs (8.53 blocks/CU ->
-    // 56 CUs idle on round 9, plus higher VGPR/LDS pressure). rpb=2 launches 2048 blocks (17.07/CU), halving tail loss
-    // and lowering register/LDS pressure while keeping y L2-resident (bit-exact; 0 restores legacy rpb=4).
-    static const int rpb_longk = getenv("GGML_MMVQ_Q8_RPB_LONGK") ? atoi(getenv("GGML_MMVQ_Q8_RPB_LONGK")) : 2;
     // measured on MI100 (bit-exact for any value): 1 row per block for 1 column or thin M <= 512 (avoids 12-64 block
-    // CU starvation on hc_*_fn/ssm_beta/f_a/g_a/idx at MTP ncols=3), 2 for long-K M <= 4096, 4 for M >= 2048, 2 for middle shapes
+    // CU starvation on hc_*_fn/ssm_beta/f_a/g_a/idx at MTP ncols=3), 4 for M >= 2048, 2 for middle shapes
     const int rpb = mmvq_q8_glu_gate != nullptr ? mmvq_q8_glu_rpb()
                   : rpb_env > 0 ? rpb_env
-                  : (ncols == 1 ? 1
-                    : (rpb_small > 0 && nrows <= 512 ? rpb_small
-                      : (NB >= 256 && rpb_longk > 0 && nrows <= 4096 ? rpb_longk
-                        : (nrows >= 2048 ? 4 : 2))));
+                  : (ncols == 1 ? 1 : (rpb_small > 0 && nrows <= 512 ? rpb_small : (nrows >= 2048 ? 4 : 2)));
     switch (ncols) {
         case 1: mmvq_q8_0_v2_rpb<NB, 1>(rpb, vx, vy, dst, nrows, stride_row_x, stride_col_y, stride_col_dst, stream); break;
         case 2: mmvq_q8_0_v2_rpb<NB, 2>(rpb, vx, vy, dst, nrows, stride_row_x, stride_col_y, stride_col_dst, stream); break;
