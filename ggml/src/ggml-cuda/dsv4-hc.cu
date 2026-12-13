@@ -1,8 +1,11 @@
 #include "common.cuh"
 #include "dsv4-hc.cuh"
-#include "mmvq.cuh"
 
-// Non-split dsv4_hc_mix_f32 does not emit q8_1 (prefill uses MMQ/rocBLAS); split path emits directly into ggml_cuda_q8_cache.
+// llama-halo-hybrid's q8_1 side-copy registry (its hc.cuh) is not in this tree: the fused boundary norm writes no
+// q8_1 copy, so the GEMV behind it quantizes the normed row as before
+static block_q8_1 * ggml_cuda_q8_side_reserve_rows(ggml_backend_cuda_context &, const ggml_tensor *, int64_t, int64_t, int64_t) {
+    return nullptr;
+}
 static __device__ __forceinline__ void q8_side_store(block_q8_1 *, const int64_t, const float) {}
 
 
@@ -878,21 +881,10 @@ static __global__ void __launch_bounds__(DSV4_HC_SPLIT_T) dsv4_hc_mix_split_f32(
             *(float4 *) (nrow + j0 + 4*q) = make_float4(v[4*q + 0], v[4*q + 1], v[4*q + 2], v[4*q + 3]);
         }
         if (ext.q8) {
-            // Exact warp_reduce_sum<32> butterfly order (off=16, 8, 4, 2, 1) so b->ds and b->qs are bit-identical to quantize_q8_1.
-            float s16[NL];
 #pragma unroll
-            for (int k = 0; k < NL; ++k) {
-                amax = fmaxf(amax, fabsf(v[k]));
-                s16[k] = v[k] + __shfl_xor_sync(0xffffffff, v[k], 1, WARP_SIZE);
-            }
+            for (int k = 0; k < NL; ++k) { amax = fmaxf(amax, fabsf(v[k])); sum += v[k]; }
             amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 1, WARP_SIZE));
-            float s8[8];
-#pragma unroll
-            for (int k = 0; k < 8; ++k) { s8[k] = s16[k] + s16[k + 8]; }
-            float s4[4];
-#pragma unroll
-            for (int k = 0; k < 4; ++k) { s4[k] = s8[k] + s8[k + 4]; }
-            sum = (s4[0] + s4[2]) + (s4[1] + s4[3]);
+            sum += __shfl_xor_sync(0xffffffff, sum, 1, WARP_SIZE);
             const float d = amax / 127.0f;
             const int64_t col0 = (int64_t) it*n_embd + j0;
             block_q8_1 * b = ext.q8 + col0 / QK8_1;
@@ -992,7 +984,7 @@ void ggml_cuda_op_dsv4_hc_mix_fused(ggml_backend_cuda_context & ctx, ggml_tensor
         ext.nw   = (const float *) nw->data;
         ext.ndst = (float *) mul->data;
         ext.snd1 = mul->nb[1] / sizeof(float);
-        ext.q8   = nullptr;
+        ext.q8   = ggml_is_contiguous(mul) ? ggml_cuda_q8_side_reserve_rows(ctx, mul, n_embd, n_tokens, n_embd) : nullptr;   // nullptr above 8 tokens
         ext.write_out = write_out ? 1 : 0;
     }
 
@@ -1004,26 +996,12 @@ void ggml_cuda_op_dsv4_hc_mix_fused(ggml_backend_cuda_context & ctx, ggml_tensor
             n_embd % DSV4_HC_SPLIT_KS == 0 && hc_dim / DSV4_HC_SPLIT_KS <= DSV4_HC_SPLIT_MAXB &&
             dst->nb[1] % 16 == 0 && ((uintptr_t) dst->data) % 16 == 0 &&
             (!mul || (((uintptr_t) ext.nw) % 16 == 0 && ((uintptr_t) ext.ndst) % 16 == 0 && ext.snd1 % 4 == 0))) {
-        static const bool hc_q8_on = [] { const char * e = getenv("GGML_CUDA_HC_Q8_SIDE"); return e == nullptr || atoi(e) != 0; }();
-        std::unique_ptr<ggml_cuda_pool_alloc<char>> hc_q8;
-        if (hc_q8_on && mul != nullptr) {
-            ggml_cuda_q8_cache & cache = ggml_cuda_q8_cache_get(ctx.device);
-            if (cache.active && ggml_is_contiguous(mul) && mul->ne[0] == n_embd &&
-                    n_embd % MATRIX_ROW_PADDING == 0 && ggml_nrows(mul) == n_tokens) {
-                const size_t q8_bytes = (size_t) n_tokens * n_embd * sizeof(block_q8_1) / QK8_1;
-                hc_q8 = std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.pool(), q8_bytes);
-                ext.q8 = (block_q8_1 *) hc_q8->get();
-            }
-        }
         unsigned int * counters = (unsigned int *) ctx.hc_mix_scratch;
         float * part = (float *) ((char *) ctx.hc_mix_scratch + 256);
         if (w->type == GGML_TYPE_Q8_0) {
             dsv4_hc_mix_split_dispatch<true >(hc_post != nullptr, mul != nullptr, n_tokens, stream, part, counters, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, ext);
         } else {
             dsv4_hc_mix_split_dispatch<false>(hc_post != nullptr, mul != nullptr, n_tokens, stream, part, counters, x, w, scale, base, dst, eps_norm, eps_hc, n_iter, ext);
-        }
-        if (hc_q8) {
-            ggml_cuda_q8_cache_put(mul, std::move(hc_q8));
         }
         return;
     }
