@@ -4324,6 +4324,11 @@ private:
                             break;
                         }
 
+                        // LLAMA_SPEC_DEFER: flush deferred draft views before mtmd runs its own
+                        // llama_decode(ctx_tgt) + common_speculative_process(slot.spec), so ctx_dft
+                        // receives earlier text positions in order and nextn_ring cannot wrap over them.
+                        spec_flush();
+
                         // process the mtmd chunk
                         // note: it submits its own decode, potentially be async
                         //       so the timing is queued and flushed on the next sync
