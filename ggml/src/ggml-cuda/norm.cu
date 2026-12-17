@@ -540,6 +540,140 @@ void ggml_cuda_op_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     rms_norm_f32_cuda(src0_d, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream);
 }
 
+// [TAG_CONVERT_SCRATCH] fused RMS_NORM * 1D weight that also writes q8_1 rows in the MMVQ src1 layout (same bits as quantize_q8_1)
+template <int block_size, int vpt>
+static __global__ void rms_norm_mul_q8_1_f32(
+        const float * __restrict__ x,
+        const float * __restrict__ mul,
+        float *       __restrict__ dst,
+        block_q8_1 *  __restrict__ q8_dst,
+        const int                  ncols,
+        const int64_t              stride_row,
+        const int64_t              stride_channel,
+        const int64_t              stride_sample,
+        const int64_t              q8_stride_row,
+        const int64_t              q8_stride_channel,
+        const int64_t              q8_stride_sample,
+        const float                eps) {
+    static_assert(block_size >= WARP_SIZE && block_size % 8 == 0, "block_size must be >= WARP_SIZE and divisible by 8");
+    ggml_cuda_pdl_lc();
+    const int nrows     = gridDim.x;
+    const int nchannels = gridDim.y;
+    const int row       = blockIdx.x;
+    const int channel   = blockIdx.y;
+    const int sample    = blockIdx.z;
+    const int tid       = threadIdx.x;
+
+    const float4 * x4   = (const float4 *) (x + sample*stride_sample + channel*stride_channel + row*stride_row);
+    const float4 * mul4 = (const float4 *) mul;
+    float4 *       dst4 = (float4 *) (dst + ((sample*nchannels + channel)*nrows + row)*ncols);
+    block_q8_1 *   q8c  = q8_dst + sample*q8_stride_sample + channel*q8_stride_channel + row*q8_stride_row;
+
+    const int ncols4 = ncols / 4;
+    float4 xs[vpt];
+    float tmp = 0.0f;
+
+    ggml_cuda_pdl_sync();
+#pragma unroll
+    for (int k = 0; k < vpt; ++k) {
+        const int i = tid + k*block_size;
+        if (i < ncols4) {
+            const float4 v = x4[i];
+            xs[k] = v;
+            tmp += v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
+        }
+    }
+
+    extern __shared__ float s_sum[];
+    tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+
+    const float scale = rsqrtf(tmp / ncols + eps);
+
+#pragma unroll
+    for (int k = 0; k < vpt; ++k) {
+        const int i = tid + k*block_size;
+        const bool valid = i < ncols4;
+        float4 r = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (valid) {
+            const float4 m = mul4[i];
+            r.x = scale * xs[k].x * m.x;
+            r.y = scale * xs[k].y * m.y;
+            r.z = scale * xs[k].z * m.z;
+            r.w = scale * xs[k].w * m.w;
+            dst4[i] = r;
+        }
+
+        // one q8_1 block = 8 float4 on 8 consecutive lanes; ncols4 % 8 == 0
+        float amax = fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w)));
+        amax = warp_reduce_max<8>(amax);
+
+        const float d = amax / 127.0f;
+        const int8_t q0 = amax == 0.0f ? 0 : roundf(r.x / d);
+        const int8_t q1 = amax == 0.0f ? 0 : roundf(r.y / d);
+        const int8_t q2 = amax == 0.0f ? 0 : roundf(r.z / d);
+        const int8_t q3 = amax == 0.0f ? 0 : roundf(r.w / d);
+
+        const int sum = warp_reduce_sum<8>((int) q0 + q1 + q2 + q3);
+
+        if (valid) {
+            block_q8_1 * b = q8c + i/8;
+            char4 qv;
+            qv.x = q0; qv.y = q1; qv.z = q2; qv.w = q3;
+            ((char4 *) b->qs)[i % 8] = qv;
+            if (i % 8 == 0) {
+                b->ds = make_half2(d, d * sum);
+            }
+        }
+    }
+
+    // zero padding blocks, as quantize_q8_1 writes them
+    for (int ib = ncols/QK8_1 + tid; ib < GGML_PAD(ncols, MATRIX_ROW_PADDING)/QK8_1; ib += block_size) {
+        block_q8_1 * b = q8c + ib;
+#pragma unroll
+        for (int j = 0; j < QK8_1/4; ++j) {
+            ((int *) b->qs)[j] = 0;
+        }
+        b->ds = make_half2(0.0f, 0.0f);
+    }
+}
+
+static bool rms_norm_mul_q8_1_f32_cuda(
+        const float * x, const float * mul, float * dst, block_q8_1 * q8_dst,
+        const int ncols, const int nrows, const int nchannels, const int nsamples,
+        const int64_t stride_row, const int64_t stride_channel, const int64_t stride_sample,
+        const int64_t q8_stride_row, const int64_t q8_stride_channel, const int64_t q8_stride_sample,
+        const float eps, cudaStream_t stream) {
+    if (ncols % QK8_1 != 0 || ncols > 4*4096 ||
+        stride_row % 4 != 0 || stride_channel % 4 != 0 || stride_sample % 4 != 0 ||
+        ((uintptr_t) x % 16 != 0) || ((uintptr_t) mul % 16 != 0) || ((uintptr_t) dst % 16 != 0)) {
+        return false;
+    }
+    const dim3 blocks_num(nrows, nchannels, nsamples);
+    const int n4 = ncols / 4;
+#define RMS_Q8_LAUNCH(BS, VPT) do { \
+    const dim3 block_dims((BS), 1, 1); \
+    const ggml_cuda_kernel_launch_params lp{ blocks_num, block_dims, (BS) > WARP_SIZE ? 32 * sizeof(float) : 0, stream }; \
+    ggml_cuda_kernel_launch(rms_norm_mul_q8_1_f32<(BS), (VPT)>, lp, \
+        x, mul, dst, q8_dst, ncols, stride_row, stride_channel, stride_sample, \
+        q8_stride_row, q8_stride_channel, q8_stride_sample, eps); \
+} while (0)
+    if (n4 <= 64) {
+        RMS_Q8_LAUNCH(64,   1);
+    } else if (n4 <= 128) {
+        RMS_Q8_LAUNCH(128,  1);
+    } else if (n4 <= 256) {
+        RMS_Q8_LAUNCH(256,  1);
+    } else if (n4 <= 512) {
+        RMS_Q8_LAUNCH(512,  1);
+    } else if (n4 <= 1024) {
+        RMS_Q8_LAUNCH(1024, 1);
+    } else {
+        RMS_Q8_LAUNCH(1024, 4);
+    }
+#undef RMS_Q8_LAUNCH
+    return true;
+}
+
 void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor) {
     const ggml_tensor * rms_norm_src = (ggml_tensor *) dst->src[0];
     float eps = 0.0f;
@@ -589,6 +723,26 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int mul_nrows     = mul_src->ne[1];
     const int mul_nchannels = mul_src->ne[2];
     const int mul_nsamples  = mul_src->ne[3];
+
+    // [TAG_CONVERT_SCRATCH] also write q8_1 rows for downstream MMVQ matmuls when linked by graph_optimize
+    ggml_tensor * scratch = ggml_cuda_convert_scratch(mul_tensor);
+    if (scratch != nullptr && ctx.curr_stream_no == 0 &&
+        mul_ncols == ne00 && mul_nrows == 1 && mul_nchannels == 1 && mul_nsamples == 1 &&
+        ggml_is_contiguous(mul_tensor) && ggml_are_same_shape(mul_tensor, rms_norm_src)) {
+        const int64_t nrows = ne01*ne02*ne03;
+        const int64_t q8_stride_row     = GGML_PAD(ne00, MATRIX_ROW_PADDING)/QK8_1;
+        const int64_t q8_stride_channel = q8_stride_row * ne01;
+        const int64_t q8_stride_sample  = q8_stride_channel * ne02;
+        if (nrows*q8_stride_row*(int64_t) sizeof(block_q8_1) <= (int64_t) ggml_nbytes(scratch)) {
+            if (rms_norm_mul_q8_1_f32_cuda(
+                    src0_d, mul_d, dst_d, (block_q8_1 *) scratch->data,
+                    ne00, ne01, ne02, ne03, s01, s02, s03,
+                    q8_stride_row, q8_stride_channel, q8_stride_sample, eps, stream)) {
+                ctx.convert_scratch_set(scratch, nrows, GGML_TYPE_Q8_1);
+                return;
+            }
+        }
+    }
 
     rms_norm_mul_f32_cuda(src0_d, mul_d, nullptr, dst_d,
                           ne00, ne01, ne02, ne03,

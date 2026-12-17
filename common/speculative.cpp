@@ -1401,6 +1401,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<llama_sampler *> backend_chains;
 
     int32_t n_embd = 0;
+    llama_token embd_placeholder_tok = 0;
 
     // One MTP draft driver, three modes (set once in the ctor):
     //   is_mem_shared (gemma4): shares the target KV, runs all heads in one graph.
@@ -1446,6 +1447,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         GGML_ASSERT(n_embd == llama_model_n_embd_out(llama_get_model(ctx_tgt)) &&
                 "MTP input row width must match the target h_nextn width");
         n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));
+
+        if (const llama_vocab * vocab_dft = llama_model_get_vocab(llama_get_model(ctx_dft))) {
+            llama_token tok = LLAMA_TOKEN_NULL;
+            if (llama_tokenize(vocab_dft, "<|image|>", 9, &tok, 1, /*add_special=*/ false, /*parse_special=*/ true) == 1 && tok >= 0) {
+                embd_placeholder_tok = tok;
+            } else {
+                const llama_token bos = llama_vocab_bos(vocab_dft);
+                embd_placeholder_tok = bos >= 0 ? bos : 0;
+            }
+        }
 
         SPC_TRC("%s", "adding speculative implementation 'draft-mtp'\n");
         SPC_TRC("- n_max=%d, n_min=%d, p_min=%.2f, n_embd=%d, backend_sampling=%d\n", this->params.n_max, this->params.n_min, this->params.p_min, n_embd, (int) this->params.backend_sampling);
@@ -1562,12 +1573,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return true;
         }
 
-        // TODO: how to make it work with vision tokens?
-        if (batch_in.token == nullptr || batch_in.embd != nullptr) {
+        // Target prefill may contain token IDs or multimodal embeddings.
+        // For multimodal chunks (token == nullptr, embd != nullptr), feed the
+        // placeholder token alongside the real target hidden states h_tgt so
+        // 1D-RoPE draft KV caches stay position-contiguous and pending_h stays
+        // in sync across the media chunk.
+        const bool has_tokens     = batch_in.token != nullptr;
+        const bool has_embeddings = batch_in.embd  != nullptr;
+        if (has_tokens == has_embeddings) {
             return true;
         }
 
         const int32_t n_tokens = batch_in.n_tokens;
+        GGML_ASSERT(n_tokens <= (int32_t) llama_n_batch(this->params.ctx_dft));
 
         // remember the first and last batch index for each sequence
         std::fill(i_batch_beg.begin(), i_batch_beg.end(), -1);
@@ -1594,7 +1612,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             common_batch_clear(batch);
 
             for (int k = 0; k < n_tokens; ++k) {
-                common_batch_add(batch, batch_in.token[k], batch_in.pos[k], { batch_in.seq_id[k][0] }, 0);
+                const llama_token tok = has_tokens ? batch_in.token[k] : embd_placeholder_tok;
+                common_batch_add(batch, tok, batch_in.pos[k], { batch_in.seq_id[k][0] }, 0);
             }
 
             // shift the tgt embeddings to the right by one position

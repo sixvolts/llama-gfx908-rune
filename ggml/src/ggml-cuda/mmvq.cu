@@ -1565,10 +1565,10 @@ void ggml_cuda_mul_mat_vec_q(
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
     const size_t  q8_bytes    = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
-    // q8_1 of src1: reused across the GEMVs of one graph that read the same activation (bit-identical bytes)
+    // q8_1 of src1: first check producer-emitted convert scratch (#34122), else reuse/fill q8_cache
     std::unique_ptr<ggml_cuda_pool_alloc<char>> src1_q8_1_own;
-    const char * src1_q8_1_d = nullptr;
-    {
+    const char * src1_q8_1_d = (const char *) ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1);
+    if (!src1_q8_1_d) {
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;

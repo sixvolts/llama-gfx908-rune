@@ -32,8 +32,7 @@
 #define MA_API static
 #include "miniaudio/miniaudio.h"
 
-#define STB_IMAGE_IMPLEMENTATION
-#include "stb/stb_image.h"
+#include "wuffs/wuffs-image.h"
 
 #ifdef MTMD_INTERNAL_HEADER
 #error "mtmd-helper is a public library outside of mtmd. it must not include internal headers"
@@ -378,7 +377,6 @@ mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_buf(const mtmd_context *
                                                             mtmd_helper_init_opt opt) {
     // calculate the hash if needed
     std::string id;
-    mtmd_bitmap * result = nullptr;
 
     GGML_UNUSED(opt); // only used by video code paths
 
@@ -398,28 +396,25 @@ mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_buf(const mtmd_context *
             LOG_ERR("Unable to read WAV audio file from buffer\n");
             return {nullptr, nullptr};
         }
-        result = mtmd_bitmap_init_from_audio(pcmf32.size(), placeholder ? nullptr : pcmf32.data());
+        auto * result = mtmd_bitmap_init_from_audio(pcmf32.size(), placeholder ? nullptr : pcmf32.data());
         mtmd_bitmap_set_id(result, id.empty() ? nullptr : id.c_str());
         return {result, nullptr};
     }
 
     // otherwise, we assume it's an image
-    if (!result) {
-        int nx, ny, nc;
-        auto * data = stbi_load_from_memory(buf, len, &nx, &ny, &nc, 3);
-        if (data) {
-            result = mtmd_bitmap_init(nx, ny, placeholder ? nullptr : data);
-            mtmd_bitmap_set_id(result, id.empty() ? nullptr : id.c_str());
-            stbi_image_free(data);
-            return {result, nullptr};
-        }
-        // otherwise, fallthrough to video decoding (if supported)
+    int nx, ny;
+    auto * data = wuffs_image_load_rgb_from_memory(buf, len, &nx, &ny);
+    if (data) {
+        auto * result = mtmd_bitmap_init(nx, ny, placeholder ? nullptr : data);
+        mtmd_bitmap_set_id(result, id.empty() ? nullptr : id.c_str());
+        wuffs_image_free(data);
+        return {result, nullptr};
     }
 
 #ifdef MTMD_VIDEO
-    // stb_image does not support webp; decode it with ffmpeg as a single frame
-    if (!result && is_webp_file(buf, len)) {
-        result = decode_webp_with_ffmpeg(ctx, buf, len, placeholder, opt.video_params);
+    // Wuffs is built without webp; decode it with ffmpeg as a single frame
+    if (is_webp_file(buf, len)) {
+        auto * result = decode_webp_with_ffmpeg(ctx, buf, len, placeholder, opt.video_params);
         if (!result) {
             LOG_ERR("%s: failed to decode webp buffer\n", __func__);
             return {nullptr, nullptr};
@@ -431,14 +426,14 @@ mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_buf(const mtmd_context *
 
     // last try: load as video
 #ifdef MTMD_VIDEO
-    if (!result) {
+    {
         auto video_ctx = mtmd_helper_video_init_from_buf(ctx, buf, len, opt.video_params);
         if (!video_ctx) {
             LOG_ERR("%s: failed to decode buffer as either image/audio/video\n", __func__);
             return {nullptr, nullptr};
         }
         mtmd_helper_video_set_id(video_ctx, id); // propagate the hash to the frames
-        result = mtmd_bitmap_init_lazy(ctx,
+        auto * result = mtmd_bitmap_init_lazy(ctx,
             id.empty() ? nullptr : id.c_str(),
             video_ctx,
             [](size_t, void * user_data, mtmd_bitmap ** out_bitmap, char ** out_text) -> int {
@@ -448,17 +443,12 @@ mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_buf(const mtmd_context *
                 *out_text = text; // heap-allocated by read_next; freed automatically by mtmd
                 return ret;
             });
-         return {result, video_ctx};
+        return {result, video_ctx};
     }
 #else
-    if (!result) {
-        LOG_ERR("%s: failed to decode buffer as either image or audio (video support not compiled in)\n", __func__);
-        return {nullptr, nullptr};
-    }
-#endif
-
-    // should not reach here
+    LOG_ERR("%s: failed to decode buffer as either image or audio (video support not compiled in)\n", __func__);
     return {nullptr, nullptr};
+#endif
 }
 
 mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_file(const mtmd_context * ctx, const char * fname, bool placeholder,

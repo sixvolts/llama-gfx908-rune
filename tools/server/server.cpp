@@ -474,6 +474,13 @@ int llama_server(common_params & params, int argc, char ** argv) {
             });
         }
 
+        // set before the model loads: a stop request during loading makes start_loop() return at once
+        shutdown_handler = [&](int) {
+            mcp_mgr.shutdown();
+            // this will unblock start_loop()
+            ctx_server.terminate();
+        };
+
         if (!ctx_server.load_model(params)) {
             clean_up();
             if (ctx_http.thread.joinable()) {
@@ -487,12 +494,6 @@ int llama_server(common_params & params, int argc, char ** argv) {
         ctx_http.is_ready.store(true);
 
         SRV_INF("%s", "model loaded\n");
-
-        shutdown_handler = [&](int) {
-            mcp_mgr.shutdown();
-            // this will unblock start_loop()
-            ctx_server.terminate();
-        };
     }
 
     // register signal handler if not running by CLI
