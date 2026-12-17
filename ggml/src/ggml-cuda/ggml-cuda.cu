@@ -4534,6 +4534,78 @@ static bool dsv4_hc_f32_rows16(const ggml_tensor * t) {   // f32, contiguous dim
 // hc_post dst and the post/comb part of the mix are still written (other consumers read them); the un-normed row is
 // skipped when the norm is its only reader. GGML_CUDA_NO_HC_NORM_FUSE=1 disables; GGML_CUDA_NO_HC_POST_FUSE=1 keeps the
 // norm tail but leaves hc_post as its own launch.
+// MUL -> ADD -> SIGMOID -> SCALE of the hyper-connection pre/post weights (#34052, #34207)
+static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_FUSE_HC_WEIGHTS");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    if (!enabled) {
+        return 0;
+    }
+
+    const ggml_op ops[4] = { GGML_OP_MUL, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_SCALE };
+    int idxs[4];
+
+    int j = i;
+    for (int k = 0; k < 4; ++k, ++j) {
+        while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+            ++j;
+        }
+        if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != ops[k]) {
+            return 0;
+        }
+        idxs[k] = j;
+    }
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 4, ops, &idxs[3], 1)) {
+        return 0;
+    }
+
+    const ggml_tensor * mul      = cgraph->nodes[idxs[0]];
+    const ggml_tensor * add      = cgraph->nodes[idxs[1]];
+    const ggml_tensor * sigmoid  = cgraph->nodes[idxs[2]];
+    ggml_tensor *       dst      = cgraph->nodes[idxs[3]];
+    const ggml_tensor * x        = mul->src[0];
+    const ggml_tensor * scale_in = mul->src[1];
+    const ggml_tensor * base     = add->src[1];
+
+    if (add->src[0] != mul || base == mul || sigmoid->src[0] != add || dst->src[0] != sigmoid ||
+        ggml_get_unary_op(sigmoid) != GGML_UNARY_OP_SIGMOID) {
+        return 0;
+    }
+    for (const ggml_tensor * t : { x, scale_in, base, (const ggml_tensor *) dst }) {
+        if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float)) {
+            return 0;
+        }
+    }
+    if (!ggml_is_matrix(x) || !ggml_are_same_shape(x, dst) || !ggml_is_scalar(scale_in) ||
+        !ggml_is_vector(base) || base->ne[0] != x->ne[0]) {
+        return 0;
+    }
+
+    // #34207: if only HC_PRE uses the weights, compute them inside HC_PRE
+    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+        ++j;
+    }
+    if (j < cgraph->n_nodes && cgraph->nodes[j]->op == GGML_OP_DSV4_HC_PRE && dsv4_hc_uses1(cgraph, idxs[3])) {
+        ggml_tensor * pre = cgraph->nodes[j];
+        if (pre->src[1] == dst && pre->type == GGML_TYPE_F32 &&
+            dsv4_hc_disjoint(pre, x) && dsv4_hc_disjoint(pre, scale_in) && dsv4_hc_disjoint(pre, base)) {
+            ggml_cuda_op_dsv4_hc_pre(*cuda_ctx, pre, dst);
+            return j - i;
+        }
+    }
+
+    const bool x_in_place = x->data == dst->data && x->nb[1] == dst->nb[1];
+    if ((!x_in_place && !dsv4_hc_disjoint(dst, x)) || !dsv4_hc_disjoint(dst, scale_in) ||
+        !dsv4_hc_disjoint(dst, base)) {
+        return 0;
+    }
+
+    ggml_cuda_op_dsv4_hc_weights(*cuda_ctx, x, scale_in, base, dst);
+    return idxs[3] - i;
+}
+
 static int ggml_cuda_try_fuse_hc_norm(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     static const bool disabled = getenv("GGML_CUDA_NO_HC_NORM_FUSE") != nullptr && std::atoi(getenv("GGML_CUDA_NO_HC_NORM_FUSE"));
     if (disabled) {
@@ -5029,6 +5101,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (node->op == GGML_OP_DSV4_HC_POST || node->op == GGML_OP_DSV4_HC_MIX) {
         const int skip = ggml_cuda_try_fuse_hc_norm(cuda_ctx, cgraph, i);
+        if (skip > 0) {
+            return skip;
+        }
+    }
+
+    if (node->op == GGML_OP_MUL) {
+        const int skip = ggml_cuda_try_fuse_hc_weights(cuda_ctx, cgraph, i);
         if (skip > 0) {
             return skip;
         }
