@@ -1328,6 +1328,7 @@ struct ggml_cuda_graph {
         int32_t  node_src_type[GGML_MAX_SRC];   // struct pointers are blanked from `node`; pin what an input IS
         int32_t  node_src_op[GGML_MAX_SRC];
         int8_t   node_src_view[GGML_MAX_SRC];
+        const void * extra_data;
     };
     std::vector<node_properties> node_props;
 
@@ -1489,6 +1490,25 @@ struct ggml_cuda_stream_context {
     }
 };
 
+// [TAG_CONVERT_SCRATCH]
+// A producer node can also write its output converted to another type, for the matmuls that read it (q8_1 rows of a fused RMS_NORM -> MUL for MMVQ).
+enum ggml_cuda_convert_param {
+    GGML_CUDA_CONVERT_PARAM_NROWS = 0, // rows written in the current graph_compute call, 0: none
+    GGML_CUDA_CONVERT_PARAM_TYPE  = 1, // ggml_type of the rows
+};
+
+static inline ggml_tensor * ggml_cuda_convert_scratch(const ggml_tensor * producer) {
+    if (producer->op != GGML_OP_MUL || producer->extra == nullptr) {
+        return nullptr;
+    }
+    ggml_tensor * scratch = (ggml_tensor *) producer->extra;
+    GGML_ASSERT(scratch->op == GGML_OP_NONE && scratch->type == GGML_TYPE_I8 && scratch->extra == producer && "extra of a MUL must be its convert scratch");
+    return scratch;
+}
+
+struct ggml_backend_cuda_context;
+const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_type type);
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1500,6 +1520,23 @@ struct ggml_backend_cuda_context {
     size_t cublas_workspace_sizes[GGML_CUDA_MAX_DEVICES] = {0};
 
     int curr_stream_no = 0;
+
+    // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
+    std::vector<ggml_tensor *> convert_written;
+
+    void convert_scratch_set(ggml_tensor * scratch, const int64_t nrows, const ggml_type type) {
+        GGML_ASSERT(nrows > 0 && nrows <= INT32_MAX);
+        ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS, (int32_t) nrows);
+        ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE,  (int32_t) type);
+        convert_written.push_back(scratch);
+    }
+
+    void convert_scratch_clear() {
+        for (ggml_tensor * scratch : convert_written) {
+            memset(scratch->op_params, 0, sizeof(scratch->op_params));
+        }
+        convert_written.clear();
+    }
 
 #ifdef USE_CUDA_GRAPH
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
