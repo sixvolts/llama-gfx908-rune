@@ -6707,12 +6707,20 @@ static void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_gra
         const char * env = getenv("GGML_CUDA_CONVERT_SCRATCH");
         return env == nullptr || atoi(env) != 0;
     }();
+    if (!enabled) {
+        return;
+    }
 
     struct producer_info {
+        ggml_tensor * mul;
         int norm;
         int last;
     };
-    std::unordered_map<const ggml_tensor *, producer_info> producers;
+    constexpr int MAX_STACK_PRODUCERS = 128;
+    producer_info stack_buf[MAX_STACK_PRODUCERS];
+    std::vector<producer_info> heap_buf;
+    producer_info * producers = stack_buf;
+    int n_producers = 0;
 
     for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
         ggml_tensor * node = cgraph->nodes[i];
@@ -6724,42 +6732,62 @@ static void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_gra
 
         const int64_t ne0 = mul->ne[0];
         // skip norms already fused into DSV4_HC_MIX at decode
-        if (!enabled || mul->type != GGML_TYPE_F32 || ne0 % QK8_1 != 0 || ne0 > 4*4096 ||
+        if (mul->type != GGML_TYPE_F32 || ne0 % QK8_1 != 0 || ne0 > 4*4096 ||
             (node->src[0] != nullptr && node->src[0]->view_src != nullptr && node->src[0]->view_src->op == GGML_OP_DSV4_HC_MIX)) {
             continue;
         }
-        producers[mul] = { i, -1 };
+        if (n_producers == MAX_STACK_PRODUCERS) {
+            heap_buf.assign(stack_buf, stack_buf + MAX_STACK_PRODUCERS);
+        }
+        if (n_producers >= MAX_STACK_PRODUCERS) {
+            heap_buf.push_back({ mul, i, -1 });
+            producers = heap_buf.data();
+        } else {
+            stack_buf[n_producers] = { mul, i, -1 };
+        }
+        ++n_producers;
+        mul->extra = (void *) (uintptr_t) n_producers;
     }
 
-    if (producers.empty()) {
+    if (n_producers == 0) {
         return;
     }
 
-    for (int j = 0; j < cgraph->n_nodes; ++j) {
+    for (int j = producers[0].norm + 2; j < cgraph->n_nodes; ++j) {
         const ggml_tensor * node = cgraph->nodes[j];
         if (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID) {
             continue;
         }
-        const ggml_tensor * src0 = node->src[0];
         const ggml_tensor * src1 = node->src[1];
-        if (!ggml_is_quantized(src0->type) || !ggml_is_contiguous(src1)) {
+        const ggml_tensor * prod = ggml_cuda_convert_producer(src1);
+        if (prod->op != GGML_OP_MUL || prod->extra == nullptr) {
             continue;
         }
-        auto it = producers.find(ggml_cuda_convert_producer(src1));
-        if (it != producers.end() && j > it->second.norm + 1 && it->first->ne[0] == src1->ne[0]) {
-            it->second.last = std::max(it->second.last, ggml_cuda_convert_chain_end(cgraph, j));
+        const uintptr_t tag = (uintptr_t) prod->extra;
+        if (tag == 0 || tag > (uintptr_t) n_producers) {
+            continue;
         }
+        producer_info & info = producers[tag - 1];
+        if (info.mul != prod || j <= info.norm + 1 || prod->ne[0] != src1->ne[0]) {
+            continue;
+        }
+        if (!ggml_is_quantized(node->src[0]->type) || !ggml_is_contiguous(src1)) {
+            continue;
+        }
+        info.last = std::max(info.last, ggml_cuda_convert_chain_end(cgraph, j));
     }
 
-    for (auto & [producer, info] : producers) {
+    for (int p = 0; p < n_producers; ++p) {
+        producer_info & info = producers[p];
         if (info.last < 0) {
+            info.mul->extra = nullptr;
             continue;
         }
-        const int64_t ne0_padded = GGML_PAD(producer->ne[0], MATRIX_ROW_PADDING);
+        const int64_t ne0_padded = GGML_PAD(info.mul->ne[0], MATRIX_ROW_PADDING);
         const size_t  nbytes     = (size_t) MMVQ_MAX_BATCH_SIZE * ne0_padded/QK8_1 * sizeof(block_q8_1);
         ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.norm], cgraph->nodes[info.last]);
-        const_cast<ggml_tensor *>(producer)->extra = scratch;
-        scratch->extra = const_cast<ggml_tensor *>(producer);
+        info.mul->extra = scratch;
+        scratch->extra  = info.mul;
     }
 }
 

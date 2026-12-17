@@ -22,7 +22,6 @@
 #include <execinfo.h>
 #include <algorithm>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 #include <mutex>
 #if defined(__linux__)
@@ -906,6 +905,21 @@ struct ggml_backend_sched {
 
     int debug;
 
+    // reusable flat storage for graph_optimize alloc_deps and scratch tensors (zero per-step heap allocs)
+    struct ggml_sched_opt_buf {
+        struct dep_link { ggml_tensor * tensor; int next; int scr_idx; };
+        struct scr_link { ggml_tensor * tensor; int next; bool placed; };
+        std::vector<int>      dep_head;
+        std::vector<int>      dep_tail;
+        std::vector<int>      dep_count;
+        std::vector<size_t>   dep_touched;
+        std::vector<dep_link> dep_links;
+        std::vector<int>      scr_head;
+        std::vector<int>      scr_tail;
+        std::vector<size_t>   scr_touched;
+        std::vector<scr_link> scr_links;
+    } * opt_buf;
+
     // used for debugging graph reallocations [GGML_SCHED_DEBUG_REALLOC]
     // ref: https://github.com/ggml-org/llama.cpp/pull/17617
     int debug_realloc;
@@ -1515,36 +1529,89 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
     // optimize the split graphs and collect the allocation dependencies and scratch tensors added by the backends
     // this needs to happen before we make graph_copy, so they are in sync
-    // TODO: this may create many small allocations in the scheduler, restructure to use a flat array
-    struct optimize_state {
-        ggml_context * ctx;
-        // node -> tensors kept allocated until the node has been computed
-        std::unordered_map<ggml_tensor *, std::vector<ggml_tensor *>> alloc_deps;
-        // node -> scratch tensors allocated before the node is computed
-        std::unordered_map<ggml_tensor *, std::vector<ggml_tensor *>> scratch;
-    } opt_state;
-    opt_state.ctx = sched->ctx;
+    if (sched->opt_buf == nullptr) {
+        sched->opt_buf = new ggml_backend_sched::ggml_sched_opt_buf();
+    }
+    auto * opt = sched->opt_buf;
+    if (opt->dep_head.size() < sched->hash_set.size) {
+        opt->dep_head.assign(sched->hash_set.size, -1);
+        opt->dep_tail.assign(sched->hash_set.size, -1);
+        opt->dep_count.assign(sched->hash_set.size, 0);
+        opt->scr_head.assign(sched->hash_set.size, -1);
+        opt->scr_tail.assign(sched->hash_set.size, -1);
+    } else {
+        for (size_t id : opt->dep_touched) {
+            opt->dep_head[id]  = -1;
+            opt->dep_count[id] = 0;
+        }
+        opt->dep_touched.clear();
+        opt->dep_links.clear();
+        for (size_t id : opt->scr_touched) {
+            opt->scr_head[id] = -1;
+        }
+        opt->scr_touched.clear();
+        opt->scr_links.clear();
+    }
 
     struct ggml_backend_graph_optimize_params opt_params = {
         /* .add_alloc_dep = */ [](void * user_data, ggml_tensor * tensor, ggml_tensor * until) {
-            auto & state = *(optimize_state *) user_data;
-            std::vector<ggml_tensor *> & keep = state.alloc_deps[until];
-            if (std::find(keep.begin(), keep.end(), tensor) == keep.end()) {
-                keep.push_back(tensor);
+            ggml_backend_sched_t sched = (ggml_backend_sched_t) user_data;
+            auto * opt = sched->opt_buf;
+            const size_t id = ggml_hash_find(&sched->hash_set, until);
+            GGML_ASSERT(id != GGML_HASHSET_FULL && "add_alloc_dep: until is not a node of the graph");
+            int head = opt->dep_head[id];
+            for (int idx = head; idx != -1; idx = opt->dep_links[idx].next) {
+                if (opt->dep_links[idx].tensor == tensor) {
+                    return;
+                }
             }
+            const int link_idx = (int) opt->dep_links.size();
+            opt->dep_links.push_back({ tensor, -1, -1 });
+            if (head == -1) {
+                opt->dep_head[id] = link_idx;
+                opt->dep_tail[id] = link_idx;
+                opt->dep_touched.push_back(id);
+            } else {
+                opt->dep_links[opt->dep_tail[id]].next = link_idx;
+                opt->dep_tail[id] = link_idx;
+            }
+            opt->dep_count[id]++;
         },
         /* .add_scratch   = */ [](void * user_data, size_t nbytes, ggml_tensor * first, ggml_tensor * last) {
-            auto & state = *(optimize_state *) user_data;
+            ggml_backend_sched_t sched = (ggml_backend_sched_t) user_data;
+            auto * opt = sched->opt_buf;
             GGML_ASSERT(nbytes > 0);
-            ggml_tensor * t = ggml_new_tensor_1d(state.ctx, GGML_TYPE_I8, (int64_t) nbytes);
-            std::vector<ggml_tensor *> & first_scratch = state.scratch[first];
-            ggml_format_name(t, "scratch-%zu (%s)", first_scratch.size(), first->name);
-            first_scratch.push_back(t);
+            const size_t first_id = ggml_hash_find(&sched->hash_set, first);
+            const size_t last_id  = ggml_hash_find(&sched->hash_set, last);
+            GGML_ASSERT(first_id != GGML_HASHSET_FULL && "add_scratch: first is not a node of the graph");
+            GGML_ASSERT(last_id  != GGML_HASHSET_FULL && "add_scratch: last is not a node of the graph");
+            ggml_tensor * t = ggml_new_tensor_1d(sched->ctx, GGML_TYPE_I8, (int64_t) nbytes);
+            memcpy(t->name, "scratch", 8);
+            const int scr_idx = (int) opt->scr_links.size();
+            opt->scr_links.push_back({ t, -1, false });
+            if (opt->scr_head[first_id] == -1) {
+                opt->scr_head[first_id] = scr_idx;
+                opt->scr_tail[first_id] = scr_idx;
+                opt->scr_touched.push_back(first_id);
+            } else {
+                opt->scr_links[opt->scr_tail[first_id]].next = scr_idx;
+                opt->scr_tail[first_id] = scr_idx;
+            }
             // the scratch tensor has no other users, the dep at `last` is what frees it
-            state.alloc_deps[last].push_back(t);
+            const int dep_idx = (int) opt->dep_links.size();
+            opt->dep_links.push_back({ t, -1, scr_idx });
+            if (opt->dep_head[last_id] == -1) {
+                opt->dep_head[last_id] = dep_idx;
+                opt->dep_tail[last_id] = dep_idx;
+                opt->dep_touched.push_back(last_id);
+            } else {
+                opt->dep_links[opt->dep_tail[last_id]].next = dep_idx;
+                opt->dep_tail[last_id] = dep_idx;
+            }
+            opt->dep_count[last_id]++;
             return t;
         },
-        /* .user_data     = */ &opt_state,
+        /* .user_data     = */ sched,
     };
 
     for (int i = 0; i < sched->n_splits; i++) {
@@ -1554,21 +1621,14 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         ggml_backend_graph_optimize(sched->backends[split->backend_id], &split->graph, &opt_params);
     }
 
-    const auto & alloc_deps = opt_state.alloc_deps;
-
     // each dep is added to graph_copy as a GGML_OP_NONE node with the kept tensors as srcs
     int n_dep_nodes = 0;
-    for (const auto & it : alloc_deps) {
-        n_dep_nodes += (it.second.size() + GGML_MAX_SRC - 1) / GGML_MAX_SRC;
+    for (size_t id : opt->dep_touched) {
+        n_dep_nodes += (opt->dep_count[id] + GGML_MAX_SRC - 1) / GGML_MAX_SRC;
     }
 
     // each scratch tensor is added to graph_copy as a GGML_OP_NONE node right before its first user
-    // scratch tensors not yet added to graph_copy
-    std::unordered_set<ggml_tensor *> scratch_pending;
-    for (const auto & it : opt_state.scratch) {
-        scratch_pending.insert(it.second.begin(), it.second.end());
-    }
-    const int n_scratch_nodes = (int) scratch_pending.size();
+    const int n_scratch_nodes = (int) opt->scr_links.size();
 
     int total_inputs = sched->n_graph_inputs;
     for (int i = 0; i < sched->n_splits; i++) {
@@ -1592,7 +1652,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
     struct ggml_cgraph * graph_copy = &sched->graph;
 
-    int n_dep_nodes_added = 0;
+    int n_dep_nodes_added     = 0;
+    int n_scratch_nodes_added = 0;
 
     for (int i = 0; i < sched->n_splits; i++) {
         struct ggml_backend_sched_split * split = &sched->splits[i];
@@ -1617,43 +1678,44 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         }
 
         for (int j = split->i_start; j < split->i_end; j++) {
+            struct ggml_tensor * node = graph->nodes[j];
+            const size_t node_id = hash_id(node);
+
             // add the scratch tensors first so that they are allocated before this node is computed
-            if (!scratch_pending.empty()) {
-                auto it = opt_state.scratch.find(graph->nodes[j]);
-                if (it != opt_state.scratch.end()) {
-                    for (ggml_tensor * t : it->second) {
-                        assert(graph_copy->size > graph_copy->n_nodes);
-                        sched->node_backend_ids[graph_copy->n_nodes] = split->backend_id;
-                        graph_copy->nodes[graph_copy->n_nodes++] = t;
-                        scratch_pending.erase(t);
-                    }
+            if (n_scratch_nodes > 0 && opt->scr_head[node_id] != -1) {
+                for (int idx = opt->scr_head[node_id]; idx != -1; idx = opt->scr_links[idx].next) {
+                    assert(graph_copy->size > graph_copy->n_nodes);
+                    sched->node_backend_ids[graph_copy->n_nodes] = split->backend_id;
+                    graph_copy->nodes[graph_copy->n_nodes++] = opt->scr_links[idx].tensor;
+                    opt->scr_links[idx].placed = true;
+                    n_scratch_nodes_added++;
                 }
             }
 
             assert(graph_copy->size > graph_copy->n_nodes);
-            sched->node_backend_ids[graph_copy->n_nodes] = tensor_backend_id(graph->nodes[j]);
-            graph_copy->nodes[graph_copy->n_nodes++] = graph->nodes[j];
+            sched->node_backend_ids[graph_copy->n_nodes] = sched->hv_tensor_backend_ids[node_id];
+            graph_copy->nodes[graph_copy->n_nodes++] = node;
 
-            if (alloc_deps.empty()) {
+            if (n_dep_nodes == 0 || opt->dep_head[node_id] == -1) {
                 continue;
             }
 
             // add a dependency node so that the kept tensors are not freed before this node is computed
-            auto it = alloc_deps.find(graph->nodes[j]);
-            if (it != alloc_deps.end()) {
-                const std::vector<ggml_tensor *> & keep = it->second;
-                for (size_t k = 0; k < keep.size(); k += GGML_MAX_SRC) {
-                    struct ggml_tensor * dep = ggml_view_tensor(sched->ctx, keep[k]);
-                    for (size_t s = 0; s < GGML_MAX_SRC && k + s < keep.size(); s++) {
+            int idx = opt->dep_head[node_id];
+            while (idx != -1) {
+                struct ggml_tensor * dep = ggml_view_tensor(sched->ctx, opt->dep_links[idx].tensor);
+                for (int s = 0; s < GGML_MAX_SRC && idx != -1; s++, idx = opt->dep_links[idx].next) {
+                    const auto & dl = opt->dep_links[idx];
+                    if (dl.scr_idx >= 0) {
                         // a scratch tensor freed before it was allocated: its `last` comes before its `first`
-                        GGML_ASSERT(scratch_pending.count(keep[k + s]) == 0 && "add_scratch: last is before first");
-                        dep->src[s] = keep[k + s];
+                        GGML_ASSERT(opt->scr_links[dl.scr_idx].placed && "add_scratch: last is before first");
                     }
-                    assert(graph_copy->size > graph_copy->n_nodes);
-                    sched->node_backend_ids[graph_copy->n_nodes] = split->backend_id;
-                    graph_copy->nodes[graph_copy->n_nodes++] = dep;
-                    n_dep_nodes_added++;
+                    dep->src[s] = dl.tensor;
                 }
+                assert(graph_copy->size > graph_copy->n_nodes);
+                sched->node_backend_ids[graph_copy->n_nodes] = split->backend_id;
+                graph_copy->nodes[graph_copy->n_nodes++] = dep;
+                n_dep_nodes_added++;
             }
         }
     }
@@ -1661,7 +1723,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     // a mismatch means a backend added a dep with an `until` tensor that is not a node of the optimized graph
     GGML_ASSERT(n_dep_nodes_added == n_dep_nodes);
     // a scratch tensor left over means a backend passed a `first` tensor that is not a node of the optimized graph
-    GGML_ASSERT(scratch_pending.empty() && "add_scratch: first is not a node of the graph");
+    GGML_ASSERT(n_scratch_nodes_added == n_scratch_nodes && "add_scratch: first is not a node of the graph");
 
     if (sched->n_copies > 1) {
         // add input copies as leafs so that they are allocated first
@@ -2310,6 +2372,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
         }
     }
     free(sched->stages);
+    delete sched->opt_buf;
     free(sched->hv_tensor_backend_ids);
     free(sched->hv_tensor_copies);
     free(sched->node_backend_ids);
