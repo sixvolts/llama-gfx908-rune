@@ -226,6 +226,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         return build_norm(sum, norm, nullptr, LLM_NORM_RMS, il);
     };
     auto write = [&](ggml_tensor * mix, ggml_tensor * weights, ggml_tensor * update) {
+        if (mix->type != streams->type) {
+            mix = ggml_cast(ctx0, mix, streams->type);
+        }
         streams = ggml_dsv4_hc_post(ctx0, update, streams, weights, ggml_transpose(ctx0, mix));
     };
 
