@@ -368,7 +368,17 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     auto * conv  = build_conv_state(inp, inp->mctx->get_r_l(il), qkv, hparams.ssm_d_conv, channels, il);
     auto * mixed = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
 
-    auto part = [&](int64_t offset, int64_t width, int64_t steps) {
+    auto part = [&](int64_t offset, int64_t width, int64_t steps) -> ggml_tensor * {
+        if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+            ggml_tensor * acc = nullptr;
+            for (int64_t u = 0; u < steps; ++u) {
+                auto * v3 = ggml_view_3d(ctx0, mixed, width, h, n_tokens, width*mixed->nb[0], mixed->nb[1],
+                        (offset + u*width*h)*mixed->nb[0]);
+                auto * v4 = ggml_reshape_4d(ctx0, ggml_cont(ctx0, v3), width, h, 1, n_tokens);
+                acc = acc ? ggml_concat(ctx0, acc, v4, 2) : v4;
+            }
+            return acc;
+        }
         return ggml_view_4d(ctx0, mixed, width, h, steps, n_tokens,
                 width*mixed->nb[0], width*h*mixed->nb[0], mixed->nb[1], offset*mixed->nb[0]);
     };
@@ -376,6 +386,15 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     auto * k     = build_gdn_l2_norm(ctx0, part(h*d, d, r), 1e-6f);
     auto * value = part(h*d*(1 + r), v, r);
     auto * beta = ggml_sigmoid(ctx0, build_lora_mm(l.ssm_beta, x));
+    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        ggml_tensor * beta_cat = nullptr;
+        for (int64_t u = 0; u < r; ++u) {
+            auto * b3 = ggml_view_3d(ctx0, beta, 1, h, n_tokens, beta->nb[0], beta->nb[1], (u*h)*beta->nb[0]);
+            auto * b4 = ggml_reshape_4d(ctx0, ggml_cont(ctx0, b3), 1, h, 1, n_tokens);
+            beta_cat = beta_cat ? ggml_concat(ctx0, beta_cat, b4, 2) : b4;
+        }
+        beta = beta_cat;
+    }
     auto * g = ggml_softplus(ctx0, ggml_add(ctx0, build_lora_mm(l.ssm_alpha, x), l.ssm_dt_b));
     g = ggml_mul(ctx0, g, l.ssm_a);
     if (hparams.ssm_decay_min < 0.0f) {
@@ -396,7 +415,12 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
             ggml_reshape_4d(ctx0, value, d, h, t*r, s),
             ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
             ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il, r);
-    out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
+    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        out = ggml_reshape_4d(ctx0, out, d, h, r, n_tokens);
+        out = ggml_view_4d(ctx0, out, v, h, 1, n_tokens, out->nb[1], out->nb[2], out->nb[3], (r - 1)*out->nb[2]);
+    } else {
+        out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
+    }
     out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
     out = ggml_mul(ctx0, out, ggml_silu(ctx0, build_lora_mm(l.wg, x)));
     out = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, out, v, h, n_tokens), hparams.f_norm_rms_eps);

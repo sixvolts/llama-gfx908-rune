@@ -578,6 +578,19 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         if (scalar_only && ret.axis >= 0 && ret.axis < GGML_MAX_DIMS) {
             ret = {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
         }
+        if (ret.axis == GGML_BACKEND_SPLIT_AXIS_UNKNOWN) {
+            GGML_LOG_ERROR("META handle_generic UNKNOWN: node=%s op=%s scalar_only=%d srcs:",
+                tensor->name, ggml_op_name(tensor->op), (int) scalar_only);
+            for (size_t i = 0; i < GGML_MAX_SRC; i++) {
+                if (tensor->src[i] != nullptr && tensor->src[i] != tensor) {
+                    GGML_LOG_ERROR(" src[%zu]=%s(op=%s,axis=%d,ne=[%ld,%ld,%ld,%ld])",
+                        i, tensor->src[i]->name, ggml_op_name(tensor->src[i]->op), (int) src_ss[i].axis,
+                        (long) tensor->src[i]->ne[0], (long) tensor->src[i]->ne[1],
+                        (long) tensor->src[i]->ne[2], (long) tensor->src[i]->ne[3]);
+                }
+            }
+            GGML_LOG_ERROR("\n");
+        }
         GGML_ASSERT(ret.axis != GGML_BACKEND_SPLIT_AXIS_UNKNOWN);
         return ret;
     };
@@ -614,6 +627,9 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         }
         if (src_ss[0].axis == src_ss[1].axis && src_ss[0].axis != concat_axis) {
             return src_ss[0];
+        }
+        if (src_ss[0].axis == src_ss[1].axis && src_ss[0].axis == concat_axis) {
+            return {concat_axis, {0}, {1}, 1};
         }
         return handle_generic(src_ss, /*scalar_only =*/ true);
     };
@@ -1695,6 +1711,8 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
             GGML_ASSERT(size   % chunk_size_full == 0);
             const int64_t i_start =  offset        /chunk_size_full;
             const int64_t i_stop  = (offset + size)/chunk_size_full;
+            const int64_t n_rows = i_stop - i_start;
+            std::vector<char> stage;
             size_t offset_j = 0;
             for (size_t j = 0; j < n_bufs; j++) {
                 ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
@@ -1703,7 +1721,18 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
                     continue;
                 }
                 const size_t simple_offset = i_start * chunk_size_j;
-                ggml_backend_tensor_set_2d(simple_tensor, (const char *) data + offset_j, simple_offset, chunk_size_j, i_stop - i_start, chunk_size_j, chunk_size_full);
+                if (n_rows > 1 && chunk_size_j != chunk_size_full) {
+                    const size_t total_j = (size_t) n_rows * chunk_size_j;
+                    stage.resize(total_j);
+                    const char * src_base = (const char *) data + offset_j;
+                    char * dst_base = stage.data();
+                    for (int64_t r = 0; r < n_rows; r++) {
+                        memcpy(dst_base + (size_t) r * chunk_size_j, src_base + (size_t) r * chunk_size_full, chunk_size_j);
+                    }
+                    ggml_backend_tensor_set(simple_tensor, dst_base, simple_offset, total_j);
+                } else {
+                    ggml_backend_tensor_set_2d(simple_tensor, (const char *) data + offset_j, simple_offset, chunk_size_j, n_rows, chunk_size_j, chunk_size_full);
+                }
                 offset_j += chunk_size_j;
             }
             GGML_ASSERT(offset_j == chunk_size_full);
