@@ -283,7 +283,10 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
             ggml_row_size(result->type, S_v*H_v*n_steps*n_seqs));
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state, state_dst));
 
-    store_inputs();
+    // When !keep, llama_memory_recurrent::find_slot sets cell.rs_pend = 0, so pending inputs are never replayed.
+    if (keep) {
+        store_inputs();
+    }
 
     return output;
 }

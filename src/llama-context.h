@@ -13,6 +13,7 @@
 #include "ggml-opt.h"
 
 #include <array>
+#include <atomic>
 #include <map>
 #include <vector>
 
@@ -93,6 +94,9 @@ struct llama_context {
 
     float * get_embeddings_nextn();
     float * get_embeddings_nextn_ith(int32_t i);
+    uint64_t get_nextn_seq() const { return nextn_seq.load(std::memory_order_acquire); }
+    void synchronize_nextn(uint64_t seq);
+    const float * get_embeddings_nextn_seq(uint64_t seq);
 
     float * get_embeddings_layer_inp(uint32_t lid);
 
@@ -380,6 +384,17 @@ private:
     // populated only when cparams.embeddings_nextn is enabled and the model graph
     // sets llm_graph_result::t_h_nextn
     buffer_view<float> embd_nextn = {nullptr, 0};
+
+    // Separate ring buffer + per-slot events for unmasked nextn host exports (LLAMA_NEXTN_RING)
+    ggml_backend_buffer_ptr              buf_nextn;
+    uint32_t                             nextn_ring = 1;
+    std::atomic<uint64_t>                nextn_seq{0};
+    std::vector<ggml_backend_event_ptr>  nextn_events;
+    std::vector<ggml_backend_dev_t>      nextn_event_devs;
+    std::vector<std::vector<int32_t>>    nextn_batch_idxs;
+
+    float * nextn_region(uint64_t seq) const;
+    void    reorder_nextn_slot(uint64_t seq);
 
     // host buffers for output layer input embeddings, per layer
     // populated when cparams.output_layer_inp[il] is true

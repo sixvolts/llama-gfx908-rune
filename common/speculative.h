@@ -89,6 +89,9 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
 
+// process the batch using the target's unmasked nextn ring export at nextn_seq (0 = latest / sync)
+bool common_speculative_process_seq(common_speculative * spec, const common_batch & batch, uint64_t nextn_seq);
+
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
 

@@ -201,6 +201,8 @@ struct common_speculative_impl {
     int64_t t_draft_us  = 0; // total time spent in generating drafts in this implementation in microseconds.
     int64_t t_accept_us = 0; // total time spent in accumulation of this implementation in microseconds.
 
+    uint64_t nextn_seq_hint = 0; // ring export sequence number for deferred MTP process()
+
     common_speculative_impl(common_speculative_type type, uint32_t n_seq, int32_t n_max) : type(type), n_seq(n_seq), n_max(n_max) {}
 
     virtual ~common_speculative_impl() = default;
@@ -2183,6 +2185,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
 
+        const float * h_tgt = nullptr;
+
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
         if (!is_mem_shared) {
             batch.clear();
@@ -2202,7 +2206,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
             }
 
-            const float * h_tgt = dev_rows ? nullptr : llama_get_embeddings_nextn(ctx_tgt);
+            if (!dev_rows) {
+                h_tgt = nextn_seq_hint != 0
+                    ? llama_get_embeddings_nextn_seq(ctx_tgt, nextn_seq_hint)
+                    : llama_get_embeddings_nextn(ctx_tgt);
+            }
 
             for (int k = 0; k < n_tokens; ++k) {
                 const auto & t = batch_in.tokens[k];
@@ -2273,8 +2281,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     batch_in.tokens.begin() + i_batch_beg[seq_id],
                     batch_in.tokens.begin() + i_batch_end[seq_id] + 1,
                     [](const common_batch::token & token) { return token.output; });
-            const int32_t h_rows = is_mem_shared && !all_rows_output ? 1 : n_rows;
-            const int32_t h_offset = is_mem_shared && !all_rows_output ? i_batch_end[seq_id] : i_batch_beg[seq_id];
+            // Only speculative verification batches (every token marked output) need all rows in verify_h;
+            // prefill batches only need the final row for pending_h carryover.
+            const int32_t h_rows = !all_rows_output ? 1 : n_rows;
+            const int32_t h_offset = !all_rows_output ? i_batch_end[seq_id] : i_batch_beg[seq_id];
 
             verify_h_rows[seq_id] = h_rows;
 
@@ -2287,9 +2297,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             verify_h[seq_id].resize((size_t) h_rows * n_embd);
 
-            for (int32_t i = 0; i < h_rows; ++i) {
-                const float * h = llama_get_embeddings_nextn_ith(ctx_tgt, h_offset + i);
-                std::memcpy(verify_h[seq_id].data() + (size_t) i * n_embd, h, row_bytes);
+            if (h_tgt != nullptr) {
+                // unmasked nextn buffer (from current or deferred ring slot): direct contiguous copy
+                std::memcpy(verify_h[seq_id].data(), h_tgt + (size_t) h_offset * n_embd, (size_t) h_rows * row_bytes);
+            } else {
+                for (int32_t i = 0; i < h_rows; ++i) {
+                    const float * h = llama_get_embeddings_nextn_ith(ctx_tgt, h_offset + i);
+                    std::memcpy(verify_h[seq_id].data() + (size_t) i * n_embd, h, row_bytes);
+                }
             }
 
             std::memcpy(pending_h[seq_id].data(),
@@ -3609,6 +3624,10 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
 }
 
 bool common_speculative_process(common_speculative * spec, const common_batch & batch) {
+    return common_speculative_process_seq(spec, batch, 0);
+}
+
+bool common_speculative_process_seq(common_speculative * spec, const common_batch & batch, uint64_t nextn_seq) {
     bool result = true;
 
     if (spec == nullptr) {
@@ -3616,7 +3635,9 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
     }
 
     for (auto & impl : spec->impls) {
+        impl->nextn_seq_hint = nextn_seq;
         result = result && impl->process(batch);
+        impl->nextn_seq_hint = 0;
     }
 
     return result;

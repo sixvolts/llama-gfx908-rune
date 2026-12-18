@@ -1207,6 +1207,15 @@ extern "C" {
     // Get the nextn embeddings for the ith token, mirroring llama_get_embeddings_ith()
     LLAMA_API float * llama_get_embeddings_nextn_ith(struct llama_context * ctx, int32_t i);
 
+    // Monotonic sequence number of the last unmasked nextn host export (0 if ring export is inactive)
+    LLAMA_API uint64_t llama_nextn_seq(const struct llama_context * ctx);
+
+    // Wait only for the nextn host export identified by seq (falls back to llama_synchronize if out of ring)
+    LLAMA_API void llama_synchronize_nextn(struct llama_context * ctx, uint64_t seq);
+
+    // Get the nextn embeddings exported at sequence number seq (waits via llama_synchronize_nextn)
+    LLAMA_API const float * llama_get_embeddings_nextn_seq(struct llama_context * ctx, uint64_t seq);
+
     // Set whether the context outputs the input embeddings of a specific layer
     LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
 

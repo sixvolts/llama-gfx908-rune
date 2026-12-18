@@ -1175,6 +1175,176 @@ private:
 
     common_speculative_ptr spec;
 
+    // LLAMA_SPEC_DEFER: run deferred draft-mtp catch-up on a dedicated worker thread so GPU 1 (ctx_dft)
+    // processes view k asynchronously while the target hive (ctx_tgt) computes view k+1 in parallel.
+    struct spec_deferred_view {
+        common_batch batch;
+        uint64_t     seq = 0;
+    };
+    std::deque<spec_deferred_view> spec_q;
+    mutable std::mutex             spec_mtx;
+    std::condition_variable        spec_cv_work;
+    std::condition_variable        spec_cv_done;
+    std::thread                    spec_thread;
+    bool                           spec_working = false;
+    bool                           spec_stop    = false;
+    bool                           spec_disjoint_dev = false;
+    std::exception_ptr             spec_err;
+
+    static int spec_ring_size() {
+        static const int ring = [] {
+            const char * er = getenv("LLAMA_NEXTN_RING");
+            return er ? std::max(2, std::min(8, atoi(er))) : 2;
+        }();
+        return ring;
+    }
+
+    static int spec_defer_depth() {
+        static const int d = [] {
+            const char * e = getenv("LLAMA_SPEC_DEFER");
+            const int v    = e ? atoi(e) : 1;
+            return std::max(0, std::min(v, spec_ring_size() - 1));
+        }();
+        return d;
+    }
+
+    void spec_worker_ensure() {
+        if (spec_thread.joinable()) {
+            return;
+        }
+        spec_stop = false;
+        spec_thread = std::thread([this]() {
+            while (true) {
+                spec_deferred_view item;
+                {
+                    std::unique_lock<std::mutex> lk(spec_mtx);
+                    spec_cv_work.wait(lk, [&]() { return spec_stop || !spec_q.empty(); });
+                    if (spec_stop && spec_q.empty()) {
+                        return;
+                    }
+                    item = std::move(spec_q.front());
+                    spec_q.pop_front();
+                    spec_working = true;
+                }
+                std::exception_ptr err;
+                try {
+                    const bool ok = common_speculative_process_seq(spec.get(), item.batch, item.seq);
+                    if (!ok) {
+                        SRV_ERR("%s", "failed to process speculative batch\n");
+                        throw std::runtime_error("failed to process speculative batch");
+                    }
+                } catch (...) {
+                    err = std::current_exception();
+                }
+                {
+                    std::lock_guard<std::mutex> lk(spec_mtx);
+                    if (err) {
+                        if (!spec_err) {
+                            spec_err = err;
+                        }
+                        spec_q.clear();
+                    }
+                    spec_working = false;
+                }
+                spec_cv_done.notify_all();
+            }
+        });
+    }
+
+    void spec_worker_stop() {
+        if (!spec_thread.joinable()) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(spec_mtx);
+            spec_q.clear();
+            spec_stop = true;
+        }
+        spec_cv_work.notify_all();
+        spec_thread.join();
+        spec_err = nullptr;
+        spec_working = false;
+    }
+
+    bool spec_busy() const {
+        std::lock_guard<std::mutex> lk(spec_mtx);
+        return !spec_q.empty() || spec_working || spec_err != nullptr;
+    }
+
+    void spec_clear() {
+        std::unique_lock<std::mutex> lk(spec_mtx);
+        spec_q.clear();
+        spec_cv_done.wait(lk, [&]() { return !spec_working; });
+        spec_err = nullptr;
+    }
+
+    static spec_deferred_view spec_copy_view(const common_batch & view, uint64_t seq) {
+        spec_deferred_view c;
+        c.seq          = seq;
+        c.batch.n_pos  = view.n_pos;
+        c.batch.tokens = view.tokens;
+        return c;
+    }
+
+    void spec_run(const common_batch & view, uint64_t seq) {
+        bool ok = true;
+        queue_tasks.yield_to_queue([&]() {
+            ok = common_speculative_process_seq(spec.get(), view, seq);
+        });
+        if (!ok) {
+            SRV_ERR("%s", "failed to process speculative batch\n");
+            throw std::runtime_error("failed to process speculative batch");
+        }
+    }
+
+    // Backpressure before ctx_tgt writes the next nextn ring slot: ensure at least one ring slot is free.
+    void spec_wait_ring_slot() {
+        if (!spec_busy()) {
+            return;
+        }
+        const int max_in_flight = spec_ring_size() - 1;
+        std::exception_ptr err;
+        queue_tasks.yield_to_queue([&]() {
+            std::unique_lock<std::mutex> lk(spec_mtx);
+            spec_cv_done.wait(lk, [&]() {
+                const int in_flight = (int) spec_q.size() + (spec_working ? 1 : 0);
+                return in_flight <= max_in_flight;
+            });
+            if (spec_err && spec_q.empty() && !spec_working) {
+                err = spec_err;
+                spec_err = nullptr;
+            }
+        });
+        if (err) {
+            std::rethrow_exception(err);
+        }
+    }
+
+    void spec_flush() {
+        if (!spec_busy()) {
+            return;
+        }
+        std::exception_ptr err;
+        queue_tasks.yield_to_queue([&]() {
+            std::unique_lock<std::mutex> lk(spec_mtx);
+            spec_cv_done.wait(lk, [&]() { return spec_q.empty() && !spec_working; });
+            err = spec_err;
+            spec_err = nullptr;
+        });
+        if (err) {
+            std::rethrow_exception(err);
+        }
+    }
+
+    void spec_push(const common_batch & view, uint64_t seq) {
+        spec_worker_ensure();
+        {
+            std::lock_guard<std::mutex> lk(spec_mtx);
+            spec_q.push_back(spec_copy_view(view, seq));
+        }
+        spec_cv_work.notify_one();
+    }
+
     bool add_bos_token = true;
 
     int32_t n_ctx; // total context for all clients / slots
@@ -1233,6 +1403,7 @@ private:
     }
 
     void destroy() {
+        spec_worker_stop();
         flush_prompt_cache();
 
         spec.reset();
@@ -1614,6 +1785,30 @@ private:
 
         if (ctx_dft) {
             ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
+
+            // Async deferred MTP catch-up requires ctx_dft to run on completely disjoint GPU(s)
+            // from ctx_tgt so it never shares compute buffers or device streams with ctx_tgt.
+            spec_disjoint_dev = false;
+            if (model_dft != nullptr && model_dft != model_tgt &&
+                    !params_base.speculative.draft.devices.empty() && !params_base.devices.empty()) {
+                bool has_dft_dev = false;
+                bool overlaps    = false;
+                for (auto * d : params_base.speculative.draft.devices) {
+                    if (d == nullptr) {
+                        continue;
+                    }
+                    has_dft_dev = true;
+                    if (std::find(params_base.devices.begin(), params_base.devices.end(), d) != params_base.devices.end()) {
+                        overlaps = true;
+                        break;
+                    }
+                }
+                spec_disjoint_dev = has_dft_dev && !overlaps;
+            }
+            if (spec_disjoint_dev && spec_defer_depth() > 0) {
+                SRV_INF("async deferred MTP catch-up enabled (ring = %d, defer = %d)\n",
+                        spec_ring_size(), spec_defer_depth());
+            }
         }
 
         if (spec) {
@@ -2050,6 +2245,9 @@ private:
                 SLT_INF(slot, "copying the first %d tokens of the prompt from slot %d (n_have = %d, n_wait = %d)\n", n_donor, donor.id, n_have, slot.n_tokens_donor);
                 SLT_DBG(slot, "%s", "__TEST_TAG_SHARE_PROMPT__\n");
 
+                if (spec_busy()) {
+                    spec_flush();
+                }
                 donor.copy_prefix_to(slot, n_donor, share_prompt_exact);
             } else {
                 SLT_WRN(slot, "nothing to copy from slot %d (n_donor = %d, n_have = %d, n_wait = %d)\n", donor.id, n_donor, n_have, slot.n_tokens_donor);
@@ -2949,6 +3147,9 @@ private:
 
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
+        if (spec_busy()) {
+            spec_flush();
+        }
         const int id_task = slot.task->id;
 
         // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
@@ -3246,6 +3447,18 @@ private:
         if (is_yielding && task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_SLOT_GET) {
             SRV_DBG("decoding, decline task, id_task = %d\n", task.id);
             return false;
+        }
+
+        if (!is_yielding && spec_busy() &&
+                task.type != SERVER_TASK_TYPE_METRICS &&
+                task.type != SERVER_TASK_TYPE_SLOT_GET &&
+                task.type != SERVER_TASK_TYPE_NEXT_RESPONSE) {
+            try {
+                spec_flush();
+            } catch (const std::exception & e) {
+                SRV_ERR("draft catch-up failed: %s\n", e.what());
+                abort_all_slots("draft catch-up failed: " + std::string(e.what()));
+            }
         }
 
         switch (task.type) {
@@ -3700,6 +3913,7 @@ private:
     }
 
     void abort_all_slots(const std::string & reason) {
+        spec_clear();
         for (auto & slot : slots) {
             if (slot.is_processing()) {
                 send_error(slot, reason, ERROR_TYPE_SERVER);
@@ -4071,6 +4285,9 @@ private:
                 n_discard = std::clamp(n_discard, 0, std::max(0, n_left - 1));
 
                 SLT_WRN(slot, "slot context shift, n_keep = %d, n_left = %d, n_discard = %d\n", n_keep, n_left, n_discard);
+                if (spec_busy()) {
+                    spec_flush();
+                }
 
                 slot.mem.seq_rm (slot.id, n_keep            , n_keep + n_discard);
                 slot.mem.seq_add(slot.id, n_keep + n_discard, slot.prompt.tokens.pos_next(), -n_discard);
@@ -4124,6 +4341,9 @@ private:
             generating.push_back(&slot);
 
             if (spec) {
+                if (spec_busy()) {
+                    spec_flush();
+                }
                 common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
 
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
@@ -4284,6 +4504,9 @@ private:
 
                     // TODO: maybe move branch to outside of this loop in the future
                     if (slot.state == SLOT_STATE_STARTED) {
+                        if (spec_busy()) {
+                            spec_flush();
+                        }
                         slot.stats.update_prompt_start();
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
@@ -4606,7 +4829,12 @@ private:
 
                     SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
 
-                    slot.mem.seq_rm(slot.id, p0, -1);
+                    if (spec_busy()) {
+                        // ctx_dft is catching up asynchronously on positions < p0; only trim ctx_tgt here.
+                        llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, p0, -1);
+                    } else {
+                        slot.mem.seq_rm(slot.id, p0, -1);
+                    }
 
                     if (p0 == 0) {
                         slot.shares_cells = false;
@@ -4622,6 +4850,9 @@ private:
                             }
                             if (is_shared_done) {
                                 SLT_TRC(slot, " - copying shared prompt (%d tokens) to child %d\n", slot.prompt.n_tokens(), other.id);
+                                if (spec_busy()) {
+                                    spec_flush();
+                                }
                                 slot.copy_prompt_to(other);
                                 other.state = SLOT_STATE_STARTED;
                             } else {
@@ -4685,6 +4916,9 @@ private:
                         metrics_pre_decode();
 
                         // encode on the worker thread, so we can still handle metrics tasks
+                        if (spec_busy()) {
+                            spec_flush();
+                        }
                         size_t n_tokens_out = 0;
                         int32_t res = 0;
                         queue_tasks.yield_to_queue([&]() {
@@ -4956,15 +5190,31 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        // Ensure a free nextn ring slot before ctx_tgt overwrites the oldest slot.
+        if (spec && spec_busy()) {
+            spec_wait_ring_slot();
+        }
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
-            if (ret == 0 && has_output) {
-                llama_synchronize(ctx_tgt);
-            }
         });
+
+        const uint64_t nextn_seq_cur = (ret == 0 && spec) ? llama_nextn_seq(ctx_tgt) : 0;
+
+        // Overlap draining any previously deferred draft catch-up with the target batch just submitted
+        // before waiting on ctx_tgt for outputs.
+        if (ret == 0 && has_output && spec && spec_busy()) {
+            spec_flush();
+        }
+
+        if (ret == 0 && has_output) {
+            queue_tasks.yield_to_queue([&]() {
+                llama_synchronize(ctx_tgt);
+            });
+        }
 
         if (ret != 0) {
             {
@@ -5007,6 +5257,9 @@ private:
             }
 
             // retry with half the batch size to try to find a free slot in the KV cache
+            if (spec_busy()) {
+                spec_flush();
+            }
             if (!try_clear_idle_slots()) {
                 n_batch /= 2;
             }
@@ -5023,16 +5276,15 @@ private:
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
-            bool ok = true;
-            queue_tasks.yield_to_queue([&]() {
-                ok = common_speculative_process(spec.get(), batch.view);
-            });
-
-            if (!ok) {
-                SRV_ERR("%s", "failed to process speculative batch\n");
-
-                // TODO: handle error
-                throw std::runtime_error("failed to process speculative batch");
+            const bool can_defer = spec_disjoint_dev && !has_output && !batch.view.has_embd() &&
+                nextn_seq_cur != 0 && spec_defer_depth() > 0;
+            if (can_defer) {
+                spec_push(batch.view, nextn_seq_cur);
+            } else {
+                if (spec_busy()) {
+                    spec_flush();
+                }
+                spec_run(batch.view, nextn_seq_cur);
             }
         }
 
@@ -5427,6 +5679,9 @@ private:
 
     // flush any queued prompt metrics if all slots are now idle
     void metrics_flush_idle() {
+        if (spec_busy()) {
+            spec_flush();
+        }
         if (n_prompt_queued == 0) {
             return;
         }
