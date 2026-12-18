@@ -39,19 +39,22 @@ static __device__ __forceinline__ int2 get_int_from_table_16(const int & q4, con
 
     const uint32_t q_even = q4;
     const uint32_t q_odd  = (q4 >> 4);
+    const uint32_t q_even_idx = q_even & 0x07070707u;
+    const uint32_t q_odd_idx  = q_odd  & 0x07070707u;
 
     // Perform lookups in the lower half of the table (indices 0-7).
-    uint32_t v_even_low = ggml_hip_perm(values[1], values[0], q_even & 0x07070707);
-    uint32_t v_odd_low  = ggml_hip_perm(values[1], values[0], q_odd & 0x07070707);
+    uint32_t v_even_low = ggml_hip_perm(values[1], values[0], q_even_idx);
+    uint32_t v_odd_low  = ggml_hip_perm(values[1], values[0], q_odd_idx);
 
     // Perform lookups in the upper half of the table (indices 8-15).
-    uint32_t v_even_high = ggml_hip_perm(values[3], values[2], q_even & 0x07070707);
-    uint32_t v_odd_high  = ggml_hip_perm(values[3], values[2], q_odd & 0x07070707);
+    uint32_t v_even_high = ggml_hip_perm(values[3], values[2], q_even_idx);
+    uint32_t v_odd_high  = ggml_hip_perm(values[3], values[2], q_odd_idx);
 
     // Select between the low and high results based on the MSB of each index nibble.
-    uint32_t mask_even = 0x03020100 | ((q_even & 0x08080808) >> 1);
+    // Pattern matches v_bfi_b32(0x04040404, q >> 1, 0x03020100) on GCN/CDNA/RDNA.
+    uint32_t mask_even = (0x04040404u & (q_even >> 1)) | (~0x04040404u & 0x03020100u);
     uint32_t res_x     = ggml_hip_perm(v_even_high, v_even_low, mask_even);
-    uint32_t mask_odd = 0x03020100 | ((q_odd & 0x08080808) >> 1);
+    uint32_t mask_odd  = (0x04040404u & (q_odd  >> 1)) | (~0x04040404u & 0x03020100u);
     uint32_t res_y     = ggml_hip_perm(v_odd_high, v_odd_low, mask_odd);
 
     return make_int2(res_x, res_y);
@@ -315,6 +318,21 @@ static __device__ __forceinline__ float vec_dot_mxfp4_q8_1(
 
     const int * q8 = (const int *) bq8_1->qs + iqs;
 
+#if defined(GGML_USE_HIP) && defined(CDNA)
+    static_assert(VDR_MXFP4_Q8_1_MMVQ == 2, "expected VDR_MXFP4_Q8_1_MMVQ == 2");
+    uint64_t aux64;
+    memcpy(&aux64, bq4->qs + 4*iqs, sizeof(aux64));
+    const int aux_arr[2] = { (int)(uint32_t) aux64, (int)(uint32_t)(aux64 >> 32) };
+
+    int sumi = 0;
+#pragma unroll
+    for (int l = 0; l < VDR_MXFP4_Q8_1_MMVQ; ++l) {
+        const int2 v = get_int_from_table_16(aux_arr[l], kvalues_mxfp4);
+
+        sumi = ggml_cuda_dp4a(v.x, q8[l + 0], sumi);
+        sumi = ggml_cuda_dp4a(v.y, q8[l + 4], sumi);
+    }
+#else
     int sumi = 0;
 #pragma unroll
     for (int l = 0; l < VDR_MXFP4_Q8_1_MMVQ; ++l) {
@@ -324,6 +342,7 @@ static __device__ __forceinline__ float vec_dot_mxfp4_q8_1(
         sumi = ggml_cuda_dp4a(v.x, q8[l + 0], sumi);
         sumi = ggml_cuda_dp4a(v.y, q8[l + 4], sumi);
     }
+#endif
 
     const float d = ggml_cuda_e8m0_to_fp32(bq4->e) * 0.5f * __low2float(bq8_1->ds);
     return d * sumi;
