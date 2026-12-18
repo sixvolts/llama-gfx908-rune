@@ -171,11 +171,10 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
             for (size_t i = 0; i < n_devs; ++i) {
                 LLAMA_LOG_INFO("%s: - device %zu: %s\n", __func__, i, ggml_backend_dev_name(params.devices[i]));
             }
-            model->get_split_state_ud.n_devices = n_devs;
-            model->get_split_state_ud.model = model;
+            model->get_split_state_uds.push_back({n_devs, model});
             model->devices.push_back({
                 true, ggml_backend_meta_device(
-                params.devices, n_devs, llama_meta_device_get_split_state, &model->get_split_state_ud)
+                params.devices, n_devs, llama_meta_device_get_split_state, &model->get_split_state_uds.back())
             });
         } else {
             for (ggml_backend_dev_t * dev = params.devices; *dev; ++dev) {
@@ -212,11 +211,10 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
             }
 
             GGML_ASSERT(!devs.empty());
-            model->get_split_state_ud.n_devices = devs.size();
-            model->get_split_state_ud.model     = model;
+            model->get_split_state_uds.push_back({devs.size(), model});
             gpus.push_back({
                 true, ggml_backend_meta_device(
-                devs.data(), devs.size(), llama_meta_device_get_split_state, &model->get_split_state_ud)
+                devs.data(), devs.size(), llama_meta_device_get_split_state, &model->get_split_state_uds.back())
             });
         } else {
             for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
@@ -282,6 +280,45 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
         // (RPC servers do not count, otherwise the local iGPU would be dropped on iGPU+RPC setups)
         if (gpus.empty()) {
             model->devices.insert(model->devices.end(), igpus.begin(), igpus.end());
+        }
+    }
+
+    // Hybrid pipeline + tensor parallelism: wrap consecutive groups of >1 devices in Meta() stages
+    if (params.tensor_groups != nullptr) {
+        if (params.split_mode != LLAMA_SPLIT_MODE_LAYER) {
+            LLAMA_LOG_ERROR("%s: tensor_groups requires LLAMA_SPLIT_MODE_LAYER\n", __func__);
+            return false;
+        }
+        std::vector<ggml_backend_dev_t> flat_devs;
+        flat_devs.reserve(model->devices.size());
+        for (const auto & d : model->devices) {
+            flat_devs.push_back(d.dev);
+        }
+        model->devices.clear();
+        size_t offset = 0;
+        for (size_t g = 0; params.tensor_groups[g] > 0; ++g) {
+            const size_t g_size = (size_t) params.tensor_groups[g];
+            if (offset + g_size > flat_devs.size()) {
+                LLAMA_LOG_ERROR("%s: tensor_groups sum exceeds available devices (%zu > %zu)\n",
+                        __func__, offset + g_size, flat_devs.size());
+                return false;
+            }
+            if (g_size == 1) {
+                model->devices.push_back({false, flat_devs[offset]});
+            } else {
+                model->get_split_state_uds.push_back({g_size, model});
+                model->devices.push_back({
+                    true, ggml_backend_meta_device(
+                        flat_devs.data() + offset, g_size,
+                        llama_meta_device_get_split_state, &model->get_split_state_uds.back())
+                });
+            }
+            offset += g_size;
+        }
+        if (offset != flat_devs.size()) {
+            LLAMA_LOG_ERROR("%s: tensor_groups sum (%zu) != device count (%zu)\n",
+                    __func__, offset, flat_devs.size());
+            return false;
         }
     }
 

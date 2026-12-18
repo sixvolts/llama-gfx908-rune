@@ -930,7 +930,7 @@ bool llama_context::sched_shareable() const {
     // Meta backends (-sm tensor) rely on graph reuse + whole-graph HIP/CUDA capture across decode steps.
     // Sharing the parent compute buffer with a draft/MTP child invalidates ggml_gallocr_can_reuse on every
     // step and forces full graph rebuild + capture thrash (~4x decode slowdown) for only ~30 MiB/GPU saved.
-    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR || model.has_meta_device()) {
         return false;
     }
 
@@ -2045,7 +2045,7 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
     LLAMA_LOG_DEBUG("%s: seq_id = %d, sampler = %p\n", __func__, (int) seq_id, (void *) sampler);
 
-    if (sampler && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+    if (sampler && (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR || ggml_backend_dev_type(model.dev_output()) == GGML_BACKEND_DEVICE_TYPE_META)) {
         static bool warned = false;
         if (!warned) {
             LLAMA_LOG_WARN("%s: backend sampling not supported with SPLIT_MODE_TENSOR; using CPU\n", __func__);
@@ -5047,16 +5047,16 @@ llama_context * llama_init_from_model(
         params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     }
 
-    if (model->split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+    if (model->split_mode() == LLAMA_SPLIT_MODE_TENSOR || model->has_meta_device()) {
         if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
-            LLAMA_LOG_INFO("%s: enabling flash_attn since it is required for SPLIT_MODE_TENSOR\n", __func__);
+            LLAMA_LOG_INFO("%s: enabling flash_attn since it is required for SPLIT_MODE_TENSOR / tensor_groups\n", __func__);
             params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
         }
         if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED) {
-            LLAMA_LOG_ERROR("%s: SPLIT_MODE_TENSOR requires flash_attn to be enabled\n", __func__);
+            LLAMA_LOG_ERROR("%s: SPLIT_MODE_TENSOR / tensor_groups requires flash_attn to be enabled\n", __func__);
             return nullptr;
         }
-        if (model->get_split_state_ud.n_devices == 1) {
+        if (model->split_mode() == LLAMA_SPLIT_MODE_TENSOR && !model->get_split_state_uds.empty() && model->get_split_state_uds.front().n_devices == 1) {
             LLAMA_LOG_WARN("%s: SPLIT_MODE_TENSOR being used for a single device is not recommended\n", __func__);
         }
     }

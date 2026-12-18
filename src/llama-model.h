@@ -8,6 +8,7 @@
 #include "llama-vocab.h"
 
 #include <map>
+#include <deque>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -1019,8 +1020,17 @@ struct llama_model {
     // which tensors can be prefetched - driven by TENSOR_READ_LAZY
     std::unordered_set<const ggml_tensor *> can_prefetch;
 
-    // statically allocated context for assigning
-    struct llama_meta_device_get_split_state_userdata get_split_state_ud;
+    // pointer-stable contexts for Meta tensor-parallel stages (one per Meta device)
+    std::deque<llama_meta_device_get_split_state_userdata> get_split_state_uds;
+
+    bool has_meta_device() const {
+        for (const auto & d : devices) {
+            if (d.is_meta) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     int64_t t_load_us  = 0;
     int64_t t_start_us = 0;

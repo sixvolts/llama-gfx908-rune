@@ -3317,6 +3317,7 @@ common_speculative_init_result::common_speculative_init_result(
                                     COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
 
     auto mparams = common_model_params_to_llama(params);
+    mparams.tensor_groups = nullptr; // draft models use their own -devd devices, not target hybrid PPxTP groups
     auto cparams = common_context_params_to_llama(params);
 
     if (spec_mtp) {

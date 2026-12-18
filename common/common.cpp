@@ -1246,7 +1246,7 @@ void common_moe_cache_fit(common_params & params) {
     // once: a second load with the same params (e.g. the server after a sleep) keeps what was picked
     params.moe_cache_fit = false;
 
-    if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+    if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR || !params.tensor_groups.empty()) {
         LOG_WRN("%s: the MoE cache does not support tensor parallelism, nothing is changed\n", __func__);
         return;
     }
@@ -2165,6 +2165,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.load_mode       = params.load_mode;
     mparams.lazy_mode = params.lazy_mode;
     mparams.tensor_split    = params.tensor_split;
+    mparams.tensor_groups   = params.tensor_groups.empty() ? nullptr : params.tensor_groups.data();
     mparams.check_tensors   = params.check_tensors;
     mparams.use_extra_bufts = !params.no_extra_bufts;
     mparams.no_host         = params.no_host;

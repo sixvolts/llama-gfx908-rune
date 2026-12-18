@@ -413,8 +413,10 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     auto * q     = build_gdn_l2_norm(ctx0, part(0,   d, 1), 1e-6f);
     auto * k     = build_gdn_l2_norm(ctx0, part(h*d, d, r), 1e-6f);
     auto * value = part(h*d*(1 + r), v, r);
+    const bool is_meta = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR ||
+                         ggml_backend_dev_type(model.dev_layer(il)) == GGML_BACKEND_DEVICE_TYPE_META;
     auto * beta = ggml_sigmoid(ctx0, build_lora_mm(l.ssm_beta, x));
-    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+    if (is_meta) {
         beta = ggml_reshape_4d(ctx0, beta, 1, h, r, n_tokens);
     }
     auto * g = ggml_softplus(ctx0, ggml_add(ctx0, build_lora_mm(l.ssm_alpha, x), l.ssm_dt_b));
@@ -437,7 +439,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
             value,
             ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
             ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il, r);
-    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+    if (is_meta) {
         out = ggml_reshape_4d(ctx0, out, v, h, r, n_tokens);
         out = ggml_view_4d(ctx0, out, v, h, 1, n_tokens, out->nb[1], out->nb[2], n_tokens == 1 ? out->nb[2] : out->nb[3], (r - 1)*out->nb[2]);
     } else {

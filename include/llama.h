@@ -359,6 +359,10 @@ extern "C" {
         // override key-value pairs of the model meta data
         const struct llama_model_kv_override * kv_overrides;
 
+        // 0-terminated list of device group sizes for hybrid pipeline + tensor parallelism (e.g. {4, 4, 1, 0}).
+        // Groups > 1 become Meta tensor-parallel stages; groups == 1 remain single devices. NULL = disabled.
+        const int32_t * tensor_groups;
+
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
         bool check_tensors;   // validate model tensor data

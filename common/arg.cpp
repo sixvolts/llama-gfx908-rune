@@ -2906,6 +2906,29 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_TENSOR_SPLIT"));
     add_opt(common_arg(
+        {"--tensor-groups"}, "G0,G1,...",
+        "hybrid pipeline+tensor parallelism group sizes for -sm layer (e.g. 4,4,1 = two 4-GPU Meta TP stages + 1 single GPU)",
+        [](common_params & params, const std::string & value) {
+            params.tensor_groups.clear();
+            const std::regex regex{ R"([,/]+)" };
+            std::sregex_token_iterator it{ value.begin(), value.end(), regex, -1 };
+            std::vector<std::string> parts{ it, {} };
+            for (const auto & s : parts) {
+                if (s.empty()) {
+                    continue;
+                }
+                int32_t g = std::stoi(s);
+                if (g <= 0) {
+                    throw std::invalid_argument("tensor-groups sizes must be positive integers");
+                }
+                params.tensor_groups.push_back(g);
+            }
+            if (!params.tensor_groups.empty()) {
+                params.tensor_groups.push_back(0);
+            }
+        }
+    ).set_env("LLAMA_ARG_TENSOR_GROUPS"));
+    add_opt(common_arg(
         {"-mg", "--main-gpu"}, "INDEX",
         string_format("the GPU to use for the model (with split-mode = none), or for intermediate results and KV (with split-mode = row) (default: %d)", params.main_gpu),
         [](common_params & params, int value) {
