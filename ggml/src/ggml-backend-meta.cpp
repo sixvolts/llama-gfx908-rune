@@ -6,18 +6,25 @@
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 struct ggml_backend_meta_device;
 struct ggml_backend_meta_buffer_type;
@@ -2062,7 +2069,63 @@ struct ggml_backend_meta_context {
     void *                               comm_ctx       = nullptr;
     ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
 
+    // Persistent parallel dispatch workers (j = 1..n_devs-1; main thread runs j = 0)
+    // Eliminates serial host-CPU launch skew across GPUs before each AllReduce barrier.
+    std::vector<std::thread>        workers;
+    std::mutex                      worker_mtx;
+    std::condition_variable         worker_cv;
+    std::atomic<uint64_t>           worker_job_gen{0};
+    std::atomic<int>                worker_sleeping{0};
+    std::atomic<bool>               worker_stop{false};
+    size_t                          worker_cur_subgraph = 0;
+    std::atomic<uint64_t>           worker_done_gen[GGML_BACKEND_META_MAX_DEVICES];
+    ggml_status                     worker_status[GGML_BACKEND_META_MAX_DEVICES];
+
+    static inline void cpu_pause() {
+#if defined(__x86_64__) || defined(_M_X64)
+        _mm_pause();
+#endif
+    }
+
+    ggml_status dispatch_subgraph_parallel(size_t i_subgraph) {
+        const size_t n_backends = backend_configs.size();
+        if (n_backends <= 1 || workers.empty()) {
+            for (size_t j = 0; j < n_backends; j++) {
+                auto & bcj = backend_configs[j];
+                const ggml_status status = ggml_backend_graph_compute_async(bcj.backend, bcj.cgraphs[i_subgraph].cgraph_main);
+                if (status != GGML_STATUS_SUCCESS) {
+                    return status;
+                }
+            }
+            return GGML_STATUS_SUCCESS;
+        }
+
+        worker_cur_subgraph = i_subgraph;
+        const uint64_t gen = worker_job_gen.fetch_add(1, std::memory_order_seq_cst) + 1;
+        if (worker_sleeping.load(std::memory_order_seq_cst) > 0) {
+            std::lock_guard<std::mutex> lk(worker_mtx);
+            worker_cv.notify_all();
+        }
+
+        ggml_status status = ggml_backend_graph_compute_async(
+            backend_configs[0].backend, backend_configs[0].cgraphs[i_subgraph].cgraph_main);
+
+        for (size_t j = 1; j < n_backends; j++) {
+            while (worker_done_gen[j].load(std::memory_order_acquire) != gen) {
+                cpu_pause();
+            }
+            if (status == GGML_STATUS_SUCCESS && worker_status[j] != GGML_STATUS_SUCCESS) {
+                status = worker_status[j];
+            }
+        }
+        return status;
+    }
+
     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
+        for (size_t i = 0; i < GGML_BACKEND_META_MAX_DEVICES; i++) {
+            worker_done_gen[i].store(0, std::memory_order_relaxed);
+            worker_status[i] = GGML_STATUS_SUCCESS;
+        }
         const size_t n_devs = ggml_backend_meta_dev_n_devs(meta_dev);
         n_reduce_steps = std::ceil(std::log2(n_devs));
         name = "Meta(";
@@ -2093,9 +2156,61 @@ struct ggml_backend_meta_context {
                     ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_tensor");
             GGML_ASSERT(comm_allreduce != nullptr);
         }
+
+        if (n_devs > 1 && n_devs <= GGML_BACKEND_META_MAX_DEVICES) {
+            workers.reserve(n_devs - 1);
+            for (size_t j = 1; j < n_devs; j++) {
+                workers.emplace_back([this, j]() {
+                    uint64_t my_gen = 0;
+                    while (true) {
+                        uint64_t cur = worker_job_gen.load(std::memory_order_acquire);
+                        if (cur == my_gen) {
+                            for (int spin = 0; spin < 4096; ++spin) {
+                                cpu_pause();
+                                cur = worker_job_gen.load(std::memory_order_acquire);
+                                if (cur != my_gen || worker_stop.load(std::memory_order_acquire)) {
+                                    break;
+                                }
+                            }
+                            if (cur == my_gen && !worker_stop.load(std::memory_order_acquire)) {
+                                std::unique_lock<std::mutex> lk(worker_mtx);
+                                worker_sleeping.fetch_add(1, std::memory_order_seq_cst);
+                                worker_cv.wait(lk, [&]() {
+                                    return worker_job_gen.load(std::memory_order_seq_cst) != my_gen ||
+                                           worker_stop.load(std::memory_order_seq_cst);
+                                });
+                                worker_sleeping.fetch_sub(1, std::memory_order_relaxed);
+                                cur = worker_job_gen.load(std::memory_order_acquire);
+                            }
+                        }
+                        if (worker_stop.load(std::memory_order_acquire)) {
+                            return;
+                        }
+                        my_gen = cur;
+                        auto & bcj = backend_configs[j];
+                        worker_status[j] = ggml_backend_graph_compute_async(
+                            bcj.backend, bcj.cgraphs[worker_cur_subgraph].cgraph_main);
+                        worker_done_gen[j].store(my_gen, std::memory_order_release);
+                    }
+                });
+            }
+        }
     }
 
     ~ggml_backend_meta_context() {
+        if (!workers.empty()) {
+            worker_stop.store(true, std::memory_order_seq_cst);
+            {
+                std::lock_guard<std::mutex> lk(worker_mtx);
+                worker_cv.notify_all();
+            }
+            for (auto & t : workers) {
+                if (t.joinable()) {
+                    t.join();
+                }
+            }
+            workers.clear();
+        }
         if (comm_ctx != nullptr) {
             ggml_backend_comm_free_t comm_free = (ggml_backend_comm_free_t) ggml_backend_reg_get_proc_address(
                 ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_configs[0].backend)), "ggml_backend_comm_free");
@@ -2717,12 +2832,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
 
 
     for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
-        for (size_t j = 0; j < n_backends; j++) {
-            auto & bcj = backend_ctx->backend_configs[j];
-            const ggml_status status = ggml_backend_graph_compute_async(bcj.backend, bcj.cgraphs[i].cgraph_main);
-            if (status != GGML_STATUS_SUCCESS) {
-                return status;
-            }
+        const ggml_status status = backend_ctx->dispatch_subgraph_parallel(i);
+        if (status != GGML_STATUS_SUCCESS) {
+            return status;
         }
 
         if (n_backends > 1 && i < backend_ctx->n_subgraphs - 1) {

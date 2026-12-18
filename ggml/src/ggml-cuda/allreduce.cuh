@@ -14,6 +14,11 @@ struct ggml_cuda_ar_pipeline;
 ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(
     const int * devices, size_t n_devices);
 
+// Allocate a direct P2P (xGMI/NVLink) AllReduce pipeline for 2..8 all-to-all
+// P2P-connected GPUs. Returns nullptr if full peer access is unavailable.
+ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_p2p(
+    const int * devices, size_t n_devices);
+
 // Release all resources owned by the pipeline.
 void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * pipeline);
 
