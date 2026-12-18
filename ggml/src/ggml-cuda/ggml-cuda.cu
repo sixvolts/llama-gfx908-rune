@@ -1527,7 +1527,8 @@ struct ggml_backend_cuda_comm_context {
 #endif // GGML_USE_NCCL
 
 #ifdef USE_CUDA_GRAPH
-    static constexpr int MAX_WHOLE_GRAPHS = 4;
+    static constexpr int MAX_WHOLE_GRAPHS = 16;
+    static constexpr int MAX_SEEN_FPS     = 16;
     struct whole_graph_entry {
         uint64_t        last_uid    = 0;
         uint64_t        fp_lo       = 0;
@@ -1537,7 +1538,15 @@ struct ggml_backend_cuda_comm_context {
         uint64_t        lru_tick    = 0;
         cudaGraphExec_t exec[GGML_CUDA_MAX_DEVICES] = {};
     };
+    struct seen_fp_entry {
+        uint64_t fp_lo       = 0;
+        uint64_t fp_hi       = 0;
+        uint64_t inval_epoch = 0;
+        size_t   n_sub       = 0;
+        uint64_t tick        = 0;
+    };
     whole_graph_entry whole_graphs[MAX_WHOLE_GRAPHS];
+    seen_fp_entry     seen_fps[MAX_SEEN_FPS];
     int               whole_graph_active     = -1;
     uint64_t          whole_graph_lru_clock  = 0;
     uint64_t          whole_graph_failed_uid = 0;
@@ -3089,7 +3098,7 @@ static bool ggml_backend_cuda_comm_p2p_whole_graph_prepare(
         (getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr) ||
         (getenv("GGML_CUDA_DISABLE_WHOLE_GRAPH") != nullptr) ||
         ggml_cuda_pool_debug_enabled();
-    if (disable_graphs || comm_ctx_v == nullptr || graph_uid == 0 || n_subgraphs < 2) {
+    if (disable_graphs || comm_ctx_v == nullptr || graph_uid == 0 || n_subgraphs < 1) {
         return false;
     }
     auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
@@ -3169,7 +3178,30 @@ static bool ggml_backend_cuda_comm_p2p_whole_graph_prepare(
         }
     }
 
-    if (!allow_capture) {
+    // Track seen structural fingerprints so alternating shapes (e.g. MTP draft/process or varying
+    // verification batch sizes) still capture after 1 warmup run even when graph_uid changed.
+    bool seen_before = false;
+    int  seen_slot   = 0;
+    uint64_t seen_oldest = UINT64_MAX;
+    for (int s = 0; s < ggml_backend_cuda_comm_context::MAX_SEEN_FPS; ++s) {
+        const auto & sf = comm_ctx->seen_fps[s];
+        if (sf.tick != 0 && sf.fp_lo == h1 && sf.fp_hi == h2 && sf.n_sub == n_subgraphs && sf.inval_epoch == cur_epoch) {
+            seen_before = true;
+            seen_slot = s;
+            break;
+        }
+        if (sf.tick < seen_oldest) {
+            seen_oldest = sf.tick;
+            seen_slot = s;
+        }
+    }
+    if (!seen_before) {
+        comm_ctx->seen_fps[seen_slot] = { h1, h2, cur_epoch, n_subgraphs, ++comm_ctx->whole_graph_lru_clock };
+    } else {
+        comm_ctx->seen_fps[seen_slot].tick = ++comm_ctx->whole_graph_lru_clock;
+    }
+
+    if (!allow_capture && !seen_before) {
         return false;
     }
 
@@ -3288,6 +3320,31 @@ static bool ggml_backend_cuda_comm_p2p_whole_graph_prepare(
     GGML_UNUSED(allow_capture);
     return false;
 #endif // USE_CUDA_GRAPH
+}
+
+static bool ggml_backend_cuda_comm_p2p_whole_graph_try_uid(void * comm_ctx_v, uint64_t graph_uid) {
+#ifdef USE_CUDA_GRAPH
+    if (comm_ctx_v == nullptr || graph_uid == 0) {
+        return false;
+    }
+    auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
+    if (!ggml_cuda_ar_is_p2p(comm_ctx->ar_pipeline)) {
+        return false;
+    }
+    const uint64_t cur_epoch = g_cuda_pool_inval_epoch.load(std::memory_order_relaxed);
+    for (int s = 0; s < ggml_backend_cuda_comm_context::MAX_WHOLE_GRAPHS; ++s) {
+        auto & e = comm_ctx->whole_graphs[s];
+        if (e.exec[0] != nullptr && e.last_uid == graph_uid && e.inval_epoch == cur_epoch) {
+            e.lru_tick = ++comm_ctx->whole_graph_lru_clock;
+            comm_ctx->whole_graph_active = s;
+            return true;
+        }
+    }
+#else
+    GGML_UNUSED(comm_ctx_v);
+    GGML_UNUSED(graph_uid);
+#endif // USE_CUDA_GRAPH
+    return false;
 }
 
 static bool ggml_backend_cuda_comm_p2p_whole_graph_launch_rank(void * comm_ctx_v, int rank) {
@@ -4612,6 +4669,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_comm_p2p_whole_graph_prepare") == 0) {
         return (void *)ggml_backend_cuda_comm_p2p_whole_graph_prepare;
+    }
+    if (strcmp(name, "ggml_backend_comm_p2p_whole_graph_try_uid") == 0) {
+        return (void *)ggml_backend_cuda_comm_p2p_whole_graph_try_uid;
     }
     if (strcmp(name, "ggml_backend_comm_p2p_whole_graph_launch_rank") == 0) {
         return (void *)ggml_backend_cuda_comm_p2p_whole_graph_launch_rank;

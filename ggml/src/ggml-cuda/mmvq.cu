@@ -1665,7 +1665,7 @@ static void mul_mat_vec_q_switch_type(
 // Per-device persistent Q8_1 activation cache for MMVQ (HIP-graph safe: fixed device slot addresses).
 // Cleared at graph_compute start/end and invalidated whenever any node writes to overlapping memory.
 static constexpr int    Q8_1_CACHE_SLOTS      = 32;
-static constexpr size_t Q8_1_CACHE_SLOT_BYTES = 8 * 4096 / QK8_1 * sizeof(block_q8_1) + 4096; // 40960 B
+static constexpr size_t Q8_1_CACHE_SLOT_BYTES = 131072; // 128 KiB (covers batch 1..4 MoE routed/shared activations)
 
 struct ggml_cuda_q8_1_cache_entry {
     uintptr_t src_lo;

@@ -196,6 +196,11 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
         throw std::runtime_error("missing NemoChonk weights for the requested context");
     }
     auto * inp = build_inp_mem_hybrid();
+    if (draft && n_outputs == 0 && !cparams.embeddings && hparams.n_layer_nextn == 1 &&
+            (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked)) {
+        build_mtp(inp);
+        return;
+    }
     auto * ids = build_inp_out_ids();
     auto * x = draft ? build_mtp(inp) : build_trunk(inp);
     if (crop_before_nextn(ids)) {
@@ -275,6 +280,25 @@ ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid
     h = build_norm(h, l.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
     auto * x = build_lora_mm(l.nextn.eh_proj, ggml_concat(ctx0, e, h, 0));
     auto * cur = build_norm(x, l.attn_norm, nullptr, LLM_NORM_RMS, il);
+
+    // KV-only fast path for MTP catch-up (process() with n_outputs == 0):
+    // populate MQA KV cache + indexer K cache and skip Q/FA/WO/MoE/LM head completely.
+    if (n_outputs == 0 && !cparams.embeddings && hparams.n_layer_nextn == 1 &&
+            (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked)) {
+        const auto * attn = inp->get_attn();
+        auto * k = ggml_reshape_3d(ctx0, build_lora_mm(l.wk, cur), n_embd_head_k, hparams.n_head_kv(il), n_tokens);
+        auto * v = ggml_reshape_3d(ctx0, build_lora_mm(l.wv, cur), n_embd_head_v, hparams.n_head_kv(il), n_tokens);
+        ggml_build_forward_expand(gf, attn->mctx->cpy_k(ctx0, k, attn->get_k_idxs(), il));
+        ggml_build_forward_expand(gf, attn->mctx->cpy_v(ctx0, v, attn->get_v_idxs(), il));
+
+        const auto * idx_cache = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx)->get_idx();
+        auto * idx_k = build_lora_mm(l.indexer_attn_k, cur);
+        idx_k = build_norm(idx_k, l.indexer_k_norm, l.indexer_k_norm_b, LLM_NORM, il);
+        idx_k = ggml_reshape_3d(ctx0, idx_k, hparams.indexer_head_size, 1, n_tokens);
+        ggml_build_forward_expand(gf, idx_cache->cpy_k(ctx0, idx_k, attn->get_k_idxs(), il));
+        return nullptr;
+    }
+
     auto * residual = ggml_add(ctx0, x, build_mqa(inp, cur, il));
     cur = build_norm(residual, l.ffn_norm, nullptr, LLM_NORM_RMS, il);
     auto * routed = l.ffn_pre_exp_norm ? build_norm(x, l.ffn_pre_exp_norm, nullptr, LLM_NORM_RMS, il) : cur;
@@ -363,10 +387,20 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     auto * q_proj = build_lora_mm(l.wq, x);
     auto * k_proj = build_lora_mm(l.wk, x);
     auto * v_proj = build_lora_mm(l.wv, x);
+    // Expand projections and qkv before build_conv_state so:
+    // 1) concat(concat(q, k), v) nodes are adjacent (fuses into concat3_dim0), and
+    // 2) GET_ROWS + CONCAT + store + TRANSPOSE + CONT + SSM_CONV + SILU are adjacent (fuses into ssm_conv_hist / ssm_conv_state).
+    ggml_build_forward_expand(gf, q_proj);
+    ggml_build_forward_expand(gf, k_proj);
+    ggml_build_forward_expand(gf, v_proj);
     auto * qkv = ggml_concat(ctx0, ggml_concat(ctx0, q_proj, k_proj, 0), v_proj, 0);
     qkv = ggml_reshape_3d(ctx0, qkv, channels, t, s);
+    ggml_build_forward_expand(gf, qkv);
     auto * conv  = build_conv_state(inp, inp->mctx->get_r_l(il), qkv, hparams.ssm_d_conv, channels, il);
     auto * mixed = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
+    // Expand mixed immediately after build_conv_state so TRANSPOSE/CONT/SSM_CONV/SILU stay adjacent to the conv store
+    // (activates ggml_cuda_try_fuse_ssm_conv_hist / ssm_conv_state even under -sm tensor where graph_optimize is null).
+    ggml_build_forward_expand(gf, mixed);
 
     auto part = [&](int64_t offset, int64_t width, int64_t steps) -> ggml_tensor * {
         return ggml_view_4d(ctx0, mixed, width, h, steps, n_tokens,

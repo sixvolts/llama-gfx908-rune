@@ -428,6 +428,9 @@ private:
     std::vector<swap_info> output_swaps;
 
     ggml_backend_sched_ptr sched;
+    // Separate scheduler for MTP no-output catch-up batches (process()), so alternating process() and draft()
+    // never clobber each other's graph allocation or CUDA/HIP whole-graph reuse.
+    ggml_backend_sched_ptr sched_no_out;
 
     // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context
     llama_context * ctx_parent = nullptr;
@@ -490,6 +493,7 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+    llm_graph_result * gf_res_prev_active_no_out = nullptr;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

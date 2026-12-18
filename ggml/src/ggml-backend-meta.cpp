@@ -6,6 +6,7 @@
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <cmath>
@@ -433,8 +434,9 @@ struct ggml_backend_meta_buffer_context {
     // Current solution: rotating set of 2 "compute" containers to hold external views, works correctly for llama.cpp.
     // Long-term: tie the lifetime of external views to the meta backend executing the graph instead,
     //     currently not possible due to graph-external operations in the backend scheduler.
+    static constexpr int N_STC_COMPUTE = 4;
     ggml_backend_meta_simple_tensor_container stc_static;
-    ggml_backend_meta_simple_tensor_container stc_compute[2];
+    ggml_backend_meta_simple_tensor_container stc_compute[N_STC_COMPUTE];
     int stc_compute_index      = 0;
     int stc_compute_index_next = 0;
     std::vector<ggml_backend_buffer_ptr> bufs;
@@ -449,10 +451,11 @@ struct ggml_backend_meta_buffer_context {
 
     ggml_backend_meta_buffer_context(
             ggml_backend_meta_simple_tensor_container & stc_static,
-            ggml_backend_meta_simple_tensor_container & stc_compute_0,
-            ggml_backend_meta_simple_tensor_container & stc_compute_1,
+            std::array<ggml_backend_meta_simple_tensor_container, N_STC_COMPUTE> & stc_compute_arr,
             const std::vector<ggml_backend_buffer_t> & bufs)
-            : stc_static(std::move(stc_static)), stc_compute{std::move(stc_compute_0), std::move(stc_compute_1)} {
+            : stc_static(std::move(stc_static)),
+              stc_compute{std::move(stc_compute_arr[0]), std::move(stc_compute_arr[1]),
+                          std::move(stc_compute_arr[2]), std::move(stc_compute_arr[3])} {
         this->bufs.reserve(bufs.size());
         for (ggml_backend_buffer_t buf : bufs) {
             this->bufs.emplace_back(buf);
@@ -493,12 +496,19 @@ static struct ggml_tensor * ggml_backend_meta_buffer_simple_tensor(const struct 
     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) tensor->buffer->context;
     GGML_ASSERT(index < buf_ctx->bufs.size());
 
-    ggml_backend_meta_simple_tensor_container & stc = buf_ctx->get_simple_tensor_container(tensor);
-    auto it = stc.simple_tensors.find(tensor);
-    if (it == stc.simple_tensors.end()) {
-        return nullptr;
+    auto it_static = buf_ctx->stc_static.simple_tensors.find(tensor);
+    if (it_static != buf_ctx->stc_static.simple_tensors.end()) {
+        return it_static->second[index];
     }
-    return it->second[index];
+    for (int k = 0; k < ggml_backend_meta_buffer_context::N_STC_COMPUTE; ++k) {
+        const int slot = (buf_ctx->stc_compute_index - k + ggml_backend_meta_buffer_context::N_STC_COMPUTE) %
+                         ggml_backend_meta_buffer_context::N_STC_COMPUTE;
+        auto it = buf_ctx->stc_compute[slot].simple_tensors.find(tensor);
+        if (it != buf_ctx->stc_compute[slot].simple_tensors.end()) {
+            return it->second[index];
+        }
+    }
+    return nullptr;
 }
 
 // bytes spanned by all dims except skip_dim
@@ -2001,8 +2011,12 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer(ggml_bac
         /*.no_alloc   =*/ true,
     };
     ggml_backend_meta_simple_tensor_container stc_static;
-    ggml_backend_meta_simple_tensor_container stc_compute_0(params, n_simple_bufts);
-    ggml_backend_meta_simple_tensor_container stc_compute_1(params, n_simple_bufts);
+    std::array<ggml_backend_meta_simple_tensor_container, ggml_backend_meta_buffer_context::N_STC_COMPUTE> stc_compute_arr = {
+        ggml_backend_meta_simple_tensor_container(params, n_simple_bufts),
+        ggml_backend_meta_simple_tensor_container(params, n_simple_bufts),
+        ggml_backend_meta_simple_tensor_container(params, n_simple_bufts),
+        ggml_backend_meta_simple_tensor_container(params, n_simple_bufts),
+    };
 
     size_t max_size = 0;
     std::vector<ggml_backend_buffer_t> bufs;
@@ -2012,7 +2026,7 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer(ggml_bac
         GGML_ASSERT(bufs.back() != nullptr);
         max_size = std::max(max_size, ggml_backend_buffer_get_size(bufs.back()));
     }
-    ggml_backend_meta_buffer_context * buf_ctx = new ggml_backend_meta_buffer_context(stc_static, stc_compute_0, stc_compute_1, bufs);
+    ggml_backend_meta_buffer_context * buf_ctx = new ggml_backend_meta_buffer_context(stc_static, stc_compute_arr, bufs);
 
     return ggml_backend_buffer_init(buft, ggml_backend_meta_buffer_iface, buf_ctx, max_size);
 }
@@ -2033,11 +2047,15 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer_n(ggml_b
         /*.no_alloc   =*/ true,
     };
     ggml_backend_meta_simple_tensor_container stc_static   (params_static,  n_simple_bufts);
-    ggml_backend_meta_simple_tensor_container stc_compute_0(params_compute, n_simple_bufts);
-    ggml_backend_meta_simple_tensor_container stc_compute_1(params_compute, n_simple_bufts);
+    std::array<ggml_backend_meta_simple_tensor_container, ggml_backend_meta_buffer_context::N_STC_COMPUTE> stc_compute_arr = {
+        ggml_backend_meta_simple_tensor_container(params_compute, n_simple_bufts),
+        ggml_backend_meta_simple_tensor_container(params_compute, n_simple_bufts),
+        ggml_backend_meta_simple_tensor_container(params_compute, n_simple_bufts),
+        ggml_backend_meta_simple_tensor_container(params_compute, n_simple_bufts),
+    };
 
     std::vector<ggml_backend_buffer_t> bufs(n_simple_bufts, nullptr);
-    ggml_backend_meta_buffer_context * meta_buf_ctx = new ggml_backend_meta_buffer_context(stc_static, stc_compute_0, stc_compute_1, bufs);
+    ggml_backend_meta_buffer_context * meta_buf_ctx = new ggml_backend_meta_buffer_context(stc_static, stc_compute_arr, bufs);
 
     ggml_backend_buffer_t meta_buf = ggml_backend_buffer_init(buft, ggml_backend_meta_buffer_iface, meta_buf_ctx, 0);
     for (int i = 0; i < n_tensors; i++) {
@@ -2116,6 +2134,7 @@ struct ggml_backend_meta_context {
     using ggml_backend_comm_p2p_prepare_t                 = bool (*)(void * comm_ctx, struct ggml_tensor ** tensors_flat, size_t n_ar);
     using ggml_backend_comm_p2p_launch_rank_t             = bool (*)(void * comm_ctx, int rank, size_t ar_idx, struct ggml_tensor * tensor);
     using ggml_backend_comm_p2p_whole_graph_prepare_t     = bool (*)(void * comm_ctx, uint64_t graph_uid, struct ggml_cgraph ** subgraphs_flat, size_t n_subgraphs, bool allow_capture);
+    using ggml_backend_comm_p2p_whole_graph_try_uid_t     = bool (*)(void * comm_ctx, uint64_t graph_uid);
     using ggml_backend_comm_p2p_whole_graph_launch_rank_t = bool (*)(void * comm_ctx, int rank);
 
     void *                                          comm_ctx                         = nullptr;
@@ -2123,6 +2142,7 @@ struct ggml_backend_meta_context {
     ggml_backend_comm_p2p_prepare_t                 comm_p2p_prepare                 = nullptr;
     ggml_backend_comm_p2p_launch_rank_t             comm_p2p_launch_rank             = nullptr;
     ggml_backend_comm_p2p_whole_graph_prepare_t     comm_p2p_whole_graph_prepare     = nullptr;
+    ggml_backend_comm_p2p_whole_graph_try_uid_t     comm_p2p_whole_graph_try_uid     = nullptr;
     ggml_backend_comm_p2p_whole_graph_launch_rank_t comm_p2p_whole_graph_launch_rank = nullptr;
     std::vector<ggml_tensor *>                      ar_tensors_flat;
     std::vector<ggml_cgraph *>                      whole_graph_subgraphs;
@@ -2285,6 +2305,8 @@ struct ggml_backend_meta_context {
                 ggml_backend_reg_get_proc_address(reg0, "ggml_backend_comm_p2p_launch_rank");
             comm_p2p_whole_graph_prepare = (ggml_backend_comm_p2p_whole_graph_prepare_t)
                 ggml_backend_reg_get_proc_address(reg0, "ggml_backend_comm_p2p_whole_graph_prepare");
+            comm_p2p_whole_graph_try_uid = (ggml_backend_comm_p2p_whole_graph_try_uid_t)
+                ggml_backend_reg_get_proc_address(reg0, "ggml_backend_comm_p2p_whole_graph_try_uid");
             comm_p2p_whole_graph_launch_rank = (ggml_backend_comm_p2p_whole_graph_launch_rank_t)
                 ggml_backend_reg_get_proc_address(reg0, "ggml_backend_comm_p2p_whole_graph_launch_rank");
         }
@@ -2495,6 +2517,15 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
     ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;
 
+    // O(1) whole-graph UID fast path: skip subgraph rebuild & hashing when this exact cgraph UID
+    // is already captured into a valid whole-graph hipGraphExec_t (e.g. alternating MTP process/draft).
+    if (cgraph->uid != 0 && n_backends > 1 && !backend_ctx->workers.empty() &&
+            backend_ctx->comm_ctx && backend_ctx->comm_p2p_whole_graph_try_uid && backend_ctx->comm_p2p_whole_graph_launch_rank) {
+        if (backend_ctx->comm_p2p_whole_graph_try_uid(backend_ctx->comm_ctx, cgraph->uid)) {
+            return backend_ctx->dispatch_whole_graph_exec_parallel();
+        }
+    }
+
     // If the previous cgraph had a defined UID it can be used to skip rebuilding the subgraphs per simple backend.
     const bool needs_rebuild = (cgraph->uid == 0) || (cgraph->uid != backend_ctx->uid);
 
@@ -2524,7 +2555,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         }
         for (ggml_backend_buffer_t buf : used_buffers) {
             ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buf->context;
-            buf_ctx->stc_compute_index_next = buf_ctx->stc_compute_index ^ 1;
+            buf_ctx->stc_compute_index_next = (buf_ctx->stc_compute_index + 1) % ggml_backend_meta_buffer_context::N_STC_COMPUTE;
             ggml_backend_meta_simple_tensor_container & stc = buf_ctx->stc_compute[buf_ctx->stc_compute_index_next];
             for (ggml_context_ptr & ctx : stc.ctxs) {
                 ggml_reset(ctx.get());
@@ -2980,7 +3011,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     // - On token 1+ (!needs_rebuild && stable_runs >= 1): cache-hit or capture ALL subgraphs + device-counter P2P ARs
     //   into ONE hipGraphExec_t per GPU and replay in parallel across all ranks!
     if (cgraph->uid != 0 &&
-            n_backends > 1 && backend_ctx->n_subgraphs > 1 && !backend_ctx->workers.empty() &&
+            n_backends > 1 && backend_ctx->n_subgraphs >= 1 && !backend_ctx->workers.empty() &&
             backend_ctx->comm_ctx && backend_ctx->comm_p2p_whole_graph_prepare && backend_ctx->comm_p2p_whole_graph_launch_rank) {
         const size_t n_sub = backend_ctx->n_subgraphs;
         backend_ctx->whole_graph_subgraphs.resize(n_backends * n_sub);

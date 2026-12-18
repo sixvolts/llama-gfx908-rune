@@ -1087,7 +1087,7 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, gg
                 }
                 return ne11 <= 3;
             } else if (GGML_CUDA_CC_IS_AMD(cc)) {
-                if (fp32_mma_hardware_available(cc)) {
+                if (fp32_mma_hardware_available(cc) && !GGML_CUDA_CC_IS_CDNA1(cc)) {
                     return ne11 <= 3;
                 }
                 return ne11 <= MMVF_MAX_BATCH_SIZE;

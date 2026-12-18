@@ -1286,6 +1286,9 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         if (!ggml_is_contiguous(a) || !ggml_is_contiguous(b) || !ggml_is_contiguous(c) || !ggml_is_contiguous(c2)) {
             return false;
         }
+        if (ggml_cuda_tensors_overlap(c2, a) || ggml_cuda_tensors_overlap(c2, b) || ggml_cuda_tensors_overlap(c2, c)) {
+            return false;
+        }
         return true;
     }
 

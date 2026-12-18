@@ -677,6 +677,7 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+    sched_no_out.reset();
 
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
@@ -921,9 +922,16 @@ bool llama_context::sched_shareable() const {
 
     {
         const char * env = getenv("LLAMA_SHARE_COMPUTE_BUFFERS");
-        if (env && atoi(env) == 0) {
-            return false;
+        if (env) {
+            return atoi(env) != 0 && !cparams.pipeline_parallel;
         }
+    }
+
+    // Meta backends (-sm tensor) rely on graph reuse + whole-graph HIP/CUDA capture across decode steps.
+    // Sharing the parent compute buffer with a draft/MTP child invalidates ggml_gallocr_can_reuse on every
+    // step and forces full graph rebuild + capture thrash (~4x decode slowdown) for only ~30 MiB/GPU saved.
+    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        return false;
     }
 
     // pipeline parallelism keeps several copies of the split inputs in flight
@@ -999,6 +1007,10 @@ void llama_context::sched_reserve() {
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
     gf_res_prev_active = nullptr;
+    gf_res_prev_active_no_out = nullptr;
+    if (sched_no_out) {
+        ggml_backend_sched_reset(sched_no_out.get());
+    }
 
     gf_res_reserve->set_max_nodes(max_nodes);
     gf_res_reserve->reset();
@@ -1172,6 +1184,9 @@ void llama_context::synchronize() {
     }
 
     ggml_backend_sched_synchronize(sched.get());
+    if (sched_no_out) {
+        ggml_backend_sched_synchronize(sched_no_out.get());
+    }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -1275,6 +1290,10 @@ bool llama_context::memory_update(bool optimize) {
             res->reset();
         }
         gf_res_prev_active = nullptr;
+        gf_res_prev_active_no_out = nullptr;
+        if (sched_no_out) {
+            ggml_backend_sched_reset(sched_no_out.get());
+        }
 
         // the memory update graphs use the compute buffer without the MoE cache banks
         if (moe_cache) {
@@ -2095,6 +2114,31 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ret = GGML_STATUS_FAILED;
         return nullptr;
     }
+
+    const bool use_no_out_sched = (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !sched_child && n_outputs == 0);
+    if (use_no_out_sched && !sched_no_out) {
+        sched_no_out.reset(ggml_backend_sched_new(
+            backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+            sched_params_cur.max_nodes, false, cparams.op_offload));
+        ggml_backend_sched_set_copy_callback(sched_no_out.get(), sched_copy_experts, this);
+        ggml_backend_sched_set_realloc_callback(sched_no_out.get(), sched_graph_realloc, this);
+    }
+    struct sched_swap_guard {
+        llama_context * self;
+        bool active;
+        sched_swap_guard(llama_context * s, bool a) : self(s), active(a) {
+            if (active) {
+                std::swap(self->sched, self->sched_no_out);
+                std::swap(self->gf_res_prev_active, self->gf_res_prev_active_no_out);
+            }
+        }
+        ~sched_swap_guard() {
+            if (active) {
+                std::swap(self->sched, self->sched_no_out);
+                std::swap(self->gf_res_prev_active, self->gf_res_prev_active_no_out);
+            }
+        }
+    } swap_guard(this, use_no_out_sched);
 
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
