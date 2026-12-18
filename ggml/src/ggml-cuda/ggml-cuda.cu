@@ -36,6 +36,7 @@
 #include "ggml-cuda/internal-ops.cuh"
 #include "ggml-cuda/mm.cuh"
 #include "ggml-cuda/mmvf.cuh"
+#include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/norm.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
@@ -549,6 +550,10 @@ const ggml_cuda_device_info & ggml_cuda_info() {
 
 // #define DEBUG_CUDA_MALLOC
 
+#ifdef USE_CUDA_GRAPH
+static std::atomic<uint64_t> g_cuda_pool_inval_epoch{0};
+#endif
+
 // buffer pool for cuda (legacy)
 struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     static const int MAX_BUFFERS = 256;
@@ -589,6 +594,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     // captured CUDA graphs can still use freed buffers, so they must be captured again
     void invalidate_cuda_graphs() {
 #ifdef USE_CUDA_GRAPH
+        g_cuda_pool_inval_epoch.fetch_add(1, std::memory_order_relaxed);
         int n_captured = 0;
         for (const auto & [key, graph] : ctx.cuda_graphs) {
             n_captured += graph->instances.size();
@@ -1520,7 +1526,53 @@ struct ggml_backend_cuda_comm_context {
     std::vector<ncclComm_t>     comms;
 #endif // GGML_USE_NCCL
 
+#ifdef USE_CUDA_GRAPH
+    static constexpr int MAX_WHOLE_GRAPHS = 4;
+    struct whole_graph_entry {
+        uint64_t        last_uid    = 0;
+        uint64_t        fp_lo       = 0;
+        uint64_t        fp_hi       = 0;
+        uint64_t        inval_epoch = 0;
+        size_t          n_sub       = 0;
+        uint64_t        lru_tick    = 0;
+        cudaGraphExec_t exec[GGML_CUDA_MAX_DEVICES] = {};
+    };
+    whole_graph_entry whole_graphs[MAX_WHOLE_GRAPHS];
+    int               whole_graph_active     = -1;
+    uint64_t          whole_graph_lru_clock  = 0;
+    uint64_t          whole_graph_failed_uid = 0;
+
+    void destroy_whole_graph_slot(int slot) {
+        auto & e = whole_graphs[slot];
+        for (size_t r = 0; r < dev_ids.size() && r < GGML_CUDA_MAX_DEVICES; ++r) {
+            if (e.exec[r] != nullptr) {
+                ggml_cuda_set_device(dev_ids[r]);
+                CUDA_CHECK(cudaGraphExecDestroy(e.exec[r]));
+                e.exec[r] = nullptr;
+            }
+        }
+        e.last_uid    = 0;
+        e.fp_lo       = 0;
+        e.fp_hi       = 0;
+        e.inval_epoch = 0;
+        e.n_sub       = 0;
+        e.lru_tick    = 0;
+        if (whole_graph_active == slot) {
+            whole_graph_active = -1;
+        }
+    }
+
+    void destroy_whole_graphs() {
+        for (int s = 0; s < MAX_WHOLE_GRAPHS; ++s) {
+            destroy_whole_graph_slot(s);
+        }
+    }
+#endif // USE_CUDA_GRAPH
+
     ~ggml_backend_cuda_comm_context() {
+#ifdef USE_CUDA_GRAPH
+        destroy_whole_graphs();
+#endif // USE_CUDA_GRAPH
 #ifdef GGML_USE_NCCL
         for (ncclComm_t comm : comms) {
             NCCL_CHECK(ncclCommDestroy(comm));
@@ -1909,6 +1961,22 @@ static bool ggml_backend_cuda_comm_allreduce_tensor(void * comm_ctx_v, struct gg
     }
     auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
     return comm_ctx->try_allreduce(comm_ctx, tensors);
+}
+
+static bool ggml_backend_cuda_comm_p2p_prepare(void * comm_ctx_v, struct ggml_tensor ** tensors_flat, size_t n_ar) {
+    if (comm_ctx_v == nullptr) {
+        return false;
+    }
+    auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
+    if (comm_ctx->ar_pipeline == nullptr) {
+        return false;
+    }
+    return ggml_cuda_ar_p2p_prepare_batch(comm_ctx->ar_pipeline, tensors_flat, n_ar);
+}
+
+static bool ggml_backend_cuda_comm_p2p_launch_rank(void * comm_ctx_v, int rank, size_t ar_idx, struct ggml_tensor * tensor) {
+    auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
+    return ggml_cuda_ar_p2p_launch_rank(comm_ctx->ar_pipeline, comm_ctx->backends[rank], rank, ar_idx, tensor);
 }
 
 // host buffer type
@@ -2830,6 +2898,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
+                ggml_cuda_q8_1_cache_begin_fuse(cuda_ctx->device);
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 // only the first node of a fused group can join
@@ -2838,6 +2907,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 if (nodes_to_skip != 0) {
+                    for (int j = i; j <= i + nodes_to_skip; ++j) {
+                        ggml_tensor * fn = cgraph->nodes[j];
+                        if (fn->data != nullptr) {
+                            ggml_cuda_q8_1_cache_invalidate_post_fuse(cuda_ctx->device, fn->data, ggml_nbytes(fn));
+                        }
+                    }
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
@@ -2869,6 +2944,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+
+                if (node->data != nullptr) {
+                    ggml_cuda_q8_1_cache_invalidate(cuda_ctx->device, node->data, ggml_nbytes(node));
+                }
 
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
@@ -2931,6 +3010,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
+    ggml_cuda_q8_1_cache_clear(cuda_ctx->device);
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
@@ -2991,8 +3071,238 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     // [TAG_CONVERT_SCRATCH]
     cuda_ctx->convert_scratch_clear();
+    ggml_cuda_q8_1_cache_clear(cuda_ctx->device);
 
     return GGML_STATUS_SUCCESS;
+}
+
+// Prepare (cache-hit by UID or 128-bit structural fingerprint, or capture if allow_capture)
+// ONE cudaGraphExec_t per rank covering all subgraphs + device-counter P2P AllReduces.
+static bool ggml_backend_cuda_comm_p2p_whole_graph_prepare(
+        void *                comm_ctx_v,
+        uint64_t              graph_uid,
+        struct ggml_cgraph ** subgraphs_flat,
+        size_t                n_subgraphs,
+        bool                  allow_capture) {
+#ifdef USE_CUDA_GRAPH
+    static const bool disable_graphs =
+        (getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr) ||
+        (getenv("GGML_CUDA_DISABLE_WHOLE_GRAPH") != nullptr) ||
+        ggml_cuda_pool_debug_enabled();
+    if (disable_graphs || comm_ctx_v == nullptr || graph_uid == 0 || n_subgraphs < 2) {
+        return false;
+    }
+    auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
+    if (!ggml_cuda_ar_is_p2p(comm_ctx->ar_pipeline)) {
+        return false;
+    }
+    if (comm_ctx->whole_graph_failed_uid == graph_uid) {
+        return false;
+    }
+    const size_t n = comm_ctx->backends.size();
+    if (n < 2 || n > GGML_CUDA_MAX_DEVICES) {
+        return false;
+    }
+    for (size_t r = 0; r < n; ++r) {
+        if (ggml_cuda_info().devices[comm_ctx->dev_ids[r]].cc < GGML_CUDA_CC_VOLTA) {
+            return false;
+        }
+    }
+
+    const uint64_t cur_epoch = g_cuda_pool_inval_epoch.load(std::memory_order_relaxed);
+    // Fast O(1) UID hit (zero hashing!)
+    for (int s = 0; s < ggml_backend_cuda_comm_context::MAX_WHOLE_GRAPHS; ++s) {
+        auto & e = comm_ctx->whole_graphs[s];
+        if (e.exec[0] != nullptr && e.last_uid == graph_uid && e.n_sub == n_subgraphs && e.inval_epoch == cur_epoch) {
+            e.lru_tick = ++comm_ctx->whole_graph_lru_clock;
+            comm_ctx->whole_graph_active = s;
+            return true;
+        }
+    }
+
+    // Compute 128-bit structural fingerprint over all ranks & subgraphs (runs only when graph_uid changed)
+    uint64_t h1 = 14695981039346656037ull;
+    uint64_t h2 = 1099511628211ull ^ (uint64_t) n_subgraphs;
+    auto mix = [&](uint64_t v) {
+        h1 = (h1 ^ v) * 1099511628211ull;
+        h2 = (h2 ^ (v + 0x9e3779b97f4a7c15ull)) * 14695981039346656037ull;
+    };
+    for (size_t r = 0; r < n; ++r) {
+        for (size_t i = 0; i < n_subgraphs; ++i) {
+            ggml_cgraph * cg = subgraphs_flat[r * n_subgraphs + i];
+            if (cg == nullptr || cg->n_nodes <= 0) {
+                return false;
+            }
+            mix((uint64_t) cg->n_nodes);
+            for (int k = 0; k < cg->n_nodes; ++k) {
+                const ggml_tensor * t = cg->nodes[k];
+                mix((uint64_t) t->op | ((uint64_t) t->type << 16) | ((uint64_t) t->flags << 32));
+                mix((uint64_t) reinterpret_cast<uintptr_t>(t->data));
+                for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+                    mix((uint64_t) t->ne[d]);
+                    mix((uint64_t) t->nb[d]);
+                }
+                for (int p = 0; p < 4; ++p) {
+                    mix((uint64_t) (uint32_t) t->op_params[p]);
+                }
+                for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                    if (t->src[s] != nullptr) {
+                        const ggml_tensor * st = t->src[s];
+                        mix((uint64_t) reinterpret_cast<uintptr_t>(st->data) ^ ((uint64_t) st->type << 48));
+                        mix((uint64_t) st->ne[0] ^ ((uint64_t) st->ne[1] << 32));
+                        mix((uint64_t) st->ne[2] ^ ((uint64_t) st->ne[3] << 32));
+                        mix((uint64_t) st->nb[1] ^ ((uint64_t) st->nb[2] << 32));
+                    }
+                }
+            }
+        }
+    }
+
+    // Structural fingerprint hit: reuse already-captured whole-graph exec with 0 ms re-capture!
+    for (int s = 0; s < ggml_backend_cuda_comm_context::MAX_WHOLE_GRAPHS; ++s) {
+        auto & e = comm_ctx->whole_graphs[s];
+        if (e.exec[0] != nullptr && e.fp_lo == h1 && e.fp_hi == h2 && e.n_sub == n_subgraphs && e.inval_epoch == cur_epoch) {
+            e.last_uid = graph_uid;
+            e.lru_tick = ++comm_ctx->whole_graph_lru_clock;
+            comm_ctx->whole_graph_active = s;
+            return true;
+        }
+    }
+
+    if (!allow_capture) {
+        return false;
+    }
+
+    // Validate compatibility and small-F32 P2P preconditions for all ranks & subgraphs before capturing.
+    for (size_t r = 0; r < n; ++r) {
+        ggml_cuda_set_device(comm_ctx->dev_ids[r]);
+        for (size_t i = 0; i < n_subgraphs; ++i) {
+            ggml_cgraph * cg = subgraphs_flat[r * n_subgraphs + i];
+            if (!ggml_cuda_graph_check_compability(cg)) {
+                comm_ctx->whole_graph_failed_uid = graph_uid;
+                return false;
+            }
+            if (i + 1 < n_subgraphs) {
+                ggml_tensor * ar = cg->nodes[cg->n_nodes - 1];
+                const int64_t ne = ggml_nelements(ar);
+                if (ar->type != GGML_TYPE_F32 || ne < 0 || ne > 16384 ||
+                        (ne > 0 && (!ggml_is_contiguously_allocated(ar) ||
+                                    ((uintptr_t) ar->data & 0xF) != 0 ||
+                                    (ggml_nbytes(ar) & 0xF) != 0))) {
+                    comm_ctx->whole_graph_failed_uid = graph_uid;
+                    return false;
+                }
+            }
+        }
+    }
+
+    // Pick an empty slot or evict the LRU slot.
+    int slot = 0;
+    uint64_t best_tick = UINT64_MAX;
+    for (int s = 0; s < ggml_backend_cuda_comm_context::MAX_WHOLE_GRAPHS; ++s) {
+        if (comm_ctx->whole_graphs[s].exec[0] == nullptr) {
+            slot = s;
+            break;
+        }
+        if (comm_ctx->whole_graphs[s].lru_tick < best_tick) {
+            best_tick = comm_ctx->whole_graphs[s].lru_tick;
+            slot = s;
+        }
+    }
+
+    // Ensure prior work on all streams is settled and destroy any stale executable in `slot`.
+    for (size_t r = 0; r < n; ++r) {
+        ggml_cuda_set_device(comm_ctx->dev_ids[r]);
+        auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(comm_ctx->backends[r]->context);
+        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+    }
+    comm_ctx->destroy_whole_graph_slot(slot);
+
+    auto & entry = comm_ctx->whole_graphs[slot];
+    for (size_t r = 0; r < n; ++r) {
+        ggml_cuda_set_device(comm_ctx->dev_ids[r]);
+        auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(comm_ctx->backends[r]->context);
+        ggml_cuda_q8_1_cache_clear(cuda_ctx->device); // allocate cache outside capture
+
+        cudaError_t rc = cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed);
+        if (rc != cudaSuccess) {
+            (void) cudaGetLastError();
+            comm_ctx->destroy_whole_graph_slot(slot);
+            comm_ctx->whole_graph_failed_uid = graph_uid;
+            return false;
+        }
+
+        bool ar_ok = true;
+        for (size_t i = 0; i < n_subgraphs; ++i) {
+            ggml_cgraph * cg = subgraphs_flat[r * n_subgraphs + i];
+            ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cg, /*use_cuda_graph=*/false, /*cuda_graph_update_required=*/false, nullptr);
+            cuda_ctx->convert_scratch_clear();
+            if (i + 1 < n_subgraphs) {
+                ggml_tensor * ar_node = cg->nodes[cg->n_nodes - 1];
+                if (!ggml_cuda_ar_p2p_launch_graph_node(comm_ctx->ar_pipeline, comm_ctx->backends[r], (int) r, i, ar_node)) {
+                    ar_ok = false;
+                    break;
+                }
+                if (ar_node->data != nullptr) {
+                    ggml_cuda_q8_1_cache_invalidate(cuda_ctx->device, ar_node->data, ggml_nbytes(ar_node));
+                }
+            }
+        }
+        ggml_cuda_q8_1_cache_clear(cuda_ctx->device);
+
+        cudaGraph_t graph = nullptr;
+        rc = cudaStreamEndCapture(cuda_ctx->stream(), &graph);
+        if (!ar_ok || rc != cudaSuccess || graph == nullptr) {
+            if (graph != nullptr) {
+                CUDA_CHECK(cudaGraphDestroy(graph));
+            }
+            (void) cudaGetLastError();
+            comm_ctx->destroy_whole_graph_slot(slot);
+            comm_ctx->whole_graph_failed_uid = graph_uid;
+            return false;
+        }
+
+        rc = cudaGraphInstantiate(&entry.exec[r], graph, nullptr, nullptr, 0);
+        CUDA_CHECK(cudaGraphDestroy(graph));
+        if (rc != cudaSuccess) {
+            (void) cudaGetLastError();
+            comm_ctx->destroy_whole_graph_slot(slot);
+            comm_ctx->whole_graph_failed_uid = graph_uid;
+            return false;
+        }
+    }
+
+    entry.last_uid    = graph_uid;
+    entry.fp_lo       = h1;
+    entry.fp_hi       = h2;
+    entry.n_sub       = n_subgraphs;
+    entry.inval_epoch = g_cuda_pool_inval_epoch.load(std::memory_order_relaxed);
+    entry.lru_tick    = ++comm_ctx->whole_graph_lru_clock;
+    comm_ctx->whole_graph_active = slot;
+    return true;
+#else
+    GGML_UNUSED(comm_ctx_v);
+    GGML_UNUSED(graph_uid);
+    GGML_UNUSED(subgraphs_flat);
+    GGML_UNUSED(n_subgraphs);
+    GGML_UNUSED(allow_capture);
+    return false;
+#endif // USE_CUDA_GRAPH
+}
+
+static bool ggml_backend_cuda_comm_p2p_whole_graph_launch_rank(void * comm_ctx_v, int rank) {
+#ifdef USE_CUDA_GRAPH
+    auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
+    const int slot = comm_ctx->whole_graph_active;
+    ggml_cuda_set_device(comm_ctx->dev_ids[rank]);
+    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(comm_ctx->backends[rank]->context);
+    CUDA_CHECK(cudaGraphLaunch(comm_ctx->whole_graphs[slot].exec[rank], cuda_ctx->stream()));
+    return true;
+#else
+    GGML_UNUSED(comm_ctx_v);
+    GGML_UNUSED(rank);
+    return false;
+#endif // USE_CUDA_GRAPH
 }
 
 static void ggml_backend_cuda_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
@@ -4293,6 +4603,18 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
         return (void *)ggml_backend_cuda_comm_allreduce_tensor;
+    }
+    if (strcmp(name, "ggml_backend_comm_p2p_prepare") == 0) {
+        return (void *)ggml_backend_cuda_comm_p2p_prepare;
+    }
+    if (strcmp(name, "ggml_backend_comm_p2p_launch_rank") == 0) {
+        return (void *)ggml_backend_cuda_comm_p2p_launch_rank;
+    }
+    if (strcmp(name, "ggml_backend_comm_p2p_whole_graph_prepare") == 0) {
+        return (void *)ggml_backend_cuda_comm_p2p_whole_graph_prepare;
+    }
+    if (strcmp(name, "ggml_backend_comm_p2p_whole_graph_launch_rank") == 0) {
+        return (void *)ggml_backend_cuda_comm_p2p_whole_graph_launch_rank;
     }
 #ifdef GGML_USE_NCCL
     if (strcmp(name, "ggml_backend_comm_init_rank") == 0) {

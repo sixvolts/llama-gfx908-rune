@@ -125,7 +125,7 @@ llama_memory_recurrent::llama_memory_recurrent(
             // a token of a delta-product layer is several updates, its values are padded to the key size
             const int64_t n_upd = std::max<int64_t>(1, hparams.ssm_householder_count);
             const int64_t n_k  = (kda ? (int64_t) hparams.n_embd_head_kda*hparams.n_head() : (int64_t) hparams.ssm_d_state*hparams.ssm_n_group)*n_upd;
-            const int64_t n_v  = kda || n_upd > 1 ? n_k : (int64_t) hparams.ssm_d_inner;
+            const int64_t n_v  = kda ? n_k : (int64_t) hparams.ssm_d_inner * n_upd;
             const int64_t n_gb = (kda ? n_k : (int64_t) hparams.ssm_dt_rank)*(kda ? 1 : n_upd);
             ggml_tensor * spk  = ggml_new_tensor_2d(ctx, type_s, n_k*n_pend, mem_size);
             ggml_tensor * spv  = ggml_new_tensor_2d(ctx, type_s, n_v*n_pend, mem_size);

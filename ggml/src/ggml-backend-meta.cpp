@@ -2111,9 +2111,21 @@ struct ggml_backend_meta_context {
     size_t                      max_subgraphs = 0;
     size_t                      n_subgraphs   = 0;
     uint64_t                    uid           = 0;
+    size_t                      whole_graph_stable_runs = 0;
 
-    void *                               comm_ctx       = nullptr;
-    ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
+    using ggml_backend_comm_p2p_prepare_t                 = bool (*)(void * comm_ctx, struct ggml_tensor ** tensors_flat, size_t n_ar);
+    using ggml_backend_comm_p2p_launch_rank_t             = bool (*)(void * comm_ctx, int rank, size_t ar_idx, struct ggml_tensor * tensor);
+    using ggml_backend_comm_p2p_whole_graph_prepare_t     = bool (*)(void * comm_ctx, uint64_t graph_uid, struct ggml_cgraph ** subgraphs_flat, size_t n_subgraphs, bool allow_capture);
+    using ggml_backend_comm_p2p_whole_graph_launch_rank_t = bool (*)(void * comm_ctx, int rank);
+
+    void *                                          comm_ctx                         = nullptr;
+    ggml_backend_comm_allreduce_tensor_t            comm_allreduce                   = nullptr;
+    ggml_backend_comm_p2p_prepare_t                 comm_p2p_prepare                 = nullptr;
+    ggml_backend_comm_p2p_launch_rank_t             comm_p2p_launch_rank             = nullptr;
+    ggml_backend_comm_p2p_whole_graph_prepare_t     comm_p2p_whole_graph_prepare     = nullptr;
+    ggml_backend_comm_p2p_whole_graph_launch_rank_t comm_p2p_whole_graph_launch_rank = nullptr;
+    std::vector<ggml_tensor *>                      ar_tensors_flat;
+    std::vector<ggml_cgraph *>                      whole_graph_subgraphs;
 
     // Persistent parallel dispatch workers (j = 1..n_devs-1; main thread runs j = 0)
     // Eliminates serial host-CPU launch skew across GPUs before each AllReduce barrier.
@@ -2123,7 +2135,9 @@ struct ggml_backend_meta_context {
     std::atomic<uint64_t>           worker_job_gen{0};
     std::atomic<int>                worker_sleeping{0};
     std::atomic<bool>               worker_stop{false};
+    int                             worker_mode         = 0; // 0: single subgraph, 1: whole-graph subgraphs, 2: whole-graph hipGraphExec
     size_t                          worker_cur_subgraph = 0;
+    size_t                          worker_n_subgraphs  = 0;
     std::atomic<uint64_t>           worker_done_gen[GGML_BACKEND_META_MAX_DEVICES];
     ggml_status                     worker_status[GGML_BACKEND_META_MAX_DEVICES];
 
@@ -2146,6 +2160,7 @@ struct ggml_backend_meta_context {
             return GGML_STATUS_SUCCESS;
         }
 
+        worker_mode         = 0;
         worker_cur_subgraph = i_subgraph;
         const uint64_t gen = worker_job_gen.fetch_add(1, std::memory_order_seq_cst) + 1;
         if (worker_sleeping.load(std::memory_order_seq_cst) > 0) {
@@ -2155,6 +2170,69 @@ struct ggml_backend_meta_context {
 
         ggml_status status = ggml_backend_graph_compute_async(
             backend_configs[0].backend, backend_configs[0].cgraphs[i_subgraph].cgraph_main);
+
+        for (size_t j = 1; j < n_backends; j++) {
+            while (worker_done_gen[j].load(std::memory_order_acquire) != gen) {
+                cpu_pause();
+            }
+            if (status == GGML_STATUS_SUCCESS && worker_status[j] != GGML_STATUS_SUCCESS) {
+                status = worker_status[j];
+            }
+        }
+        return status;
+    }
+
+    ggml_status run_rank_whole_graph_p2p(size_t j, size_t n_sub) {
+        auto & bcj = backend_configs[j];
+        for (size_t i = 0; i < n_sub; i++) {
+            ggml_cgraph * cg = bcj.cgraphs[i].cgraph_main;
+            const ggml_status st = ggml_backend_graph_compute_async(bcj.backend, cg);
+            if (st != GGML_STATUS_SUCCESS) {
+                return st;
+            }
+            if (i + 1 < n_sub) {
+                ggml_tensor * ar_node = cg->nodes[cg->n_nodes - 1];
+                if (!comm_p2p_launch_rank(comm_ctx, (int) j, i, ar_node)) {
+                    return GGML_STATUS_FAILED;
+                }
+            }
+        }
+        return GGML_STATUS_SUCCESS;
+    }
+
+    ggml_status dispatch_whole_graph_p2p(size_t n_sub) {
+        const size_t n_backends = backend_configs.size();
+        worker_mode        = 1;
+        worker_n_subgraphs = n_sub;
+        const uint64_t gen = worker_job_gen.fetch_add(1, std::memory_order_seq_cst) + 1;
+        if (worker_sleeping.load(std::memory_order_seq_cst) > 0) {
+            std::lock_guard<std::mutex> lk(worker_mtx);
+            worker_cv.notify_all();
+        }
+
+        ggml_status status = run_rank_whole_graph_p2p(0, n_sub);
+
+        for (size_t j = 1; j < n_backends; j++) {
+            while (worker_done_gen[j].load(std::memory_order_acquire) != gen) {
+                cpu_pause();
+            }
+            if (status == GGML_STATUS_SUCCESS && worker_status[j] != GGML_STATUS_SUCCESS) {
+                status = worker_status[j];
+            }
+        }
+        return status;
+    }
+
+    ggml_status dispatch_whole_graph_exec_parallel() {
+        const size_t n_backends = backend_configs.size();
+        worker_mode = 2;
+        const uint64_t gen = worker_job_gen.fetch_add(1, std::memory_order_seq_cst) + 1;
+        if (worker_sleeping.load(std::memory_order_seq_cst) > 0) {
+            std::lock_guard<std::mutex> lk(worker_mtx);
+            worker_cv.notify_all();
+        }
+
+        ggml_status status = comm_p2p_whole_graph_launch_rank(comm_ctx, 0) ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
 
         for (size_t j = 1; j < n_backends; j++) {
             while (worker_done_gen[j].load(std::memory_order_acquire) != gen) {
@@ -2197,10 +2275,18 @@ struct ggml_backend_meta_context {
             }
         }
         if (comm_ctx != nullptr) {
+            ggml_backend_reg_t reg0 = ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[0]));
             comm_allreduce = (ggml_backend_comm_allreduce_tensor_t)
-                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
-                    ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_tensor");
+                ggml_backend_reg_get_proc_address(reg0, "ggml_backend_comm_allreduce_tensor");
             GGML_ASSERT(comm_allreduce != nullptr);
+            comm_p2p_prepare = (ggml_backend_comm_p2p_prepare_t)
+                ggml_backend_reg_get_proc_address(reg0, "ggml_backend_comm_p2p_prepare");
+            comm_p2p_launch_rank = (ggml_backend_comm_p2p_launch_rank_t)
+                ggml_backend_reg_get_proc_address(reg0, "ggml_backend_comm_p2p_launch_rank");
+            comm_p2p_whole_graph_prepare = (ggml_backend_comm_p2p_whole_graph_prepare_t)
+                ggml_backend_reg_get_proc_address(reg0, "ggml_backend_comm_p2p_whole_graph_prepare");
+            comm_p2p_whole_graph_launch_rank = (ggml_backend_comm_p2p_whole_graph_launch_rank_t)
+                ggml_backend_reg_get_proc_address(reg0, "ggml_backend_comm_p2p_whole_graph_launch_rank");
         }
 
         if (n_devs > 1 && n_devs <= GGML_BACKEND_META_MAX_DEVICES) {
@@ -2233,9 +2319,16 @@ struct ggml_backend_meta_context {
                             return;
                         }
                         my_gen = cur;
-                        auto & bcj = backend_configs[j];
-                        worker_status[j] = ggml_backend_graph_compute_async(
-                            bcj.backend, bcj.cgraphs[worker_cur_subgraph].cgraph_main);
+                        if (worker_mode == 2) {
+                            worker_status[j] = comm_p2p_whole_graph_launch_rank(comm_ctx, (int) j)
+                                ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+                        } else if (worker_mode == 1) {
+                            worker_status[j] = run_rank_whole_graph_p2p(j, worker_n_subgraphs);
+                        } else {
+                            auto & bcj = backend_configs[j];
+                            worker_status[j] = ggml_backend_graph_compute_async(
+                                bcj.backend, bcj.cgraphs[worker_cur_subgraph].cgraph_main);
+                        }
                         worker_done_gen[j].store(my_gen, std::memory_order_release);
                     }
                 });
@@ -2669,6 +2762,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
 
         backend_ctx->uid         = cgraph->uid;
         backend_ctx->n_subgraphs = n_subgraphs;
+        backend_ctx->whole_graph_stable_runs = 0;
 
         if (max_tmp_size > backend_ctx->max_tmp_size) {
             for (size_t j = 0; j < n_backends; j++) {
@@ -2876,6 +2970,61 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         return GGML_STATUS_SUCCESS;
     };
 
+
+    if (!needs_rebuild) {
+        backend_ctx->whole_graph_stable_runs++;
+    }
+
+    // Whole-graph single-hipGraphLaunch path:
+    // - On token 0 (needs_rebuild): lookup-only by structural fingerprint (0 ms reuse across requests/reps!)
+    // - On token 1+ (!needs_rebuild && stable_runs >= 1): cache-hit or capture ALL subgraphs + device-counter P2P ARs
+    //   into ONE hipGraphExec_t per GPU and replay in parallel across all ranks!
+    if (cgraph->uid != 0 &&
+            n_backends > 1 && backend_ctx->n_subgraphs > 1 && !backend_ctx->workers.empty() &&
+            backend_ctx->comm_ctx && backend_ctx->comm_p2p_whole_graph_prepare && backend_ctx->comm_p2p_whole_graph_launch_rank) {
+        const size_t n_sub = backend_ctx->n_subgraphs;
+        backend_ctx->whole_graph_subgraphs.resize(n_backends * n_sub);
+        bool all_small = true;
+        for (size_t j = 0; j < n_backends; j++) {
+            auto & bcj = backend_ctx->backend_configs[j];
+            for (size_t i = 0; i < n_sub; i++) {
+                ggml_cgraph * cg = bcj.cgraphs[i].cgraph_main;
+                backend_ctx->whole_graph_subgraphs[j * n_sub + i] = cg;
+                if (i + 1 < n_sub && ggml_nelements(cg->nodes[cg->n_nodes - 1]) > 16384) {
+                    all_small = false;
+                }
+            }
+        }
+        const bool allow_capture = (!needs_rebuild && backend_ctx->whole_graph_stable_runs >= 1);
+        if (all_small && backend_ctx->comm_p2p_whole_graph_prepare(
+                backend_ctx->comm_ctx, cgraph->uid, backend_ctx->whole_graph_subgraphs.data(), n_sub, allow_capture)) {
+            return backend_ctx->dispatch_whole_graph_exec_parallel();
+        }
+    }
+
+    // Only use lock-free whole-graph P2P dispatch after >= 2 stable runs of the same graph UID
+    // (all HIP graphs captured/instantiated and all device memory pools warmed up — zero hipMalloc
+    // or hipGraphInstantiate during concurrent P2P AllReduce kernels).
+    if (!needs_rebuild && backend_ctx->whole_graph_stable_runs >= 2 &&
+            n_backends > 1 && backend_ctx->n_subgraphs > 1 && !backend_ctx->workers.empty() &&
+            backend_ctx->comm_ctx && backend_ctx->comm_p2p_prepare && backend_ctx->comm_p2p_launch_rank) {
+        const size_t n_ar = backend_ctx->n_subgraphs - 1;
+        backend_ctx->ar_tensors_flat.resize(n_ar * n_backends);
+        bool all_small = true;
+        for (size_t i = 0; i < n_ar; i++) {
+            for (size_t j = 0; j < n_backends; j++) {
+                ggml_cgraph * cgraph_ij = backend_ctx->backend_configs[j].cgraphs[i].cgraph_main;
+                ggml_tensor * node_ij = cgraph_ij->nodes[cgraph_ij->n_nodes - 1];
+                backend_ctx->ar_tensors_flat[i * n_backends + j] = node_ij;
+                if (ggml_nelements(node_ij) > 16384) {
+                    all_small = false;
+                }
+            }
+        }
+        if (all_small && backend_ctx->comm_p2p_prepare(backend_ctx->comm_ctx, backend_ctx->ar_tensors_flat.data(), n_ar)) {
+            return backend_ctx->dispatch_whole_graph_p2p(backend_ctx->n_subgraphs);
+        }
+    }
 
     for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
         const ggml_status status = backend_ctx->dispatch_subgraph_parallel(i);

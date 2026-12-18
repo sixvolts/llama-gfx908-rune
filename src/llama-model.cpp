@@ -808,9 +808,13 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 }
                 return {{h * d * (hparams.ssm_d_conv - 1), uint32_t(1 + r)}, {h * v_dim * (hparams.ssm_d_conv - 1), uint32_t(r)}};
             }
-            if (std::regex_match(tensor_name, pattern_spk_cache) || std::regex_match(tensor_name, pattern_spv_cache)) {
+            if (std::regex_match(tensor_name, pattern_spk_cache)) {
                 GGML_ASSERT(tensor->ne[axis] % (h * d) == 0);
                 return {{h * d, uint32_t(tensor->ne[axis] / (h * d))}};
+            }
+            if (std::regex_match(tensor_name, pattern_spv_cache)) {
+                GGML_ASSERT(tensor->ne[axis] % (h * v_dim) == 0);
+                return {{h * v_dim, uint32_t(tensor->ne[axis] / (h * v_dim))}};
             }
             if (std::regex_match(tensor_name, pattern_spgb_cache)) {
                 GGML_ASSERT(tensor->ne[axis] % h == 0);
@@ -987,10 +991,13 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 return {d * gh * (hparams.ssm_d_conv - 1), v_dim * gh * (hparams.ssm_d_conv - 1)};
             }
             if (std::regex_match(tensor_name, pattern_s_cache)) {
-                return {d * d * gh};
+                return {d * v_dim * gh};
             }
-            if (std::regex_match(tensor_name, pattern_spk_cache) || std::regex_match(tensor_name, pattern_spv_cache)) {
+            if (std::regex_match(tensor_name, pattern_spk_cache)) {
                 return {d * gh};
+            }
+            if (std::regex_match(tensor_name, pattern_spv_cache)) {
+                return {v_dim * gh};
             }
         } else if (is_nemochonk) {
             // MQA layers: K/V are mirrored, split Q heads and attn_output by whole Q heads

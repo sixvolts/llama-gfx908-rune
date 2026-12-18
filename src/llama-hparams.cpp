@@ -274,7 +274,7 @@ uint32_t llama_hparams::n_embd_s() const {
     }
 
     if (ssm_householder_count) {
-        return ssm_d_state * ssm_d_state * ssm_n_group;
+        return ssm_d_state * ssm_d_inner;
     }
 
     // corresponds to Mamba's ssm_states size

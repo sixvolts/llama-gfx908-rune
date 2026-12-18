@@ -362,3 +362,50 @@ void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         }
     }
 }
+
+// Fused 3-way contiguous dim-0 concat: dst = concat(concat(a, b, 0), c, 0) for 4-byte-aligned rows (e.g. F32).
+static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE) concat3_cont_dim0_u32(
+        const uint32_t * __restrict__ a,
+        const uint32_t * __restrict__ b,
+        const uint32_t * __restrict__ c,
+        uint32_t *       __restrict__ dst,
+        int64_t                       na,
+        int64_t                       nab,
+        int64_t                       nc,
+        int64_t                       ne0,
+        int64_t                       nrows) {
+    const int64_t total = ne0 * nrows;
+    for (int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += (int64_t) blockDim.x * gridDim.x) {
+        const int64_t row = idx / ne0;
+        const int64_t i0  = idx - row * ne0;
+        uint32_t v;
+        if (i0 < na) {
+            v = a[row * na + i0];
+        } else if (i0 < nab) {
+            v = b[row * (nab - na) + (i0 - na)];
+        } else {
+            v = c[row * nc + (i0 - nab)];
+        }
+        dst[idx] = v;
+    }
+}
+
+void ggml_cuda_op_concat3_dim0(ggml_backend_cuda_context & ctx, ggml_tensor * c1, ggml_tensor * c2) {
+    const ggml_tensor * a = c1->src[0];
+    const ggml_tensor * b = c1->src[1];
+    const ggml_tensor * c = c2->src[1];
+
+    const int64_t na    = ggml_row_size(a->type, a->ne[0]) / sizeof(uint32_t);
+    const int64_t nb    = ggml_row_size(b->type, b->ne[0]) / sizeof(uint32_t);
+    const int64_t nc    = ggml_row_size(c->type, c->ne[0]) / sizeof(uint32_t);
+    const int64_t ne0   = na + nb + nc;
+    const int64_t nrows = c2->ne[1] * c2->ne[2] * c2->ne[3];
+    const int64_t total = ne0 * nrows;
+
+    const int64_t blocks = (total + CUDA_CONCAT_BLOCK_SIZE - 1) / CUDA_CONCAT_BLOCK_SIZE;
+    const ggml_cuda_kernel_launch_params lp(dim3((unsigned int) std::min<int64_t>(blocks, 65535), 1, 1),
+                                            dim3(CUDA_CONCAT_BLOCK_SIZE, 1, 1), 0, ctx.stream());
+    ggml_cuda_kernel_launch(concat3_cont_dim0_u32, lp,
+        (const uint32_t *) a->data, (const uint32_t *) b->data, (const uint32_t *) c->data, (uint32_t *) c2->data,
+        na, na + nb, nc, ne0, nrows);
+}

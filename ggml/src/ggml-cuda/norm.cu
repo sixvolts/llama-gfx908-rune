@@ -5,6 +5,7 @@
 #include "common-math.cuh"
 #include "norm.cuh"
 #include "convert.cuh"
+#include "mmvq.cuh"
 #include <cstdint>
 
 template <int block_size, bool do_multiply = false, bool do_add = false>
@@ -1024,6 +1025,33 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
                 ctx.convert_scratch_set(scratch, nrows, GGML_TYPE_Q8_1);
                 return;
             }
+        }
+    } else if (scratch == nullptr && ctx.curr_stream_no == 0 && ne00 % QK8_1 == 0 &&
+            ne01*ne02*ne03 <= MMVQ_MAX_BATCH_SIZE &&
+            ggml_is_contiguous(mul_tensor) && ggml_are_same_shape(mul_tensor, rms_norm_src)) {
+        const int64_t ne00_padded = GGML_PAD(ne00, MATRIX_ROW_PADDING);
+        void * q8_slot = ggml_cuda_q8_1_cache_reserve(ctx.device, mul_tensor, ne00_padded);
+        if (q8_slot != nullptr) {
+            rms_norm_convert_dst<block_q8_1> convert;
+            convert.data           = (block_q8_1 *) q8_slot;
+            convert.stride_row     = ne00_padded / QK8_1;
+            convert.stride_channel = convert.stride_row * ne01;
+            convert.stride_sample  = convert.stride_channel * ne02;
+            bool written = false;
+            rms_norm_launch_typed(mul_tensor, [&](auto * dst_d) {
+                written = rms_norm_mul_f32_cuda(rms_norm_src, mul_src, nullptr, dst_d,
+                                      ne00, ne01, ne02, ne03,
+                                      /*s00*/ s01, s02, s03,
+                                      /*mul_s00*/ mul_s01, mul_s02, mul_s03,
+                                      mul_ncols, mul_nrows, mul_nchannels, mul_nsamples,
+                                      /*add_s00*/ 0, 0, 0,
+                                      0, 0, 0, 0,
+                                      eps, stream, convert);
+            });
+            if (written) {
+                return;
+            }
+            ggml_cuda_q8_1_cache_invalidate(ctx.device, mul_tensor->data, ggml_nbytes(mul_tensor));
         }
     }
 

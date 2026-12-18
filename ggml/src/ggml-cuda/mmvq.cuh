@@ -9,6 +9,12 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11);
 // based on the quantization type and GPU architecture (compute capability).
 int get_mmvq_mmid_max_batch(ggml_type type, int cc);
 
+void ggml_cuda_q8_1_cache_clear(int device);
+void ggml_cuda_q8_1_cache_invalidate(int device, const void * ptr, size_t nbytes);
+void ggml_cuda_q8_1_cache_begin_fuse(int device);
+void ggml_cuda_q8_1_cache_invalidate_post_fuse(int device, const void * ptr, size_t nbytes);
+void * ggml_cuda_q8_1_cache_reserve(int device, const ggml_tensor * dst, int64_t ne00_padded);
+
 void ggml_cuda_mul_mat_vec_q(ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
 

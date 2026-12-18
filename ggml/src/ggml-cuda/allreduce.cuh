@@ -32,3 +32,30 @@ bool ggml_cuda_ar_allreduce(
     ggml_backend_t        * backends,
     ggml_tensor           ** tensors);
 
+// Pre-assign P2P slots/tokens for an entire batch of AllReduces so per-rank
+// worker threads can enqueue all subgraphs + P2P AllReduces without host barriers.
+bool ggml_cuda_ar_p2p_prepare_batch(
+    ggml_cuda_ar_pipeline * pipeline,
+    ggml_tensor          ** tensors_flat,
+    size_t                  n_ar);
+
+// Enqueue the prepared P2P AllReduce `ar_idx` on `rank` only (thread-safe across ranks).
+bool ggml_cuda_ar_p2p_launch_rank(
+    ggml_cuda_ar_pipeline * pipeline,
+    ggml_backend_t          backend,
+    int                     rank,
+    size_t                  ar_idx,
+    ggml_tensor           * tensor);
+
+// Returns true if the pipeline is a direct P2P (xGMI/NVLink) pipeline.
+bool ggml_cuda_ar_is_p2p(const ggml_cuda_ar_pipeline * pipeline);
+
+// Enqueue a HIP/CUDA-graph-capturable small F32 P2P AllReduce node on `rank`
+// using dedicated graph staging/flag rings and a device-side monotonic token counter.
+bool ggml_cuda_ar_p2p_launch_graph_node(
+    ggml_cuda_ar_pipeline * pipeline,
+    ggml_backend_t          backend,
+    int                     rank,
+    size_t                  ar_idx,
+    ggml_tensor           * tensor);
+

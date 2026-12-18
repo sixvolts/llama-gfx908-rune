@@ -1662,6 +1662,134 @@ static void mul_mat_vec_q_switch_type(
     }
 }
 
+// Per-device persistent Q8_1 activation cache for MMVQ (HIP-graph safe: fixed device slot addresses).
+// Cleared at graph_compute start/end and invalidated whenever any node writes to overlapping memory.
+static constexpr int    Q8_1_CACHE_SLOTS      = 32;
+static constexpr size_t Q8_1_CACHE_SLOT_BYTES = 8 * 4096 / QK8_1 * sizeof(block_q8_1) + 4096; // 40960 B
+
+struct ggml_cuda_q8_1_cache_entry {
+    uintptr_t src_lo;
+    uintptr_t src_hi;
+    int64_t   ne10, ne11, ne12, ne13;
+    int64_t   s11, s12, s13;
+    ggml_type src_type;
+    char *    dst_ptr;
+    bool      valid;
+};
+
+struct ggml_cuda_q8_1_dev_cache {
+    char *                      buf = nullptr;
+    int                         n_used = 0;
+    int                         next_evict = 0;
+    int                         last_produced_slot = -1;
+    ggml_cuda_q8_1_cache_entry  entries[Q8_1_CACHE_SLOTS];
+};
+
+static ggml_cuda_q8_1_dev_cache g_q8_1_cache[GGML_CUDA_MAX_DEVICES];
+
+void ggml_cuda_q8_1_cache_clear(int device) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return;
+    }
+    auto & c = g_q8_1_cache[device];
+    if (c.buf == nullptr) {
+        ggml_cuda_set_device(device);
+        if (cudaMalloc(reinterpret_cast<void **>(&c.buf), (size_t) Q8_1_CACHE_SLOTS * Q8_1_CACHE_SLOT_BYTES) != cudaSuccess) {
+            (void) cudaGetLastError();
+            c.buf = nullptr;
+        }
+    }
+    c.n_used = 0;
+    c.next_evict = 0;
+    c.last_produced_slot = -1;
+}
+
+void ggml_cuda_q8_1_cache_invalidate(int device, const void * ptr, size_t nbytes) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || ptr == nullptr || nbytes == 0) {
+        return;
+    }
+    auto & c = g_q8_1_cache[device];
+    if (c.n_used == 0) {
+        return;
+    }
+    const uintptr_t lo = reinterpret_cast<uintptr_t>(ptr);
+    const uintptr_t hi = lo + nbytes;
+    for (int i = 0; i < c.n_used; ++i) {
+        if (c.entries[i].valid && c.entries[i].src_lo < hi && lo < c.entries[i].src_hi) {
+            c.entries[i].valid = false;
+        }
+    }
+}
+
+void ggml_cuda_q8_1_cache_begin_fuse(int device) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return;
+    }
+    g_q8_1_cache[device].last_produced_slot = -1;
+}
+
+void ggml_cuda_q8_1_cache_invalidate_post_fuse(int device, const void * ptr, size_t nbytes) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || ptr == nullptr || nbytes == 0) {
+        return;
+    }
+    auto & c = g_q8_1_cache[device];
+    if (c.n_used == 0) {
+        return;
+    }
+    const uintptr_t lo = reinterpret_cast<uintptr_t>(ptr);
+    const uintptr_t hi = lo + nbytes;
+    for (int i = 0; i < c.n_used; ++i) {
+        if (i == c.last_produced_slot) {
+            continue;
+        }
+        if (c.entries[i].valid && c.entries[i].src_lo < hi && lo < c.entries[i].src_hi) {
+            c.entries[i].valid = false;
+        }
+    }
+}
+
+void * ggml_cuda_q8_1_cache_reserve(int device, const ggml_tensor * dst, int64_t ne00_padded) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || dst == nullptr || dst->data == nullptr) {
+        return nullptr;
+    }
+    auto & c = g_q8_1_cache[device];
+    if (c.buf == nullptr) {
+        return nullptr;
+    }
+    const size_t q8_1_bytes = (size_t)(dst->ne[3] * dst->ne[2] * dst->ne[1] * ne00_padded) * sizeof(block_q8_1) / QK8_1;
+    if (q8_1_bytes == 0 || q8_1_bytes > Q8_1_CACHE_SLOT_BYTES) {
+        return nullptr;
+    }
+    ggml_cuda_q8_1_cache_invalidate(device, dst->data, ggml_nbytes(dst));
+
+    int slot_idx = -1;
+    for (int ci = 0; ci < c.n_used; ++ci) {
+        if (!c.entries[ci].valid) {
+            slot_idx = ci;
+            break;
+        }
+    }
+    if (slot_idx < 0 && c.n_used < Q8_1_CACHE_SLOTS) {
+        slot_idx = c.n_used++;
+    }
+    if (slot_idx < 0) {
+        slot_idx = c.next_evict;
+        c.next_evict = (c.next_evict + 1) % Q8_1_CACHE_SLOTS;
+    }
+
+    const size_t ts = ggml_type_size(dst->type);
+    const uintptr_t src_lo = reinterpret_cast<uintptr_t>(dst->data);
+    char * slot_ptr = c.buf + (size_t) slot_idx * Q8_1_CACHE_SLOT_BYTES;
+    c.entries[slot_idx] = {
+        src_lo, src_lo + ggml_nbytes(dst),
+        dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
+        (int64_t)(dst->nb[1] / ts), (int64_t)(dst->nb[2] / ts), (int64_t)(dst->nb[3] / ts),
+        dst->type, slot_ptr, true
+    };
+    c.last_produced_slot = slot_idx;
+    return slot_ptr;
+}
+
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
@@ -1765,12 +1893,55 @@ void ggml_cuda_mul_mat_vec_q(
     const void * src1_q8_1_d = ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1);
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
     if (src1_q8_1_d == nullptr) {
-        src1_q8_1.alloc(ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
+        const size_t q8_1_bytes = (size_t)(ne13*ne12 * ne11*ne10_padded) * sizeof(block_q8_1) / QK8_1;
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
-        src1_q8_1_d = src1_q8_1.get();
+        const int dev = ctx.device;
+        auto & qcache = g_q8_1_cache[dev];
+        if (ctx.curr_stream_no == 0 && qcache.buf != nullptr && q8_1_bytes <= Q8_1_CACHE_SLOT_BYTES) {
+            const uintptr_t src_lo = reinterpret_cast<uintptr_t>(src1->data);
+            for (int ci = 0; ci < qcache.n_used; ++ci) {
+                const auto & e = qcache.entries[ci];
+                if (e.valid && e.src_lo == src_lo && e.src_type == src1->type &&
+                        e.ne10 == ne10 && e.ne11 == ne11 && e.ne12 == ne12 && e.ne13 == ne13 &&
+                        e.s11 == s11 && e.s12 == s12 && e.s13 == s13) {
+                    src1_q8_1_d = e.dst_ptr;
+                    break;
+                }
+            }
+            if (src1_q8_1_d == nullptr) {
+                int slot_idx = -1;
+                for (int ci = 0; ci < qcache.n_used; ++ci) {
+                    if (!qcache.entries[ci].valid) {
+                        slot_idx = ci;
+                        break;
+                    }
+                }
+                if (slot_idx < 0 && qcache.n_used < Q8_1_CACHE_SLOTS) {
+                    slot_idx = qcache.n_used++;
+                }
+                if (slot_idx < 0) {
+                    slot_idx = qcache.next_evict;
+                    qcache.next_evict = (qcache.next_evict + 1) % Q8_1_CACHE_SLOTS;
+                }
+                if (slot_idx >= 0) {
+                    char * slot_ptr = qcache.buf + (size_t) slot_idx * Q8_1_CACHE_SLOT_BYTES;
+                    quantize_row_q8_1_cuda(src1->data, src1->type, slot_ptr, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+                    qcache.entries[slot_idx] = {
+                        src_lo, src_lo + ggml_nbytes(src1),
+                        ne10, ne11, ne12, ne13, s11, s12, s13,
+                        src1->type, slot_ptr, true
+                    };
+                    src1_q8_1_d = slot_ptr;
+                }
+            }
+        }
+        if (src1_q8_1_d == nullptr) {
+            src1_q8_1.alloc(q8_1_bytes);
+            quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+            src1_q8_1_d = src1_q8_1.get();
+        }
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
