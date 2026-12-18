@@ -208,6 +208,39 @@ static bool ggml_cuda_p2p_enabled() {
     return enabled;
 }
 
+static bool ggml_cuda_can_access_peer(const int dev, const int dev_other) {
+    if (dev == dev_other) {
+        return true;
+    }
+    static std::mutex mtx;
+    static int cache[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_DEVICES] = {}; // 0 unknown, 1 yes, 2 no
+    std::lock_guard<std::mutex> lock(mtx);
+    int & c = cache[dev][dev_other];
+    if (c == 0) {
+        int can = 0;
+        if (cudaDeviceCanAccessPeer(&can, dev, dev_other) != cudaSuccess) {
+            (void) cudaGetLastError();
+            can = 0;
+        }
+#if defined(GGML_USE_HIP)
+        if (can) {
+            uint32_t link_type = 0;
+            uint32_t hops      = 0;
+            if (hipExtGetLinkTypeAndHopCount(dev, dev_other, &link_type, &hops) != hipSuccess) {
+                (void) hipGetLastError();
+                link_type = 0;
+            }
+            // Only direct 1-hop XGMI links support safe peer copies on ROCm; cross-hive PCIe pairs must stage through host.
+            if (link_type != 4 /* HSA_AMD_LINK_INFO_TYPE_XGMI */ || hops != 1) {
+                can = 0;
+            }
+        }
+#endif // defined(GGML_USE_HIP)
+        c = can ? 1 : 2;
+    }
+    return c == 1;
+}
+
 bool ggml_cuda_pool_debug_enabled() {
     static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_POOL_DEBUG");
     return enabled;
@@ -531,9 +564,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
                 if (id == id_other) {
                     continue;
                 }
-                int can_access_peer;
-                CUDA_CHECK(cudaDeviceCanAccessPeer(&can_access_peer, id, id_other));
-                if (can_access_peer) {
+                if (ggml_cuda_can_access_peer(id, id_other)) {
                     CUDA_CHECK(cudaDeviceEnablePeerAccess(id_other, 0));
                 }
             }
@@ -1308,6 +1339,9 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
 #ifdef GGML_CUDA_NO_PEER_COPY
             return false;
 #else
+            if (!ggml_cuda_can_access_peer(src_physical, dst_physical)) {
+                return false;
+            }
             CUDA_CHECK(cudaMemcpyPeerAsync(dst->data, dst_physical, src->data, src_physical, ggml_nbytes(src), cudaStreamPerThread));
 #endif
         }
@@ -2501,27 +2535,37 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     }
 
     if (backend_src != backend_dst) {
-        // the copy runs on the src stream, so it must wait for the work queued on the dst stream that still reads dst
-        if (!cuda_ctx_dst->copy_event) {
-            ggml_cuda_set_device(cuda_ctx_dst->device);
-            CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx_dst->copy_event, cudaEventDisableTiming));
-        }
-        CUDA_CHECK(cudaEventRecord(cuda_ctx_dst->copy_event, cuda_ctx_dst->stream()));
-        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx_src->stream(), cuda_ctx_dst->copy_event, 0));
-
-        // copy on src stream
         // compare the backing physical devices: distinct virtual devices may share one physical GPU,
         // in which case a same-device copy (not a peer copy) is required
         const int src_physical = ggml_cuda_get_physical_device(cuda_ctx_src->device);
         const int dst_physical = ggml_cuda_get_physical_device(cuda_ctx_dst->device);
+#ifdef GGML_CUDA_NO_PEER_COPY
+        if (src_physical != dst_physical) {
+            return false;
+        }
+#else
+        if (src_physical != dst_physical && !ggml_cuda_can_access_peer(src_physical, dst_physical)) {
+            return false;
+        }
+#endif // GGML_CUDA_NO_PEER_COPY
+
+        // the copy runs on the src stream, so it must wait for the work queued on the dst stream that still reads dst
+        ggml_cuda_set_device(cuda_ctx_dst->device);
+        if (!cuda_ctx_dst->copy_event) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx_dst->copy_event, cudaEventDisableTiming));
+        }
+        CUDA_CHECK(cudaEventRecord(cuda_ctx_dst->copy_event, cuda_ctx_dst->stream()));
+
+        ggml_cuda_set_device(cuda_ctx_src->device);
+        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx_src->stream(), cuda_ctx_dst->copy_event, 0));
+
+        // copy on src stream
         if (src_physical == dst_physical) {
             CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, cuda_ctx_src->stream()));
         } else {
-#ifdef GGML_CUDA_NO_PEER_COPY
-            return false;
-#else
+#ifndef GGML_CUDA_NO_PEER_COPY
             CUDA_CHECK(cudaMemcpyPeerAsync(dst->data, dst_physical, src->data, src_physical, ggml_nbytes(dst), cuda_ctx_src->stream()));
-#endif // GGML_CUDA_NO_PEER_COPY
+#endif // !GGML_CUDA_NO_PEER_COPY
         }
 
         // record event on src stream after the copy
@@ -4344,9 +4388,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             }
         }
         case GGML_OP_SSM_CONV: {
-            // assumes d_inner % threads == 0
             return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_BF16) && op->type == op->src[0]->type &&
-                op->src[1]->type == GGML_TYPE_F32 && op->src[0]->ne[1] % 128 == 0;
+                op->src[1]->type == GGML_TYPE_F32;
         }
         case GGML_OP_CONT:
             return true;
