@@ -3221,6 +3221,9 @@ common_params common_base_params_to_speculative(const common_params & params) {
     result.pooling_type = LLAMA_POOLING_TYPE_UNSPECIFIED;
 
     if (has_draft) {
+        if (std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end()) {
+            result.load_mtp = true;
+        }
         // default to global devices value
         if (!params_spec.devices.empty()) {
             result.devices           = params_spec.devices;
