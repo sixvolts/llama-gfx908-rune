@@ -215,15 +215,13 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
     auto * x = build_inp_embd(model.tok_embd);
 
     const int64_t n_stream = hparams.dsv4_hc_mult;
-    auto * streams = ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, x, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1);
+    auto * streams = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, x, n_embd, 1, n_tokens), n_embd, n_stream, n_tokens, 1);
     auto read = [&](ggml_tensor * weights, ggml_tensor * norm, int il) {
-        auto * sum = build_lora_mm(weights, streams);
-        return build_norm(ggml_reshape_2d(ctx0, sum, n_embd, n_tokens), norm, nullptr, LLM_NORM_RMS, il);
+        auto * sum = ggml_dsv4_hc_pre(ctx0, streams, weights);
+        return build_norm(sum, norm, nullptr, LLM_NORM_RMS, il);
     };
     auto write = [&](ggml_tensor * mix, ggml_tensor * weights, ggml_tensor * update) {
-        auto * w = ggml_reshape_2d(ctx0, weights, 1, n_stream);
-        auto * u = ggml_reshape_2d(ctx0, update, 1, n_embd*n_tokens);
-        streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
+        streams = ggml_dsv4_hc_post(ctx0, update, streams, weights, ggml_transpose(ctx0, mix));
     };
 
     for (int il = 0; il < n_layer; ++il) {

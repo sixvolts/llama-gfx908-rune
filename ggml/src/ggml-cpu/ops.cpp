@@ -11751,12 +11751,13 @@ static void ggml_compute_forward_dsv4_hc_pre_t(
         GGML_ASSERT(weights->ne[2] == n_tokens);
     } else {
         GGML_ASSERT(weights->ne[0] == hc);
-        GGML_ASSERT(weights->ne[1] == n_tokens);
+        GGML_ASSERT(weights->ne[1] == n_tokens || weights->ne[1] == 1);
     }
 
     GGML_TENSOR_LOCALS(size_t, nbx, x,       nb);
     GGML_TENSOR_LOCALS(size_t, nbw, weights, nb);
     GGML_TENSOR_LOCALS(size_t, nbd, dst,     nb);
+    const size_t sw1 = (!gated && weights->ne[1] == 1) ? 0 : nbw1;
 
     const int ith = params->ith;
     const int nth = params->nth;
@@ -11778,7 +11779,7 @@ static void ggml_compute_forward_dsv4_hc_pre_t(
                 const float gv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) weights->data + i0*nbw0 + ih*nbw1 + it*nbw2));
                 wv = 1.0f / (1.0f + expf(-gv));
             } else {
-                wv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) weights->data + ih*nbw0 + it*nbw1));
+                wv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) weights->data + ih*nbw0 + it*sw1));
             }
             sum += xv * wv;
         }
@@ -11833,7 +11834,7 @@ static void ggml_compute_forward_dsv4_hc_post_t(
     GGML_ASSERT(residual->ne[0] == n_embd);
     GGML_ASSERT(residual->ne[2] == n_tokens);
     GGML_ASSERT(post->ne[0] == hc);
-    GGML_ASSERT(post->ne[1] == n_tokens);
+    GGML_ASSERT(post->ne[1] == n_tokens || post->ne[1] == 1);
 
     // comb == NULL: identity mixing, each stream keeps its own residual
     size_t nbc0 = 0;
@@ -11843,16 +11844,17 @@ static void ggml_compute_forward_dsv4_hc_post_t(
         GGML_ASSERT(comb->type == dst->type);
         GGML_ASSERT(comb->ne[0] == hc);
         GGML_ASSERT(comb->ne[1] == hc);
-        GGML_ASSERT(comb->ne[2] == n_tokens);
+        GGML_ASSERT(comb->ne[2] == n_tokens || comb->ne[2] == 1);
         nbc0 = comb->nb[0];
         nbc1 = comb->nb[1];
-        nbc2 = comb->nb[2];
+        nbc2 = comb->ne[2] == 1 ? 0 : comb->nb[2];
     }
 
     GGML_TENSOR_LOCALS(size_t, nbx, x,        nb);
     GGML_TENSOR_LOCALS(size_t, nbr, residual, nb);
     GGML_TENSOR_LOCALS(size_t, nbp, post,     nb);
     GGML_TENSOR_LOCALS(size_t, nbd, dst,      nb);
+    const size_t sp1 = post->ne[1] == 1 ? 0 : nbp1;
 
     const int ith = params->ith;
     const int nth = params->nth;
@@ -11868,7 +11870,7 @@ static void ggml_compute_forward_dsv4_hc_post_t(
         const int64_t it     = ir / (n_embd * hc);
 
         const float xv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) x->data    + i0*nbx0 + it*nbx1));
-        const float pv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) post->data + idst*nbp0 + it*nbp1));
+        const float pv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) post->data + idst*nbp0 + it*sp1));
 
         float sum = xv * pv;
         if (comb) {
