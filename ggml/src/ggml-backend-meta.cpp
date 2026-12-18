@@ -674,6 +674,26 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         //return {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
     };
 
+    auto dim_divisible = [&](const ggml_backend_meta_split_state & s0, int dim) -> bool {
+        if (s0.axis < 0 || s0.axis >= GGML_MAX_DIMS) {
+            return false;
+        }
+        const int64_t src_ne = tensor->src[0]->ne[s0.axis];
+        if (src_ne == 0 || tensor->ne[dim] <= 1) {
+            return false;
+        }
+        for (size_t j = 0; j < n_bufs; j++) {
+            int64_t sum = 0;
+            for (size_t s = 0; s < s0.n_segments; s++) {
+                sum += s0.ne[s*n_bufs + j] * s0.nr[s];
+            }
+            if ((sum * tensor->ne[dim]) % src_ne != 0) {
+                return false;
+            }
+        }
+        return true;
+    };
+
     auto handle_reshape = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
         switch (src_ss[0].axis) {
             case GGML_BACKEND_SPLIT_AXIS_0:
@@ -687,7 +707,16 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 if (src_ss[0].n_segments == 1) {
                     base_ne_in /= src_ss[0].nr[0];
                     if (src_ss[0].axis == ggml_n_dims(tensor->src[0]) - 1 && src_ss[0].nr[0] == 1) {
-                        return {ggml_backend_meta_split_axis(ggml_n_dims(tensor) - 1), {0}, {1}, 1};
+                        const int out_dim = ggml_n_dims(tensor) - 1;
+                        if (dim_divisible(src_ss[0], out_dim)) {
+                            return {ggml_backend_meta_split_axis(out_dim), {0}, {1}, 1};
+                        }
+                        for (int d = out_dim - 1; d >= 0; d--) {
+                            if (dim_divisible(src_ss[0], d)) {
+                                return {ggml_backend_meta_split_axis(d), {0}, {1}, 1};
+                            }
+                        }
+                        return {ggml_backend_meta_split_axis(out_dim), {0}, {1}, 1};
                     }
                     if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_0 && tensor->ne[0] == tensor->src[0]->ne[0] &&
                             tensor->ne[1] == 1 && src_ss[0].nr[0] == 1) {
@@ -707,7 +736,15 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 for (int dim = 0; dim < GGML_MAX_DIMS; dim++) {
                     base_ne_out *= tensor->ne[dim];
                     if (base_ne_out % base_ne_in == 0) {
-                        return {ggml_backend_meta_split_axis(dim), {0}, {uint32_t(base_ne_out/base_ne_in)}, 1};
+                        const uint32_t nr = uint32_t(base_ne_out/base_ne_in);
+                        if (nr == 1 && !dim_divisible(src_ss[0], dim)) {
+                            for (int d = dim - 1; d >= 0; d--) {
+                                if (dim_divisible(src_ss[0], d)) {
+                                    return {ggml_backend_meta_split_axis(d), {0}, {1}, 1};
+                                }
+                            }
+                        }
+                        return {ggml_backend_meta_split_axis(dim), {0}, {nr}, 1};
                     }
                     if (base_ne_out > base_ne_in) {
                         GGML_ASSERT(src_ss[0].n_segments == 1);
@@ -753,15 +790,24 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 return src_ss[0];
             }
         }
+        if (!ggml_is_permuted(tensor) && !ggml_is_permuted(tensor->src[0]) && axis >= 0 && axis < GGML_MAX_DIMS-1) {
+            for (int dim = 0; dim < GGML_MAX_DIMS-1; dim++) {
+                if (tensor->nb[dim+1] == tensor->src[0]->nb[axis+1]) {
+                    if (!dim_divisible(src_ss[0], dim)) {
+                        for (int d = dim - 1; d >= 0; d--) {
+                            if (dim_divisible(src_ss[0], d)) {
+                                return {ggml_backend_meta_split_axis(d), {0}, {1}, 1};
+                            }
+                        }
+                    }
+                    return {ggml_backend_meta_split_axis(dim), {0}, {1}, 1};
+                }
+            }
+        }
         if (ggml_is_contiguous(tensor) && ggml_is_contiguous(tensor->src[0])) {
             return handle_reshape(src_ss);
         }
         if (!ggml_is_permuted(tensor) && !ggml_is_permuted(tensor->src[0]) && axis >= 0 && axis < GGML_MAX_DIMS-1) {
-            for (int dim = 0; dim < GGML_MAX_DIMS-1; dim++) {
-                if (tensor->nb[dim+1] == tensor->src[0]->nb[axis+1]) {
-                    return {ggml_backend_meta_split_axis(dim), {0}, {1}, 1};
-                }
-            }
             GGML_ABORT("fatal error");
         }
         // permuted view: split the view dim that spans the src split axis, other dims must be inside one element of it or outside the span

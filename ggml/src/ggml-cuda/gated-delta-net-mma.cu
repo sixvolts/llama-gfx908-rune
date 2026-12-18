@@ -132,6 +132,9 @@ __device__ __forceinline__ void product(acc & c, const matrix<AR, AC> & a, const
         mma(c, ah, bl);
         mma(c, ah, bh);
     }
+#if defined(CDNA1)
+    asm volatile("" : "+v"(c.x[0]), "+v"(c.x[1]), "+v"(c.x[2]), "+v"(c.x[3]));
+#endif
 }
 
 template <int R, int C> __device__ __forceinline__ void store(matrix<R, C> & m, const acc & x, int r, int c) {
@@ -447,11 +450,18 @@ enum class gdn_path {
 template <typename T>
 static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args<T> & a) {
     GGML_ASSERT(device >= 0 && device < GGML_CUDA_MAX_DEVICES);
-    if (!a.eligible || a.H_k != 16 || (a.H != 16 && a.H != 32 && a.H != 48 && a.H != 64) || a.n_tokens < 64 ||
+    const auto & info = ggml_cuda_info().devices[device];
+#ifdef GGML_USE_HIP
+    const bool heads_ok = GGML_CUDA_CC_IS_CDNA(info.cc)
+        ? (a.H_k > 0 && a.H > 0 && a.H % a.H_k == 0)
+        : (a.H_k == 16 && (a.H == 16 || a.H == 32 || a.H == 48 || a.H == 64));
+#else
+    const bool heads_ok = a.H_k == 16 && (a.H == 16 || a.H == 32 || a.H == 48 || a.H == 64);
+#endif
+    if (!a.eligible || !heads_ok || a.n_tokens < 64 ||
         a.n_tokens > INT64_MAX - 32 || a.rq3 <= 0 || a.n_seqs <= 0 || a.n_seqs > INT_MAX / (a.H * 4)) {
         return gdn_path::ar;
     }
-    const auto & info = ggml_cuda_info().devices[device];
 #ifdef GGML_USE_HIP
     if (GGML_CUDA_CC_IS_RDNA3_5(info.cc)) {
         if (a.n_tokens < 2048) {
@@ -464,6 +474,9 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args<T> 
             return gdn_path::ar;
         }
         const int64_t blocks            = a.H * a.n_seqs * 2;
+        if (blocks < 32) {
+            return gdn_path::ar;
+        }
         const int64_t blocks_nwaves     = (blocks + info.nsm - 1) / info.nsm;
         const int64_t blocks_efficiency = 100 * blocks / (info.nsm * blocks_nwaves);
         if (blocks_nwaves > 1 && blocks_efficiency < 60) {
