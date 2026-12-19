@@ -2253,6 +2253,9 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     const int split_backend_id = split->backend_id;
     ggml_backend_t split_backend = sched->backends[split_backend_id];
     struct ggml_tensor * input = split->inputs[input_id].tensor;
+    if (ggml_nbytes(input) == 0) {
+        return false;
+    }
     ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
     struct ggml_tensor * input_cpy = ggml_backend_sched_split_input_copy(sched, split, input_id);
 
@@ -2278,6 +2281,14 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     if (input->flags & GGML_TENSOR_FLAG_INPUT) {
         // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+            if (ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
+                    input_buf != NULL && ggml_backend_buffer_is_host(input_buf) &&
+                    split_backend->iface.cpy_tensor_async != NULL) {
+                ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
+                if (split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
+                    return false;
+                }
+            }
             ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
         } else {
             ggml_backend_synchronize(split_backend);
@@ -2556,7 +2567,13 @@ ggml_backend_sched_t ggml_backend_sched_new(
     sched->debug_realloc = GGML_SCHED_DEBUG_REALLOC ? atoi(GGML_SCHED_DEBUG_REALLOC) : sched->debug_realloc;
 
     sched->n_backends = n_backends;
-    sched->n_copies = parallel ? GGML_SCHED_MAX_COPIES : 1;
+    if (parallel) {
+        const char * env_copies = getenv("GGML_SCHED_COPIES");
+        int n_copies = env_copies ? atoi(env_copies) : GGML_SCHED_MAX_COPIES;
+        sched->n_copies = std::max(1, std::min(GGML_SCHED_MAX_COPIES, n_copies));
+    } else {
+        sched->n_copies = 1;
+    }
 
     ggml_backend_sched_set_graph_size(sched, graph_size);
 

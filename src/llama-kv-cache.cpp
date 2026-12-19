@@ -3139,6 +3139,13 @@ llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : sta
 llama_kv_cache_context::llama_kv_cache_context(
         llama_kv_cache * kv) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
     n_kv = kv->get_size();
+    static const int32_t kv_reserve_max = [] {
+        const char * e = getenv("LLAMA_KV_RESERVE_MAX");
+        return e ? std::max(0, atoi(e)) : 0;
+    }();
+    if (kv_reserve_max > 0 && n_kv > kv_reserve_max) {
+        n_kv = kv_reserve_max;
+    }
 
     // worst case for graph reservation, only a unified cache splits into per-sequence lists
     n_kv_rows = kv->get_n_stream() == 1 ? n_kv : 0;
@@ -3197,6 +3204,16 @@ bool llama_kv_cache_context::apply() {
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
+    static const uint32_t kv_pad_prefill = [] {
+        const char * e = getenv("LLAMA_KV_PAD_PREFILL");
+        return e ? (uint32_t) std::max(0, atoi(e)) : 0u;
+    }();
+    if (kv_pad_prefill > 0 && ubatches[i_cur].n_tokens > 32) {
+        n_kv = std::min(kv->get_size(), std::max(kv_pad_prefill, (uint32_t) GGML_PAD((uint32_t) n_kv, kv_pad_prefill)));
+        if (n_kv_rows > 0) {
+            n_kv_rows = std::min((uint32_t) n_kv, std::max(kv_pad_prefill, (uint32_t) GGML_PAD((uint32_t) n_kv_rows, kv_pad_prefill)));
+        }
+    }
 
     return true;
 }

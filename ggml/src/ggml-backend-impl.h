@@ -111,8 +111,10 @@ extern "C" {
     GGML_API bool ggml_backend_buffer_is_meta(ggml_backend_buffer_t buf);
     GGML_API bool ggml_backend_buft_is_meta  (ggml_backend_buffer_type_t buft);
 
-    GGML_API size_t         ggml_backend_meta_n_backends    (ggml_backend_t meta_backend);
-    GGML_API ggml_backend_t ggml_backend_meta_simple_backend(ggml_backend_t meta_backend, size_t index);
+    GGML_API size_t               ggml_backend_meta_n_backends        (ggml_backend_t meta_backend);
+    GGML_API ggml_backend_t       ggml_backend_meta_simple_backend    (ggml_backend_t meta_backend, size_t index);
+    GGML_API struct ggml_tensor * ggml_backend_meta_simple_tensor     (const struct ggml_tensor * tensor, size_t index);
+    GGML_API bool                 ggml_backend_meta_is_tensor_mirrored(const struct ggml_tensor * tensor);
 
     //
     // Backend (stream)

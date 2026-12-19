@@ -2508,11 +2508,158 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 }
 
+struct ggml_cuda_stage_slot {
+    void *      buf      = nullptr;
+    size_t      size     = 0;
+    cudaEvent_t d2h_done = nullptr;
+    cudaEvent_t h2d_done = nullptr;
+    bool        used     = false;
+};
+
+struct ggml_cuda_stage_ring {
+    static constexpr int    N_SMALL      = 24;
+    static constexpr int    N_LARGE      = 6;
+    static constexpr size_t SMALL_THRESH = 256 << 10; // 256 KiB
+    std::mutex           mtx;
+    ggml_cuda_stage_slot small_slots[N_SMALL];
+    ggml_cuda_stage_slot large_slots[N_LARGE];
+    int next_small = 0;
+    int next_large = 0;
+};
+
+static bool ggml_cuda_cpy_host_staged(
+        ggml_backend_cuda_context * ctx_src, ggml_backend_cuda_context * ctx_dst,
+        void * dst, const void * src, const size_t nbytes) {
+    if (nbytes == 0) {
+        return true;
+    }
+    static ggml_cuda_stage_ring rings[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_DEVICES];
+    ggml_cuda_stage_ring & r = rings[ctx_src->device][ctx_dst->device];
+    std::lock_guard<std::mutex> lock(r.mtx);
+    const bool is_small = (nbytes <= ggml_cuda_stage_ring::SMALL_THRESH);
+    ggml_cuda_stage_slot & s = is_small
+        ? r.small_slots[r.next_small++ % ggml_cuda_stage_ring::N_SMALL]
+        : r.large_slots[r.next_large++ % ggml_cuda_stage_ring::N_LARGE];
+
+    if (s.used) {
+        CUDA_CHECK(cudaEventSynchronize(s.h2d_done));
+    }
+    if (s.d2h_done == nullptr) {
+        ggml_cuda_set_device(ctx_src->device);
+        CUDA_CHECK(cudaEventCreateWithFlags(&s.d2h_done, cudaEventDisableTiming));
+    }
+    if (s.h2d_done == nullptr) {
+        ggml_cuda_set_device(ctx_dst->device);
+        CUDA_CHECK(cudaEventCreateWithFlags(&s.h2d_done, cudaEventDisableTiming));
+    }
+    if (s.size < nbytes) {
+        static const size_t min_large_bytes = [] {
+            const char * e = getenv("GGML_CUDA_STAGE_RING_MIN_MB");
+            return e ? (size_t) std::max(1, atoi(e)) << 20 : (size_t) 64 << 20;
+        }();
+        const size_t min_cap = is_small ? ggml_cuda_stage_ring::SMALL_THRESH : min_large_bytes;
+        const size_t new_cap = std::max(min_cap, std::max(nbytes, s.size + s.size / 2));
+        if (s.buf != nullptr) {
+            CUDA_CHECK(cudaFreeHost(s.buf));
+            s.buf  = nullptr;
+            s.size = 0;
+        }
+        ggml_cuda_set_device(ctx_src->device);
+        CUDA_CHECK(cudaMallocHost(&s.buf, new_cap));
+        s.size = new_cap;
+    }
+
+    ggml_cuda_set_device(ctx_src->device);
+    CUDA_CHECK(cudaMemcpyAsync(s.buf, src, nbytes, cudaMemcpyDeviceToHost, ctx_src->stream()));
+    CUDA_CHECK(cudaEventRecord(s.d2h_done, ctx_src->stream()));
+
+    ggml_cuda_set_device(ctx_dst->device);
+    CUDA_CHECK(cudaStreamWaitEvent(ctx_dst->stream(), s.d2h_done, 0));
+    CUDA_CHECK(cudaMemcpyAsync(dst, s.buf, nbytes, cudaMemcpyHostToDevice, ctx_dst->stream()));
+    CUDA_CHECK(cudaEventRecord(s.h2d_done, ctx_dst->stream()));
+    s.used = true;
+    return true;
+}
+
+static bool ggml_cuda_host_to_dev_staged(
+        ggml_backend_cuda_context * ctx_dst,
+        void * dst, const void * src, const size_t nbytes) {
+    if (nbytes == 0) {
+        return true;
+    }
+    static ggml_cuda_stage_ring rings[GGML_CUDA_MAX_DEVICES];
+    ggml_cuda_stage_ring & r = rings[ctx_dst->device];
+    std::lock_guard<std::mutex> lock(r.mtx);
+    const bool is_small = (nbytes <= ggml_cuda_stage_ring::SMALL_THRESH);
+    ggml_cuda_stage_slot & s = is_small
+        ? r.small_slots[r.next_small++ % ggml_cuda_stage_ring::N_SMALL]
+        : r.large_slots[r.next_large++ % ggml_cuda_stage_ring::N_LARGE];
+
+    if (s.used) {
+        CUDA_CHECK(cudaEventSynchronize(s.h2d_done));
+    }
+    if (s.h2d_done == nullptr) {
+        ggml_cuda_set_device(ctx_dst->device);
+        CUDA_CHECK(cudaEventCreateWithFlags(&s.h2d_done, cudaEventDisableTiming));
+    }
+    if (s.size < nbytes) {
+        static const size_t min_large_bytes = [] {
+            const char * e = getenv("GGML_CUDA_STAGE_RING_MIN_MB");
+            return e ? (size_t) std::max(1, atoi(e)) << 20 : (size_t) 64 << 20;
+        }();
+        const size_t min_cap = is_small ? ggml_cuda_stage_ring::SMALL_THRESH : min_large_bytes;
+        const size_t new_cap = std::max(min_cap, std::max(nbytes, s.size + s.size / 2));
+        if (s.buf != nullptr) {
+            CUDA_CHECK(cudaFreeHost(s.buf));
+            s.buf  = nullptr;
+            s.size = 0;
+        }
+        ggml_cuda_set_device(ctx_dst->device);
+        CUDA_CHECK(cudaMallocHost(&s.buf, new_cap));
+        s.size = new_cap;
+    }
+
+    memcpy(s.buf, src, nbytes);
+    ggml_cuda_set_device(ctx_dst->device);
+    CUDA_CHECK(cudaMemcpyAsync(dst, s.buf, nbytes, cudaMemcpyHostToDevice, ctx_dst->stream()));
+    CUDA_CHECK(cudaEventRecord(s.h2d_done, ctx_dst->stream()));
+    s.used = true;
+    return true;
+}
+
 static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
+    if (!ggml_backend_is_cuda(backend_dst)) {
+        return false;
+    }
+    if (ggml_backend_dev_type(ggml_backend_get_device(backend_src)) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        ggml_backend_buffer_t buf_src = src->view_src ? src->view_src->buffer : src->buffer;
+        ggml_backend_buffer_t buf_dst = dst->view_src ? dst->view_src->buffer : dst->buffer;
+        if (buf_src == nullptr || buf_dst == nullptr || !ggml_backend_buffer_is_host(buf_src) ||
+                !ggml_backend_buft_is_cuda(buf_dst->buft) || !ggml_is_contiguous(src) || !ggml_is_contiguous(dst) ||
+                src->data == nullptr || dst->data == nullptr || ggml_nbytes(src) != ggml_nbytes(dst)) {
+            return false;
+        }
+        ggml_backend_synchronize(backend_src);
+        ggml_backend_cuda_context * ctx_dst = (ggml_backend_cuda_context *) backend_dst->context;
+        return ggml_cuda_host_to_dev_staged(ctx_dst, dst->data, src->data, ggml_nbytes(dst));
+    }
+    if (ggml_backend_is_meta(backend_src)) {
+        if (!ggml_is_contiguous(src) || !ggml_is_contiguous(dst) || !ggml_backend_meta_is_tensor_mirrored(src)) {
+            return false;
+        }
+        ggml_backend_t      simple_be = ggml_backend_meta_simple_backend(backend_src, 0);
+        const ggml_tensor * simple_t  = ggml_backend_meta_simple_tensor(src, 0);
+        if (simple_be == nullptr || simple_t == nullptr) {
+            return false;
+        }
+        backend_src = simple_be;
+        src         = simple_t;
+    }
+
     ggml_backend_buffer_t buf_src = src->view_src ? src->view_src->buffer : src->buffer;
     ggml_backend_buffer_t buf_dst = dst->view_src ? dst->view_src->buffer : dst->buffer;
 
-    if (!ggml_backend_is_cuda(backend_src) || !ggml_backend_is_cuda(backend_dst)) {
+    if (!ggml_backend_is_cuda(backend_src)) {
         return false;
     }
 
@@ -2539,15 +2686,16 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
         // in which case a same-device copy (not a peer copy) is required
         const int src_physical = ggml_cuda_get_physical_device(cuda_ctx_src->device);
         const int dst_physical = ggml_cuda_get_physical_device(cuda_ctx_dst->device);
+        bool use_host_staged = false;
 #ifdef GGML_CUDA_NO_PEER_COPY
-        if (src_physical != dst_physical) {
-            return false;
-        }
+        use_host_staged = (src_physical != dst_physical);
 #else
-        if (src_physical != dst_physical && !ggml_cuda_can_access_peer(src_physical, dst_physical)) {
-            return false;
-        }
+        use_host_staged = (src_physical != dst_physical && !ggml_cuda_can_access_peer(src_physical, dst_physical));
 #endif // GGML_CUDA_NO_PEER_COPY
+        if (use_host_staged) {
+            // H2D runs on dst stream (in stream order after prior dst work), so no extra dst->src event is needed.
+            return ggml_cuda_cpy_host_staged(cuda_ctx_src, cuda_ctx_dst, dst->data, src->data, ggml_nbytes(dst));
+        }
 
         // the copy runs on the src stream, so it must wait for the work queued on the dst stream that still reads dst
         ggml_cuda_set_device(cuda_ctx_dst->device);
@@ -2606,12 +2754,29 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
     bool use_cuda_graph = true;
     // Loop over nodes in GGML graph to obtain info needed for CUDA graph
 
+#ifdef GGML_USE_HIP
+    static const int64_t max_graph_tokens = [] {
+        const char * e = getenv("GGML_CUDA_GRAPH_MAX_TOKENS");
+        return e ? (int64_t) std::max(0, atoi(e)) : (int64_t) 64;
+    }();
+#endif
+
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
 
         if (ggml_cuda_is_view_or_noop(node)) {
             continue;
         }
+
+#ifdef GGML_USE_HIP
+        if (max_graph_tokens > 0) {
+            if ((node->op == GGML_OP_MUL_MAT_ID && node->ne[2] > max_graph_tokens) ||
+                (node->op == GGML_OP_ROPE && node->src[1] != nullptr && node->src[1]->ne[0] > max_graph_tokens)) {
+                use_cuda_graph = false;
+                break;
+            }
+        }
+#endif
 
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
         if (node->op == GGML_OP_MUL_MAT_ID) {
@@ -2769,22 +2934,33 @@ static int ggml_cuda_graph_chunk_size() {
     return chunk_size;
 }
 
+#ifdef GGML_USE_HIP
+// ROCm hipGraphInstantiate / hipGraphExecUpdate / hipGraphExecDestroy are not thread-safe across
+// concurrent multi-GPU worker threads (e.g. Meta TP worker threads + deferred MTP worker).
+static std::mutex ggml_hip_graph_compile_mtx;
+#endif
+
 // end the capture of chunk `idx`, update or create its executable and launch it
 static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx) {
-    cudaGraph_t cuda_graph = nullptr;
-    CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cuda_graph));
+    {
+#ifdef GGML_USE_HIP
+        std::lock_guard<std::mutex> hip_graph_lock(ggml_hip_graph_compile_mtx);
+#endif
+        cudaGraph_t cuda_graph = nullptr;
+        CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cuda_graph));
 
-    if (idx < graph->instances.size()) {
-        ggml_cuda_graph_update_executable(graph->instances[idx], cuda_graph, cuda_ctx->device);
-    } else {
-        GGML_ASSERT(idx == graph->instances.size());
-        graph->instances.emplace_back();
-        CUDA_CHECK(cudaGraphInstantiate(&graph->instances[idx].handle, cuda_graph, nullptr, nullptr, 0));
+        if (idx < graph->instances.size()) {
+            ggml_cuda_graph_update_executable(graph->instances[idx], cuda_graph, cuda_ctx->device);
+        } else {
+            GGML_ASSERT(idx == graph->instances.size());
+            graph->instances.emplace_back();
+            CUDA_CHECK(cudaGraphInstantiate(&graph->instances[idx].handle, cuda_graph, nullptr, nullptr, 0));
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
-        graph->instances[idx].clusters = ggml_cuda_graph_get_clusters(cuda_graph, cuda_ctx->device);
+            graph->instances[idx].clusters = ggml_cuda_graph_get_clusters(cuda_graph, cuda_ctx->device);
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
+        }
+        CUDA_CHECK(cudaGraphDestroy(cuda_graph));
     }
-    CUDA_CHECK(cudaGraphDestroy(cuda_graph));
 
     CUDA_CHECK(cudaGraphLaunch(graph->instances[idx], cuda_ctx->stream()));
 
@@ -3015,10 +3191,15 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
 
             // drop the chunks left over from a longer graph
-            for (size_t i = n_chunks; i < graph->instances.size(); ++i) {
-                CUDA_CHECK(cudaGraphExecDestroy(graph->instances[i]));
+            if (n_chunks < graph->instances.size()) {
+#ifdef GGML_USE_HIP
+                std::lock_guard<std::mutex> hip_graph_lock(ggml_hip_graph_compile_mtx);
+#endif
+                for (size_t i = n_chunks; i < graph->instances.size(); ++i) {
+                    CUDA_CHECK(cudaGraphExecDestroy(graph->instances[i]));
+                }
+                graph->instances.resize(n_chunks);
             }
-            graph->instances.resize(n_chunks);
             graph_evaluated_or_captured = true; // CUDA graph has been captured
 
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
