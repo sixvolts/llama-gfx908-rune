@@ -339,7 +339,7 @@ static __global__ void lightning_indexer_kernel_vec(
 // staged in half precision and the queries of every head in float, each thread owns KEYS_PER_THREAD
 // keys for one token, a warp shares its token so the query reads are broadcasts, and every key
 // element is widened once for all heads, so no dot product needs a cross thread reduction
-template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
+template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K, int TOKENS_PER_BLOCK = LIGHTNING_INDEXER_TILE_TOKENS>
 static __global__ void lightning_indexer_kernel_tile(
         const float * Q, const char * K, const float * W, const half * M, float * dst,
         int64_t n_stream, int64_t n_batch, int64_t n_kv,
@@ -353,7 +353,6 @@ static __global__ void lightning_indexer_kernel_tile(
 
     GGML_UNUSED_VARS(n_stream, nb2, nbk1, nbw2, nbm2);
     constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;
-    constexpr int TOKENS_PER_BLOCK  = LIGHTNING_INDEXER_TILE_TOKENS;
     constexpr int KEY_LANES         = THREADS_PER_BLOCK / TOKENS_PER_BLOCK;
     constexpr int KEYS_PER_THREAD   = K_VECS_PER_BLOCK / KEY_LANES;
     constexpr int N_EMBD_H2         = N_EMBD / 2;
@@ -521,6 +520,21 @@ static __global__ void lightning_indexer_kernel_tile(
         }
     }
 }
+
+#define LIGHTNING_INDEXER_TILE_CASE(n_embd, n_head, K, type_K, tokens_per_block)                           \
+    if (K->type == (type_K)) {                                                                             \
+        lightning_indexer_kernel_tile<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, n_embd, n_head, type_K, tokens_per_block> \
+            <<<grid, block, 0, ctx.stream()>>>(                                                            \
+            q_d, k_d, w_d, m_d, dst_d,                                                                     \
+            n_stream, n_batch, n_kv,                                                                       \
+            nb1, nb2, nb3,                                                                                 \
+            nbq1, nbq2, nbq3,                                                                              \
+            nbk1, nbk2, nbk3,                                                                              \
+            nbw1, nbw2, nbw3,                                                                              \
+            nbm1, nbm2, nbm3,                                                                              \
+            nem3                                                                                           \
+        );                                                                                                 \
+    } else
 
 #define LIGHTNING_INDEXER_CASE(lightning_indexer_kernel, n_embd, n_head, K, type_K)         \
     if (K->type == (type_K)) {                                                              \
@@ -719,6 +733,49 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 8, k, GGML_TYPE_F8_E4M3)
         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 8, k, GGML_TYPE_BF16)
         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 8, k, GGML_TYPE_F32)
+        GGML_ABORT("fatal error");
+    } else if (n_embd == 128 && n_head == 8 && GGML_CUDA_CC_IS_CDNA(cc) && n_batch >= 2) {
+        // CDNA decode (n_batch = 2..7, e.g. MTP verify n=3..4): 4 tokens per block, 1 wave64 per token,
+        // shares K loads across 4 tokens, skips -INF mask tiles, single-pass 8 heads, zero warp reductions.
+        constexpr int WARPS_PER_BLOCK  = 8;
+        constexpr int K_VECS_PER_BLOCK = 64;
+        constexpr int TOKENS_PER_BLOCK = 4;
+
+        dim3 block(32, WARPS_PER_BLOCK);
+        int num_kv_blocks = (n_kv + (K_VECS_PER_BLOCK) - 1) / (K_VECS_PER_BLOCK);
+        int num_batch_blocks = (n_batch + TOKENS_PER_BLOCK - 1) / TOKENS_PER_BLOCK;
+        dim3 grid(num_kv_blocks, num_batch_blocks, n_stream);
+
+        LIGHTNING_INDEXER_TILE_CASE(128, 8, k, GGML_TYPE_F16,     TOKENS_PER_BLOCK)
+        LIGHTNING_INDEXER_TILE_CASE(128, 8, k, GGML_TYPE_Q4_0,    TOKENS_PER_BLOCK)
+        LIGHTNING_INDEXER_TILE_CASE(128, 8, k, GGML_TYPE_Q4_1,    TOKENS_PER_BLOCK)
+        LIGHTNING_INDEXER_TILE_CASE(128, 8, k, GGML_TYPE_Q5_0,    TOKENS_PER_BLOCK)
+        LIGHTNING_INDEXER_TILE_CASE(128, 8, k, GGML_TYPE_Q5_1,    TOKENS_PER_BLOCK)
+        LIGHTNING_INDEXER_TILE_CASE(128, 8, k, GGML_TYPE_Q8_0,    TOKENS_PER_BLOCK)
+        LIGHTNING_INDEXER_TILE_CASE(128, 8, k, GGML_TYPE_F8_E4M3, TOKENS_PER_BLOCK)
+        LIGHTNING_INDEXER_TILE_CASE(128, 8, k, GGML_TYPE_BF16,    TOKENS_PER_BLOCK)
+        LIGHTNING_INDEXER_TILE_CASE(128, 8, k, GGML_TYPE_F32,     TOKENS_PER_BLOCK)
+        GGML_ABORT("fatal error");
+    } else if (n_embd == 128 && n_head == 8 && GGML_CUDA_CC_IS_CDNA(cc)) {
+        // CDNA single-token decode (e.g. MTP draft() on ROCm9): 1 wave64 per block (64 keys),
+        // early -INF tile skip, single-pass 8 heads, zero warp reductions, 20.7 KiB LDS.
+        constexpr int WARPS_PER_BLOCK  = 2;
+        constexpr int K_VECS_PER_BLOCK = 64;
+        constexpr int TOKENS_PER_BLOCK = 1;
+
+        dim3 block(32, WARPS_PER_BLOCK);
+        int num_kv_blocks = (n_kv + (K_VECS_PER_BLOCK) - 1) / (K_VECS_PER_BLOCK);
+        dim3 grid(num_kv_blocks, n_batch, n_stream);
+
+        LIGHTNING_INDEXER_TILE_CASE(128, 8, k, GGML_TYPE_F16,     TOKENS_PER_BLOCK)
+        LIGHTNING_INDEXER_TILE_CASE(128, 8, k, GGML_TYPE_Q4_0,    TOKENS_PER_BLOCK)
+        LIGHTNING_INDEXER_TILE_CASE(128, 8, k, GGML_TYPE_Q4_1,    TOKENS_PER_BLOCK)
+        LIGHTNING_INDEXER_TILE_CASE(128, 8, k, GGML_TYPE_Q5_0,    TOKENS_PER_BLOCK)
+        LIGHTNING_INDEXER_TILE_CASE(128, 8, k, GGML_TYPE_Q5_1,    TOKENS_PER_BLOCK)
+        LIGHTNING_INDEXER_TILE_CASE(128, 8, k, GGML_TYPE_Q8_0,    TOKENS_PER_BLOCK)
+        LIGHTNING_INDEXER_TILE_CASE(128, 8, k, GGML_TYPE_F8_E4M3, TOKENS_PER_BLOCK)
+        LIGHTNING_INDEXER_TILE_CASE(128, 8, k, GGML_TYPE_BF16,    TOKENS_PER_BLOCK)
+        LIGHTNING_INDEXER_TILE_CASE(128, 8, k, GGML_TYPE_F32,     TOKENS_PER_BLOCK)
         GGML_ABORT("fatal error");
     } else if (n_embd == 128 && n_head == 8) {
         // a batch smaller than a token tile, use vector kernel

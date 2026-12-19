@@ -345,6 +345,17 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
         }
     }
 
+    if (GGML_CUDA_CC_IS_CDNA(cc)) {
+        // For sparse decode (Q->ne[1] <= 4, DKQ=DV=256, e.g. NemoChonk), compacting the mask and
+        // converting only the selected top-k Q8_0 rows to F16 keeps decode O(1) as n_kv grows.
+        if (n_kv_max <= n_kv/4) {
+            const int gqa_ratio = Q->ne[2] / K->ne[2];
+            if (DKQ == 256 && DV == 256 && gqa_ratio >= 8 && n_kv >= 8192) {
+                return true;
+            }
+        }
+    }
+
     return false;
 }
 #endif // GGML_USE_HIP
