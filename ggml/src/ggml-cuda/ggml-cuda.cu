@@ -1363,7 +1363,6 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
         }
     }
 
-#ifdef GGML_CUDA_NO_PEER_COPY
     for (size_t i = 0; i < n_tensors; i++) {
         ggml_backend_buffer_t src_buf = srcs[i]->view_src ? srcs[i]->view_src->buffer : srcs[i]->buffer;
         ggml_backend_buffer_t dst_buf = dsts[i]->view_src ? dsts[i]->view_src->buffer : dsts[i]->buffer;
@@ -1372,10 +1371,15 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
         const int src_physical = ggml_cuda_get_physical_device(src_ctx->device);
         const int dst_physical = ggml_cuda_get_physical_device(dst_ctx_i->device);
         if (src_physical != dst_physical) {
+#ifdef GGML_CUDA_NO_PEER_COPY
             return false;
+#else
+            if (!ggml_cuda_can_access_peer(src_physical, dst_physical)) {
+                return false;
+            }
+#endif
         }
     }
-#endif
 
     ggml_cuda_set_device(dst_ctx->device);
 
@@ -3467,7 +3471,7 @@ static bool ggml_backend_cuda_comm_p2p_whole_graph_prepare(
             if (i + 1 < n_subgraphs) {
                 ggml_tensor * ar = cg->nodes[cg->n_nodes - 1];
                 const int64_t ne = ggml_nelements(ar);
-                if (ar->type != GGML_TYPE_F32 || ne < 0 || ne > 131072 ||
+                if (ar->type != GGML_TYPE_F32 || ne < 0 || ne > 163840 ||
                         (ne > 0 && (!ggml_is_contiguously_allocated(ar) ||
                                     ((uintptr_t) ar->data & 0xF) != 0 ||
                                     (ggml_nbytes(ar) & 0xF) != 0))) {
@@ -4713,7 +4717,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_DSV4_HC_POST:
             return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_BF16) &&
                 op->src[0]->type == op->type && op->src[1]->type == op->type && op->src[2]->type == op->type &&
-                (op->src[3] == nullptr || op->src[3]->type == op->type);
+                (op->src[3] == nullptr || op->src[3]->type == op->type ||
+                    (op->type == GGML_TYPE_F32 && op->src[3]->type == GGML_TYPE_F16));
         case GGML_OP_FLASH_ATTN_EXT:
             // Q is read as F32 (a BF16 Q is not supported yet)
             return op->src[0]->type == GGML_TYPE_F32 && ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);

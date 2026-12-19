@@ -250,6 +250,187 @@ static __global__ void top_k_radix_gather(
     }
 }
 
+static __device__ __forceinline__ bool top_k_small_better(float va, int ia, float vb, int ib) {
+    return (va > vb) || (va == vb && ia < ib);
+}
+
+static __device__ __forceinline__ void top_k_small_bitonic_512(float * s_val, int * s_idx, int tid) {
+    for (int k = 2; k <= 512; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const int low_mask = j - 1;
+            const int i0 = ((tid & ~low_mask) << 1) | (tid & low_mask);
+            const int i1 = i0 | j;
+            const bool dir_desc = ((i0 & k) == 0);
+            const float v0 = s_val[i0];
+            const int   x0 = s_idx[i0];
+            const float v1 = s_val[i1];
+            const int   x1 = s_idx[i1];
+            const bool do_swap = dir_desc ? top_k_small_better(v1, x1, v0, x0) : top_k_small_better(v0, x0, v1, x1);
+            if (do_swap) {
+                s_val[i0] = v1; s_idx[i0] = x1;
+                s_val[i1] = v0; s_idx[i1] = x0;
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// Single-pass Stage 1: each of `nb` blocks scans its contiguous slice of `src` once, filtering with a
+// dynamic top-k threshold and compacting in LDS whenever >= 256 candidates accumulate.
+static __global__ void top_k_small_stage1_kernel(
+        const float * __restrict__ src,
+        float * __restrict__ stage_val,
+        int   * __restrict__ stage_idx,
+        int ncols, int k, int nb) {
+    const int tid = threadIdx.x;
+    const int bid = blockIdx.x;
+    const int row = blockIdx.y;
+
+    const int b_start = (int)(((int64_t) bid * ncols) / nb);
+    const int b_end   = (int)(((int64_t) (bid + 1) * ncols) / nb);
+    const float * row_src = src + (size_t) row * ncols;
+
+    __shared__ float s_val[512];
+    __shared__ int   s_idx[512];
+    __shared__ int   s_cnt;
+    __shared__ float s_thresh;
+    __shared__ int   s_thresh_idx;
+
+    if (tid == 0) {
+        s_cnt = 0;
+        s_thresh = -INFINITY;
+        s_thresh_idx = INT_MAX;
+    }
+    __syncthreads();
+
+    for (int base = b_start; base < b_end; base += 256) {
+        const int c = base + tid;
+        if (c < b_end) {
+            float v = row_src[c];
+            if (isnan(v)) {
+                v = -INFINITY;
+            }
+            if (top_k_small_better(v, c, s_thresh, s_thresh_idx)) {
+                const int pos = atomicAdd(&s_cnt, 1);
+                s_val[pos] = v;
+                s_idx[pos] = c;
+            }
+        }
+        __syncthreads();
+
+        if (s_cnt >= 256) {
+            const int cnt = s_cnt;
+            for (int p = cnt + tid; p < 512; p += 256) {
+                s_val[p] = -INFINITY;
+                s_idx[p] = INT_MAX;
+            }
+            __syncthreads();
+            top_k_small_bitonic_512(s_val, s_idx, tid);
+            if (tid == 0) {
+                s_cnt = k;
+                s_thresh = s_val[k - 1];
+                s_thresh_idx = s_idx[k - 1];
+            }
+            __syncthreads();
+        }
+    }
+
+    const int cnt = s_cnt;
+    for (int p = cnt + tid; p < 512; p += 256) {
+        s_val[p] = -INFINITY;
+        s_idx[p] = INT_MAX;
+    }
+    __syncthreads();
+    top_k_small_bitonic_512(s_val, s_idx, tid);
+
+    if (tid < k) {
+        const size_t out_off = ((size_t) row * nb + bid) * k + tid;
+        stage_val[out_off] = s_val[tid];
+        stage_idx[out_off] = s_idx[tid];
+    }
+}
+
+// Stage 2: merge `nb * k` per-block top-k candidates per row in LDS and emit final top-k indices.
+static __global__ void top_k_small_stage2_kernel(
+        const float * __restrict__ stage_val,
+        const int   * __restrict__ stage_idx,
+        int         * __restrict__ dst,
+        int n_cand, int k) {
+    const int tid = threadIdx.x;
+    const int row = blockIdx.x;
+
+    const float * r_val = stage_val + (size_t) row * n_cand;
+    const int   * r_idx = stage_idx + (size_t) row * n_cand;
+
+    __shared__ float s_val[512];
+    __shared__ int   s_idx[512];
+    __shared__ int   s_cnt;
+    __shared__ float s_thresh;
+    __shared__ int   s_thresh_idx;
+
+    if (tid == 0) {
+        s_cnt = 0;
+        s_thresh = -INFINITY;
+        s_thresh_idx = INT_MAX;
+    }
+    __syncthreads();
+
+    for (int base = 0; base < n_cand; base += 256) {
+        const int p = base + tid;
+        if (p < n_cand) {
+            const float v = r_val[p];
+            const int   c = r_idx[p];
+            if (c != INT_MAX && top_k_small_better(v, c, s_thresh, s_thresh_idx)) {
+                const int pos = atomicAdd(&s_cnt, 1);
+                s_val[pos] = v;
+                s_idx[pos] = c;
+            }
+        }
+        __syncthreads();
+
+        if (s_cnt >= 256) {
+            const int cnt = s_cnt;
+            for (int q = cnt + tid; q < 512; q += 256) {
+                s_val[q] = -INFINITY;
+                s_idx[q] = INT_MAX;
+            }
+            __syncthreads();
+            top_k_small_bitonic_512(s_val, s_idx, tid);
+            if (tid == 0) {
+                s_cnt = k;
+                s_thresh = s_val[k - 1];
+                s_thresh_idx = s_idx[k - 1];
+            }
+            __syncthreads();
+        }
+    }
+
+    const int cnt = s_cnt;
+    for (int q = cnt + tid; q < 512; q += 256) {
+        s_val[q] = -INFINITY;
+        s_idx[q] = INT_MAX;
+    }
+    __syncthreads();
+    top_k_small_bitonic_512(s_val, s_idx, tid);
+
+    if (tid < k) {
+        dst[(size_t) row * k + tid] = s_idx[tid];
+    }
+}
+
+static void top_k_small_cuda(
+        ggml_cuda_pool & pool,
+        const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
+    const int nb = (int) std::min<int64_t>(std::max<int64_t>(1, ((int64_t) ncols + 4095) / 4096), 64);
+    const size_t total_cand = (size_t) nrows * nb * k;
+    ggml_cuda_pool_alloc<float> stage_val_alloc(pool, total_cand);
+    ggml_cuda_pool_alloc<int>   stage_idx_alloc(pool, total_cand);
+
+    const dim3 grid1(nb, (unsigned int) nrows, 1);
+    top_k_small_stage1_kernel<<<grid1, 256, 0, stream>>>(src, stage_val_alloc.get(), stage_idx_alloc.get(), ncols, k, nb);
+    top_k_small_stage2_kernel<<<(unsigned int) nrows, 256, 0, stream>>>(stage_val_alloc.get(), stage_idx_alloc.get(), dst, nb * k, k);
+}
+
 static void top_k_radix_cuda(
         ggml_cuda_pool & pool,
         const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
@@ -355,6 +536,15 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             return;
         }
     }
+
+#ifndef CUB_TOP_K_AVAILABLE
+    // Fast 2-kernel, single-pass exact top-k for small k (e.g. draft top_k=10, target backend sampling top_k=40).
+    // Avoids 10-kernel, 5-pass radix scans on HIP/non-CUB builds.
+    if (k >= 1 && k <= 64 && nrows >= 1 && nrows <= 64 && ncols > GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC) {
+        top_k_small_cuda(pool, src0_d, dst_d, (int) ncols, nrows, (int) k, stream);
+        return;
+    }
+#endif
 
     if (nrows > GGML_CUDA_TOP_K_NROWS_THRESHOLD) {
         top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream);

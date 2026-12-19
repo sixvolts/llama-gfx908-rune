@@ -1309,7 +1309,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
             return false;
         }
         const int64_t n_embd = x->ne[0];
-        if (x->ne[1] != 3 || x->ne[3] != 1 || (n_embd & 3) != 0 || n_embd > 4096) {
+        if (x->ne[1] != 3 || x->ne[3] != 1 || (n_embd & 3) != 0 || n_embd > 6144) {
             return false;
         }
         if (!ggml_is_vector(norm_w) || norm_w->ne[0] != n_embd || !ggml_is_contiguous(norm_w) ||

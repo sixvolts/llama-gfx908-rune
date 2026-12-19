@@ -364,8 +364,9 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
     memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
     memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
 
-    // On CDNA only the DKQ=576 kernel variant with ncols2=16 is compiled with sparse support.
-    if (amd_mfma_available(cc) && !ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(int(Q->ne[0]), int(V->ne[0]), 1, 16)) {
+    // On CDNA allow any kernel variant compiled with sparse support (requires ncols1*ncols2 >= 16 for MFMA).
+    if (amd_mfma_available(cc) && (ncols1 * ncols2 < 16 ||
+            !ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(int(Q->ne[0]), int(V->ne[0]), ncols1, ncols2))) {
         return false;
     }
 
@@ -1015,8 +1016,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_MMA_F16;
     }
 
-    // On CDNA, the sparse MMA kernel is used for DKQ=576 regardless of the head size heuristics.
-    if (amd_mfma_available(cc) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, 16)) {
+    // On CDNA, prefer the sparse MMA kernel whenever a compiled sparse variant applies (DKQ=576 ncols2=16, or DKQ=256 ncols1=8 ncols2=8 for Q->ne[1] > 4).
+    if (amd_mfma_available(cc) && (
+            ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, 16) ||
+            (Q->ne[1] > 4 && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 8, 8)))) {
         return BEST_FATTN_KERNEL_MMA_F16;
     }
 

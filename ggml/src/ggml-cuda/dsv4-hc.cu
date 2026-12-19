@@ -510,8 +510,23 @@ void ggml_cuda_op_dsv4_hc_pre_rms_norm_mul(ggml_backend_cuda_context & ctx,
                 (float *) mul_node->data, nullptr, (int) n_embd,
                 sx1_4, sx2_4, sw0, sw1, sd1_4, 0, hc_scale, eps);
         }
+    } else if (n_embd <= 6144) {
+        constexpr int block_size = 768; // 12 wave64s, vpt=2 -> up to 6144 floats (covers n_embd=5632)
+        const ggml_cuda_kernel_launch_params lp(dim3((unsigned int) n_tokens, 1, 1), dim3(block_size, 1, 1), 0, ctx.stream());
+        if (q8_dst != nullptr) {
+            ggml_cuda_kernel_launch(dsv4_hc_pre_rms_norm_mul_hc3_f32<block_size, 2, true>, lp,
+                (const float *) x->data, (const float *) hc_w->data, (const float *) norm_w->data,
+                (float *) mul_node->data, q8_dst, (int) n_embd,
+                sx1_4, sx2_4, sw0, sw1, sd1_4, q8_stride_row, hc_scale, eps);
+        } else {
+            ggml_cuda_kernel_launch(dsv4_hc_pre_rms_norm_mul_hc3_f32<block_size, 2, false>, lp,
+                (const float *) x->data, (const float *) hc_w->data, (const float *) norm_w->data,
+                (float *) mul_node->data, nullptr, (int) n_embd,
+                sx1_4, sx2_4, sw0, sw1, sd1_4, 0, hc_scale, eps);
+        }
     } else {
-        constexpr int block_size = 256;
+        GGML_ASSERT(n_embd <= 8192);
+        constexpr int block_size = 512;
         const ggml_cuda_kernel_launch_params lp(dim3((unsigned int) n_tokens, 1, 1), dim3(block_size, 1, 1), 0, ctx.stream());
         if (q8_dst != nullptr) {
             ggml_cuda_kernel_launch(dsv4_hc_pre_rms_norm_mul_hc3_f32<block_size, 4, true>, lp,
@@ -527,11 +542,12 @@ void ggml_cuda_op_dsv4_hc_pre_rms_norm_mul(ggml_backend_cuda_context & ctx,
     }
 }
 
+template <typename TComb>
 static __global__ void dsv4_hc_post_hc3_f32_vec4(
         const float * __restrict__ x,
         const float * __restrict__ residual,
         const float * __restrict__ post,
-        const float * __restrict__ comb,
+        const TComb * __restrict__ comb,
         float * __restrict__ dst,
         int64_t n_embd4,
         int64_t n_tokens,
@@ -558,9 +574,17 @@ static __global__ void dsv4_hc_post_hc3_f32_vec4(
     const float p2 = post[2*sp0 + it*sp1];
 
     const int64_t c_base = it * sc2;
-    const float c00 = comb[0*sc0 + 0*sc1 + c_base], c01 = comb[0*sc0 + 1*sc1 + c_base], c02 = comb[0*sc0 + 2*sc1 + c_base];
-    const float c10 = comb[1*sc0 + 0*sc1 + c_base], c11 = comb[1*sc0 + 1*sc1 + c_base], c12 = comb[1*sc0 + 2*sc1 + c_base];
-    const float c20 = comb[2*sc0 + 0*sc1 + c_base], c21 = comb[2*sc0 + 1*sc1 + c_base], c22 = comb[2*sc0 + 2*sc1 + c_base];
+    auto load_c = [&](int64_t r, int64_t c) -> float {
+        const TComb v = comb[r*sc0 + c*sc1 + c_base];
+        if constexpr (std::is_same<TComb, half>::value) {
+            return __half2float(v);
+        } else {
+            return v;
+        }
+    };
+    const float c00 = load_c(0, 0), c01 = load_c(0, 1), c02 = load_c(0, 2);
+    const float c10 = load_c(1, 0), c11 = load_c(1, 1), c12 = load_c(1, 2);
+    const float c20 = load_c(2, 0), c21 = load_c(2, 1), c22 = load_c(2, 2);
 
     const float4 xv = ((const float4 *) x)[i4 + it * sx1_4];
     const float4 * r4 = (const float4 *) residual + i4 + it * sr2_4;
@@ -687,7 +711,7 @@ static void dsv4_hc_post_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     GGML_ASSERT(x->type == dst->type);
     GGML_ASSERT(residual->type == dst->type);
     GGML_ASSERT(post->type == dst->type);
-    GGML_ASSERT(comb == nullptr || comb->type == dst->type);
+    GGML_ASSERT(comb == nullptr || comb->type == dst->type || (dst->type == GGML_TYPE_F32 && comb->type == GGML_TYPE_F16));
 
     GGML_TENSOR_LOCALS(size_t, nbx, x,        nb);
     GGML_TENSOR_LOCALS(size_t, nbr, residual, nb);
@@ -714,15 +738,27 @@ static void dsv4_hc_post_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             const dim3 block_dims(block_size, 1, 1);
             const dim3 grid_dims((nr4 + block_size - 1) / block_size, 1, 1);
             const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
-            ggml_cuda_kernel_launch(dsv4_hc_post_hc3_f32_vec4, launch_params,
-                    (const float *) x->data, (const float *) residual->data,
-                    (const float *) post->data, (const float *) comb->data, (float *) dst->data,
-                    n_embd4, n_tokens,
-                    (int64_t)(nbx1 / sizeof(float4)),
-                    (int64_t)(nbr1 / sizeof(float4)), (int64_t)(nbr2 / sizeof(float4)),
-                    (int64_t)(nbp0 / sizeof(float)), sp1,
-                    (int64_t)(nbc0 / sizeof(float)), (int64_t)(nbc1 / sizeof(float)), (int64_t)(nbc2 / sizeof(float)),
-                    (int64_t)(nbd1 / sizeof(float4)), (int64_t)(nbd2 / sizeof(float4)));
+            if (comb->type == GGML_TYPE_F16) {
+                ggml_cuda_kernel_launch(dsv4_hc_post_hc3_f32_vec4<half>, launch_params,
+                        (const float *) x->data, (const float *) residual->data,
+                        (const float *) post->data, (const half *) comb->data, (float *) dst->data,
+                        n_embd4, n_tokens,
+                        (int64_t)(nbx1 / sizeof(float4)),
+                        (int64_t)(nbr1 / sizeof(float4)), (int64_t)(nbr2 / sizeof(float4)),
+                        (int64_t)(nbp0 / sizeof(float)), sp1,
+                        (int64_t)(nbc0 / sizeof(half)), (int64_t)(nbc1 / sizeof(half)), (int64_t)(nbc2 / sizeof(half)),
+                        (int64_t)(nbd1 / sizeof(float4)), (int64_t)(nbd2 / sizeof(float4)));
+            } else {
+                ggml_cuda_kernel_launch(dsv4_hc_post_hc3_f32_vec4<float>, launch_params,
+                        (const float *) x->data, (const float *) residual->data,
+                        (const float *) post->data, (const float *) comb->data, (float *) dst->data,
+                        n_embd4, n_tokens,
+                        (int64_t)(nbx1 / sizeof(float4)),
+                        (int64_t)(nbr1 / sizeof(float4)), (int64_t)(nbr2 / sizeof(float4)),
+                        (int64_t)(nbp0 / sizeof(float)), sp1,
+                        (int64_t)(nbc0 / sizeof(float)), (int64_t)(nbc1 / sizeof(float)), (int64_t)(nbc2 / sizeof(float)),
+                        (int64_t)(nbd1 / sizeof(float4)), (int64_t)(nbd2 / sizeof(float4)));
+            }
             return;
         }
     }

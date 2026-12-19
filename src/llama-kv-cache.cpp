@@ -3218,9 +3218,15 @@ bool llama_kv_cache_context::apply() {
             n_kv_rows = std::min((uint32_t) n_kv, std::max(kv_pad_prefill, (uint32_t) GGML_PAD((uint32_t) n_kv_rows, kv_pad_prefill)));
         }
     } else if (kv_pad_decode > 0 && ubatches[i_cur].n_tokens <= 32) {
-        n_kv = std::min(kv->get_size(), std::max(kv_pad_decode, (uint32_t) GGML_PAD((uint32_t) n_kv, kv_pad_decode)));
+        // Keep short single-stream decode (<= 2048 cells) at 2048 so models with sparse top-k=2048
+        // indexers (e.g. NemoChonk) skip the indexer completely, while larger/concurrent decode
+        // pads to kv_pad_decode (e.g. 4096) to prevent mid-generation graph reallocations.
+        const uint32_t pad_cur = (ubatches[i_cur].n_tokens <= 4 && n_kv <= 2048 && kv_pad_decode > 2048)
+            ? 2048u
+            : kv_pad_decode;
+        n_kv = std::min(kv->get_size(), std::max(pad_cur, (uint32_t) GGML_PAD((uint32_t) n_kv, pad_cur)));
         if (n_kv_rows > 0) {
-            n_kv_rows = std::min((uint32_t) n_kv, std::max(kv_pad_decode, (uint32_t) GGML_PAD((uint32_t) n_kv_rows, kv_pad_decode)));
+            n_kv_rows = std::min((uint32_t) n_kv, std::max(pad_cur, (uint32_t) GGML_PAD((uint32_t) n_kv_rows, pad_cur)));
         }
     }
 

@@ -1645,7 +1645,12 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const block_mxfp4 * bxi = (const block_mxfp4 *) x + kbx0 + i*stride + kbx;
 
+#if defined(GGML_USE_HIP) && defined(CDNA)
+        int aux_q4;
+        memcpy(&aux_q4, bxi->qs + 4*kqsx, sizeof(aux_q4));
+#else
         const int aux_q4 = get_int_b1(bxi->qs, kqsx);
+#endif
         const int2 v = get_int_from_table_16(aux_q4, kvalues_mxfp4);
         const int k0 = kbx * (2 * QI_MXFP4) + kqsx;
 

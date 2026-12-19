@@ -6855,7 +6855,7 @@ struct ggml_tensor * ggml_dsv4_hc_post(
     GGML_ASSERT(post->ne[3] == 1);
 
     if (comb) {
-        GGML_ASSERT(comb->type == residual->type);
+        GGML_ASSERT(comb->type == residual->type || (residual->type == GGML_TYPE_F32 && comb->type == GGML_TYPE_F16));
         GGML_ASSERT(comb->ne[0] == hc);
         GGML_ASSERT(comb->ne[1] == hc);
         GGML_ASSERT(comb->ne[2] == n_tokens || comb->ne[2] == 1);

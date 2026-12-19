@@ -1302,7 +1302,7 @@ private:
         if (!spec_busy()) {
             return;
         }
-        const int max_in_flight = spec_ring_size() - 1;
+        const int max_in_flight = std::min(spec_defer_depth(), spec_ring_size() - 1);
         std::exception_ptr err;
         queue_tasks.yield_to_queue([&]() {
             std::unique_lock<std::mutex> lk(spec_mtx);

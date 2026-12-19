@@ -3125,7 +3125,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             for (size_t i = 0; i < n_sub; i++) {
                 ggml_cgraph * cg = bcj.cgraphs[i].cgraph_main;
                 backend_ctx->whole_graph_subgraphs[j * n_sub + i] = cg;
-                if (i + 1 < n_sub && ggml_nelements(cg->nodes[cg->n_nodes - 1]) > 131072) {
+                if (i + 1 < n_sub && ggml_nelements(cg->nodes[cg->n_nodes - 1]) > 163840) {
                     all_small = false;
                 }
             }
@@ -3155,7 +3155,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 ggml_cgraph * cgraph_ij = backend_ctx->backend_configs[j].cgraphs[i].cgraph_main;
                 ggml_tensor * node_ij = cgraph_ij->nodes[cgraph_ij->n_nodes - 1];
                 backend_ctx->ar_tensors_flat[i * n_backends + j] = node_ij;
-                if (ggml_nelements(node_ij) > 131072) {
+                if (ggml_nelements(node_ij) > 163840) {
                     all_small = false;
                 }
             }

@@ -14,6 +14,8 @@
 // at 28 KB and the queries of four heads do not fit there next to the key tile
 #if defined(GGML_USE_MUSA) && defined(__MUSA_ARCH__) && __MUSA_ARCH__ < 220
 #define LIGHTNING_INDEXER_TILE_HEADS_PER_PASS 2
+#elif defined(GGML_USE_HIP) && defined(CDNA)
+#define LIGHTNING_INDEXER_TILE_HEADS_PER_PASS 8
 #else
 #define LIGHTNING_INDEXER_TILE_HEADS_PER_PASS 4
 #endif
@@ -366,6 +368,39 @@ static __global__ void lightning_indexer_kernel_tile(
     const int start_batch = blockIdx.y * TOKENS_PER_BLOCK;
     const int i_stream    = blockIdx.z;
 
+    const int kl = tid % KEY_LANES;
+    const int tl = tid / KEY_LANES;
+    const int i_batch = start_batch + tl;
+
+    // Early mask-tile skip: if every entry in this (TOKENS_PER_BLOCK x K_VECS_PER_BLOCK) tile is -INF
+    // (causal upper triangle or other slots in a unified KV pool), skip K/Q loads and all FMAs.
+    int tile_has_valid = 0;
+    const half * m_base = (i_batch < n_batch)
+        ? (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3)
+        : nullptr;
+    if (m_base != nullptr) {
+#pragma unroll
+        for (int j = 0; j < KEYS_PER_THREAD; ++j) {
+            const int i_kv = start_kv + kl + j*KEY_LANES;
+            if (i_kv < n_kv && isfinite(__half2float(m_base[i_kv]))) {
+                tile_has_valid = 1;
+            }
+        }
+    }
+    if (!__syncthreads_or(tile_has_valid)) {
+        if (i_batch < n_batch) {
+            float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
+#pragma unroll
+            for (int j = 0; j < KEYS_PER_THREAD; ++j) {
+                const int i_kv = start_kv + kl + j*KEY_LANES;
+                if (i_kv < n_kv) {
+                    dst_base[i_kv] = -INFINITY;
+                }
+            }
+        }
+        return;
+    }
+
     // the row padding keeps the keys of consecutive threads in distinct banks
     __shared__ half2 k_shared[K_VECS_PER_BLOCK][N_EMBD_H2 + 1];
     __shared__ float2 q_shared[HEADS_PER_PASS][TOKENS_PER_BLOCK][N_EMBD_H2];
@@ -410,9 +445,6 @@ static __global__ void lightning_indexer_kernel_tile(
         w_shared[h][r] = start_batch + r < n_batch ?
             ((const float *) ((const char *) W + (start_batch + r)*nbw1 + i_stream*nbw3))[h] : 0.0f;
     }
-
-    const int kl = tid % KEY_LANES;
-    const int tl = tid / KEY_LANES;
 
     float qk[N_HEAD][KEYS_PER_THREAD] = { { 0.0f } };
 
@@ -475,12 +507,10 @@ static __global__ void lightning_indexer_kernel_tile(
         }
     }
 
-    const int i_batch = start_batch + tl;
     if (i_batch >= n_batch) {
         return;
     }
 
-    const half * m_base = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
     float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
 
 #pragma unroll
