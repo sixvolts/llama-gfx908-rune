@@ -4418,7 +4418,12 @@ private:
                     GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                 }
 
-                if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
+                // For single-head MTP with separate KV, draft() step 0 evaluated (id_last, pending_h)
+                // at ckpt.pos_max + 1; preserve that exact KV cell so process() skips re-evaluating pos0.
+                const llama_pos rm_from = (!use_ckpt_dft && common_speculative_keep_pos0_dft(spec.get()))
+                    ? ckpt.pos_max + 2
+                    : ckpt.pos_max + 1;
+                if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, rm_from, -1)) {
                     GGML_ABORT("failed to remove sequence %d\n", slot.id);
                 }
             }

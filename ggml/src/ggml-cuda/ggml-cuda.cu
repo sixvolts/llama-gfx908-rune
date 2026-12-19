@@ -92,6 +92,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -934,6 +935,12 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
 }
 
 #ifdef USE_CUDA_GRAPH
+#ifdef GGML_USE_HIP
+// ROCm hipGraphInstantiate / hipGraphExecUpdate / hipGraphExecDestroy are not thread-safe across
+// concurrent multi-GPU worker threads (e.g. Meta TP worker threads + deferred MTP worker).
+static std::mutex ggml_hip_graph_compile_mtx;
+#endif
+
 ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_ptr, int64_t time_now) {
     // Give all cached graphs 10s to be reused after an idle period, without updating each graph.
     if (!cuda_graphs.empty() && time_now - last_graph_use_time >= 10'000'000) {
@@ -946,6 +953,9 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
         next_graph_eviction_time = time_now + 5'000'000;
         for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
             if (it->first != first_node_ptr && time_now - it->second->last_used_time >= 10'000'000) {
+#ifdef GGML_USE_HIP
+                std::lock_guard<std::mutex> hip_graph_lock(ggml_hip_graph_compile_mtx);
+#endif
                 it = cuda_graphs.erase(it);
             } else {
                 ++it;
@@ -955,6 +965,20 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
 
     auto it = cuda_graphs.find(first_node_ptr);
     if (it == cuda_graphs.end()) {
+        // Bound per-device multi-shape graph cache (e.g. MTP draft vs process shapes, c1..c6 batches)
+        constexpr size_t MAX_CACHED_GRAPHS = 16;
+        if (cuda_graphs.size() >= MAX_CACHED_GRAPHS) {
+            auto victim = cuda_graphs.begin();
+            for (auto vit = cuda_graphs.begin(); vit != cuda_graphs.end(); ++vit) {
+                if (vit->second->last_used_time < victim->second->last_used_time) {
+                    victim = vit;
+                }
+            }
+#ifdef GGML_USE_HIP
+            std::lock_guard<std::mutex> hip_graph_lock(ggml_hip_graph_compile_mtx);
+#endif
+            cuda_graphs.erase(victim);
+        }
         it = cuda_graphs.emplace(first_node_ptr, std::make_unique<ggml_cuda_graph>()).first;
     }
     it->second->last_used_time = time_now;
@@ -2807,7 +2831,27 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 }
 
 static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
-    return cgraph->nodes[0];
+    if (cgraph == nullptr || cgraph->n_nodes <= 0) {
+        return nullptr;
+    }
+    // Key by (first_node_ptr, n_nodes, first/mid/last shapes) so single-GPU contexts with
+    // alternating shapes (e.g. MTP draft() vs process(), or c1..c6 batches) keep separate
+    // captured graphs instead of thrashing warmup on every alternation.
+    auto mix = [](uint64_t h, uint64_t x) -> uint64_t {
+        h ^= x + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        return h;
+    };
+    uint64_t h = (uint64_t) reinterpret_cast<uintptr_t>(cgraph->nodes[0]);
+    h = mix(h, (uint64_t) cgraph->n_nodes);
+    const int idxs[3] = { 0, cgraph->n_nodes / 2, cgraph->n_nodes - 1 };
+    for (int idx : idxs) {
+        const ggml_tensor * t = cgraph->nodes[idx];
+        h = mix(h, (uint64_t) t->op);
+        h = mix(h, (uint64_t) t->ne[0]);
+        h = mix(h, (uint64_t) t->ne[1]);
+        h = mix(h, (uint64_t) t->ne[2]);
+    }
+    return reinterpret_cast<const void *>(static_cast<uintptr_t>(h));
 }
 
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
@@ -2940,12 +2984,6 @@ static int ggml_cuda_graph_chunk_size() {
     }();
     return chunk_size;
 }
-
-#ifdef GGML_USE_HIP
-// ROCm hipGraphInstantiate / hipGraphExecUpdate / hipGraphExecDestroy are not thread-safe across
-// concurrent multi-GPU worker threads (e.g. Meta TP worker threads + deferred MTP worker).
-static std::mutex ggml_hip_graph_compile_mtx;
-#endif
 
 // end the capture of chunk `idx`, update or create its executable and launch it
 static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx) {
@@ -3510,7 +3548,8 @@ static bool ggml_backend_cuda_comm_p2p_whole_graph_prepare(
     }
 
     auto & entry = comm_ctx->whole_graphs[slot];
-    for (size_t r = 0; r < n; ++r) {
+    std::atomic<bool> all_ok{true};
+    auto capture_rank = [&](size_t r) {
         ggml_cuda_set_device(comm_ctx->dev_ids[r]);
         auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(comm_ctx->backends[r]->context);
         ggml_cuda_q8_1_cache_clear(cuda_ctx->device); // allocate cache outside capture
@@ -3518,12 +3557,8 @@ static bool ggml_backend_cuda_comm_p2p_whole_graph_prepare(
         cudaError_t rc = cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed);
         if (rc != cudaSuccess) {
             (void) cudaGetLastError();
-#ifdef GGML_USE_HIP
-            std::lock_guard<std::mutex> hip_graph_lock(ggml_hip_graph_compile_mtx);
-#endif
-            comm_ctx->destroy_whole_graph_slot(slot);
-            comm_ctx->whole_graph_failed_uid = graph_uid;
-            return false;
+            all_ok.store(false, std::memory_order_relaxed);
+            return;
         }
 
         bool ar_ok = true;
@@ -3555,20 +3590,41 @@ static bool ggml_backend_cuda_comm_p2p_whole_graph_prepare(
                     CUDA_CHECK(cudaGraphDestroy(graph));
                 }
                 (void) cudaGetLastError();
-                comm_ctx->destroy_whole_graph_slot(slot);
-                comm_ctx->whole_graph_failed_uid = graph_uid;
-                return false;
+                all_ok.store(false, std::memory_order_relaxed);
+                return;
             }
 
             rc = cudaGraphInstantiate(&entry.exec[r], graph, nullptr, nullptr, 0);
             CUDA_CHECK(cudaGraphDestroy(graph));
             if (rc != cudaSuccess) {
                 (void) cudaGetLastError();
-                comm_ctx->destroy_whole_graph_slot(slot);
-                comm_ctx->whole_graph_failed_uid = graph_uid;
-                return false;
+                all_ok.store(false, std::memory_order_relaxed);
+                return;
             }
         }
+    };
+
+    if (n > 1) {
+        std::vector<std::thread> workers;
+        workers.reserve(n - 1);
+        for (size_t r = 1; r < n; ++r) {
+            workers.emplace_back(capture_rank, r);
+        }
+        capture_rank(0);
+        for (auto & t : workers) {
+            t.join();
+        }
+    } else if (n == 1) {
+        capture_rank(0);
+    }
+
+    if (!all_ok.load(std::memory_order_relaxed)) {
+#ifdef GGML_USE_HIP
+        std::lock_guard<std::mutex> hip_graph_lock(ggml_hip_graph_compile_mtx);
+#endif
+        comm_ctx->destroy_whole_graph_slot(slot);
+        comm_ctx->whole_graph_failed_uid = graph_uid;
+        return false;
     }
 
     entry.last_uid    = graph_uid;

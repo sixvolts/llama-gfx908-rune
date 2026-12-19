@@ -7,7 +7,7 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11);
 
 // Returns the maximum batch size for which MMVQ should be used for MUL_MAT_ID,
 // based on the quantization type and GPU architecture (compute capability).
-int get_mmvq_mmid_max_batch(ggml_type type, int cc);
+int get_mmvq_mmid_max_batch(ggml_type type, int cc, int64_t n_experts = 0);
 
 void ggml_cuda_q8_1_cache_clear(int device);
 void ggml_cuda_q8_1_cache_invalidate(int device, const void * ptr, size_t nbytes);
