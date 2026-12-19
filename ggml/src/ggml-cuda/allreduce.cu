@@ -516,7 +516,85 @@ static __global__ void ggml_cuda_p2p_ar_small_f32_graph_kernel(
     }
 }
 
-// Multi-block HIP/CUDA-graph-capturable F32 P2P AllReduce (16384 < ne <= GGML_CUDA_P2P_SMALL_ELEMS).
+// Multi-block non-graph F32 P2P AllReduce (ne >= 4096 && ne <= GGML_CUDA_P2P_SMALL_ELEMS).
+// Spreads uncached xGMI reads across GGML_CUDA_P2P_MED_BLOCKS CUs with exact F32 summation order.
+template <int N_RANKS>
+static __global__ void ggml_cuda_p2p_ar_med_f32_kernel(
+        float * __restrict__ data,
+        ggml_cuda_p2p_ptrs   ptrs,
+        int                  rank,
+        int                  ne,
+        int                  my_active,
+        uint32_t             token) {
+    const int tid = threadIdx.x;
+    const int nt  = blockDim.x;
+    const int bid = blockIdx.x;
+    const int nb  = gridDim.x;
+    const int n4  = ne >> 2;
+    const int tail_start = n4 << 2;
+
+    const int b_start = (int)(((int64_t) bid * n4) / nb);
+    const int b_end   = (int)(((int64_t) (bid + 1) * n4) / nb);
+
+    float4 * my_stage4 = reinterpret_cast<float4 *>(ptrs.in_stage[rank]);
+    float4 * data4     = reinterpret_cast<float4 *>(data);
+
+    for (int i = b_start + tid; i < b_end; i += nt) {
+        my_stage4[i] = my_active ? data4[i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    if (bid == 0 && tid < (ne - tail_start)) {
+        reinterpret_cast<float *>(ptrs.in_stage[rank])[tail_start + tid] = my_active ? data[tail_start + tid] : 0.0f;
+    }
+
+    __threadfence_system();
+    __syncthreads();
+
+    const int flag_off = bid * GGML_CUDA_P2P_FLAG_STRIDE;
+    if (tid == 0) {
+        *(volatile uint32_t *) (ptrs.flag1[rank] + flag_off) = token;
+        __threadfence_system();
+        #pragma unroll
+        for (int r = 0; r < N_RANKS; ++r) {
+            if (r != rank) {
+                while (*(volatile uint32_t *) (ptrs.flag1[r] + flag_off) != token) {
+                    p2p_sleep();
+                }
+            }
+        }
+    }
+    __syncthreads();
+    __threadfence_system();
+
+    for (int i = b_start + tid; i < b_end; i += nt) {
+        if constexpr (N_RANKS == 4) {
+            const float4 s0 = (rank == 0) ? (my_active ? data4[i] : make_float4(0.f, 0.f, 0.f, 0.f)) : reinterpret_cast<const float4 *>(ptrs.in_stage[0])[i];
+            const float4 s1 = (rank == 1) ? (my_active ? data4[i] : make_float4(0.f, 0.f, 0.f, 0.f)) : reinterpret_cast<const float4 *>(ptrs.in_stage[1])[i];
+            const float4 s2 = (rank == 2) ? (my_active ? data4[i] : make_float4(0.f, 0.f, 0.f, 0.f)) : reinterpret_cast<const float4 *>(ptrs.in_stage[2])[i];
+            const float4 s3 = (rank == 3) ? (my_active ? data4[i] : make_float4(0.f, 0.f, 0.f, 0.f)) : reinterpret_cast<const float4 *>(ptrs.in_stage[3])[i];
+            data4[i] = p2p_add_f4(p2p_add_f4(s0, s1), p2p_add_f4(s2, s3));
+        } else {
+            float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            #pragma unroll
+            for (int r = 0; r < N_RANKS; ++r) {
+                const float4 sr = (r == rank) ? (my_active ? data4[i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f))
+                                              : reinterpret_cast<const float4 *>(ptrs.in_stage[r])[i];
+                acc = p2p_add_f4(acc, sr);
+            }
+            data4[i] = acc;
+        }
+    }
+    if (bid == 0 && tid < (ne - tail_start)) {
+        const int idx = tail_start + tid;
+        float acc = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < N_RANKS; ++r) {
+            acc += (r == rank) ? (my_active ? data[idx] : 0.0f) : reinterpret_cast<const float *>(ptrs.in_stage[r])[idx];
+        }
+        data[idx] = acc;
+    }
+}
+
+// Multi-block HIP/CUDA-graph-capturable F32 P2P AllReduce (ne >= 4096 && ne <= GGML_CUDA_P2P_SMALL_ELEMS).
 // Uses per-block device counters & per-block flags so concurrent decode (e.g. c6 n=18/24) spreads across 16 CUs
 // with exact F32 summation order and zero host sync.
 template <int N_RANKS>
@@ -910,7 +988,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init_p2p(const int * devices, size
 
     const size_t small_bytes      = (size_t) GGML_CUDA_P2P_SMALL_SLOTS * GGML_CUDA_P2P_SMALL_ELEMS * sizeof(float);
     const size_t large_bytes      = (size_t) GGML_CUDA_P2P_LARGE_SLOTS * GGML_CUDA_P2P_LARGE_ELEMS * sizeof(uint16_t);
-    const size_t small_flag_bytes = (size_t) GGML_CUDA_P2P_SMALL_SLOTS * GGML_CUDA_P2P_FLAG_STRIDE * sizeof(uint32_t);
+    const size_t small_flag_bytes = (size_t) GGML_CUDA_P2P_SMALL_SLOTS * GGML_CUDA_P2P_MED_BLOCKS * GGML_CUDA_P2P_FLAG_STRIDE * sizeof(uint32_t);
     const size_t graph_flag_bytes = (size_t) GGML_CUDA_P2P_SMALL_SLOTS * GGML_CUDA_P2P_MED_BLOCKS * GGML_CUDA_P2P_FLAG_STRIDE * sizeof(uint32_t);
     const size_t large_flag_bytes = (size_t) GGML_CUDA_P2P_LARGE_SLOTS * GGML_CUDA_P2P_LARGE_BLOCKS * GGML_CUDA_P2P_FLAG_STRIDE * sizeof(uint32_t);
     const size_t counter_bytes    = (size_t) GGML_CUDA_P2P_MED_BLOCKS * sizeof(uint32_t);
@@ -1334,26 +1412,44 @@ static bool ggml_cuda_ar_allreduce_p2p(
         ggml_cuda_p2p_ptrs ptrs{};
         for (int r = 0; r < n; ++r) {
             ptrs.in_stage[r] = p->p2p_small_in[r] + (size_t) slot * GGML_CUDA_P2P_SMALL_ELEMS;
-            ptrs.flag1[r]    = p->p2p_small_flag[r] + (size_t) slot * GGML_CUDA_P2P_FLAG_STRIDE;
+            ptrs.flag1[r]    = p->p2p_small_flag[r] + (size_t) slot * GGML_CUDA_P2P_MED_BLOCKS * GGML_CUDA_P2P_FLAG_STRIDE;
         }
         for (int i = 0; i < n; ++i) {
             ggml_cuda_set_device(p->devices[i]);
             auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
             cudaStream_t stream = cuda_ctx->stream();
             float * data = static_cast<float *>(tensors[i]->data);
-            const int nt = (ne >= 8192) ? 1024 : ((ne >= 2048) ? 512 : 256);
-            switch (n) {
-                case 2:
-                    ggml_cuda_p2p_ar_small_f32_kernel<2><<<1, nt, 0, stream>>>(data, ptrs, i, (int) ne, compute_flag[i] ? 1 : 0, token);
-                    break;
-                case 4:
-                    ggml_cuda_p2p_ar_small_f32_kernel<4><<<1, nt, 0, stream>>>(data, ptrs, i, (int) ne, compute_flag[i] ? 1 : 0, token);
-                    break;
-                case 8:
-                    ggml_cuda_p2p_ar_small_f32_kernel<8><<<1, nt, 0, stream>>>(data, ptrs, i, (int) ne, compute_flag[i] ? 1 : 0, token);
-                    break;
-                default:
-                    return false;
+            if (ne >= 4096) {
+                const int nb = GGML_CUDA_P2P_MED_BLOCKS;
+                const int nt = (ne >= 16384) ? 256 : 128;
+                switch (n) {
+                    case 2:
+                        ggml_cuda_p2p_ar_med_f32_kernel<2><<<nb, nt, 0, stream>>>(data, ptrs, i, (int) ne, compute_flag[i] ? 1 : 0, token);
+                        break;
+                    case 4:
+                        ggml_cuda_p2p_ar_med_f32_kernel<4><<<nb, nt, 0, stream>>>(data, ptrs, i, (int) ne, compute_flag[i] ? 1 : 0, token);
+                        break;
+                    case 8:
+                        ggml_cuda_p2p_ar_med_f32_kernel<8><<<nb, nt, 0, stream>>>(data, ptrs, i, (int) ne, compute_flag[i] ? 1 : 0, token);
+                        break;
+                    default:
+                        return false;
+                }
+            } else {
+                const int nt = (ne >= 2048) ? 512 : 256;
+                switch (n) {
+                    case 2:
+                        ggml_cuda_p2p_ar_small_f32_kernel<2><<<1, nt, 0, stream>>>(data, ptrs, i, (int) ne, compute_flag[i] ? 1 : 0, token);
+                        break;
+                    case 4:
+                        ggml_cuda_p2p_ar_small_f32_kernel<4><<<1, nt, 0, stream>>>(data, ptrs, i, (int) ne, compute_flag[i] ? 1 : 0, token);
+                        break;
+                    case 8:
+                        ggml_cuda_p2p_ar_small_f32_kernel<8><<<1, nt, 0, stream>>>(data, ptrs, i, (int) ne, compute_flag[i] ? 1 : 0, token);
+                        break;
+                    default:
+                        return false;
+                }
             }
             CUDA_CHECK(cudaGetLastError());
         }
@@ -1455,7 +1551,7 @@ bool ggml_cuda_ar_p2p_prepare_batch(
             ggml_cuda_p2p_ptrs ptrs{};
             for (int r = 0; r < n; ++r) {
                 ptrs.in_stage[r] = p->p2p_small_in[r] + (size_t) slot * GGML_CUDA_P2P_SMALL_ELEMS;
-                ptrs.flag1[r]    = p->p2p_small_flag[r] + (size_t) slot * GGML_CUDA_P2P_FLAG_STRIDE;
+                ptrs.flag1[r]    = p->p2p_small_flag[r] + (size_t) slot * GGML_CUDA_P2P_MED_BLOCKS * GGML_CUDA_P2P_FLAG_STRIDE;
             }
             p->p2p_batch_chunks.push_back({ 0, ne, token, ptrs });
             p->p2p_batch_ops.push_back({ true, ne, chunk_start, 1 });
@@ -1504,19 +1600,37 @@ bool ggml_cuda_ar_p2p_launch_rank(
 
     if (op.is_small) {
         const auto & ch = p->p2p_batch_chunks[op.chunk_start];
-        const int nt = (ch.chunk_ne >= 8192) ? 1024 : ((ch.chunk_ne >= 2048) ? 512 : 256);
-        switch (n) {
-            case 2:
-                ggml_cuda_p2p_ar_small_f32_kernel<2><<<1, nt, 0, stream>>>(base_data, ch.ptrs, rank, (int) ch.chunk_ne, my_active, ch.token);
-                break;
-            case 4:
-                ggml_cuda_p2p_ar_small_f32_kernel<4><<<1, nt, 0, stream>>>(base_data, ch.ptrs, rank, (int) ch.chunk_ne, my_active, ch.token);
-                break;
-            case 8:
-                ggml_cuda_p2p_ar_small_f32_kernel<8><<<1, nt, 0, stream>>>(base_data, ch.ptrs, rank, (int) ch.chunk_ne, my_active, ch.token);
-                break;
-            default:
-                return false;
+        if (ch.chunk_ne >= 4096) {
+            const int nb = GGML_CUDA_P2P_MED_BLOCKS;
+            const int nt = (ch.chunk_ne >= 16384) ? 256 : 128;
+            switch (n) {
+                case 2:
+                    ggml_cuda_p2p_ar_med_f32_kernel<2><<<nb, nt, 0, stream>>>(base_data, ch.ptrs, rank, (int) ch.chunk_ne, my_active, ch.token);
+                    break;
+                case 4:
+                    ggml_cuda_p2p_ar_med_f32_kernel<4><<<nb, nt, 0, stream>>>(base_data, ch.ptrs, rank, (int) ch.chunk_ne, my_active, ch.token);
+                    break;
+                case 8:
+                    ggml_cuda_p2p_ar_med_f32_kernel<8><<<nb, nt, 0, stream>>>(base_data, ch.ptrs, rank, (int) ch.chunk_ne, my_active, ch.token);
+                    break;
+                default:
+                    return false;
+            }
+        } else {
+            const int nt = (ch.chunk_ne >= 2048) ? 512 : 256;
+            switch (n) {
+                case 2:
+                    ggml_cuda_p2p_ar_small_f32_kernel<2><<<1, nt, 0, stream>>>(base_data, ch.ptrs, rank, (int) ch.chunk_ne, my_active, ch.token);
+                    break;
+                case 4:
+                    ggml_cuda_p2p_ar_small_f32_kernel<4><<<1, nt, 0, stream>>>(base_data, ch.ptrs, rank, (int) ch.chunk_ne, my_active, ch.token);
+                    break;
+                case 8:
+                    ggml_cuda_p2p_ar_small_f32_kernel<8><<<1, nt, 0, stream>>>(base_data, ch.ptrs, rank, (int) ch.chunk_ne, my_active, ch.token);
+                    break;
+                default:
+                    return false;
+            }
         }
         CUDA_CHECK(cudaGetLastError());
         return true;
@@ -1574,9 +1688,9 @@ bool ggml_cuda_ar_p2p_launch_graph_node(
     cudaStream_t stream = cuda_ctx->stream();
     const int my_active = (tensor->flags & GGML_TENSOR_FLAG_COMPUTE) ? 1 : 0;
     float * data = static_cast<float *>(tensor->data);
-    if (ne > 18432) {
+    if (ne >= 4096) {
         const int nb = GGML_CUDA_P2P_MED_BLOCKS;
-        const int nt = 256;
+        const int nt = (ne >= 16384) ? 256 : 128;
         switch (n) {
             case 2:
                 ggml_cuda_p2p_ar_med_f32_graph_kernel<2><<<nb, nt, 0, stream>>>(data, ptrs, p->p2p_dev_counter[rank], rank, (int) ne, my_active);

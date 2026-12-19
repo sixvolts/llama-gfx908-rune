@@ -10,6 +10,22 @@ bool ggml_cuda_mmvq_q8_v2(
         int stride_row_x, int stride_col_y, int stride_col_dst,
         int nchannels_x, int nchannels_y, int nchannels_dst, int nsamples_x, int nsamples_dst, cudaStream_t stream);
 
+// Multi-output Q8_0 GEMV for 2..6 consecutive projections sharing the same Q8_1 input (K=5632, 1..8 cols, CDNA).
+static constexpr int GGML_CUDA_MMVQ_Q8_MULTI_MAX = 6;
+
+struct ggml_cuda_mmvq_q8_multi_args {
+    const void * vx[GGML_CUDA_MMVQ_Q8_MULTI_MAX];
+    float      * dst[GGML_CUDA_MMVQ_Q8_MULTI_MAX];
+    int          nrows[GGML_CUDA_MMVQ_Q8_MULTI_MAX];
+    int          stride_row_x[GGML_CUDA_MMVQ_Q8_MULTI_MAX];
+    int          stride_col_dst[GGML_CUDA_MMVQ_Q8_MULTI_MAX];
+    int          block_end[GGML_CUDA_MMVQ_Q8_MULTI_MAX];
+    int          n_outs;
+};
+
+bool ggml_cuda_mmvq_q8_v2_multi(
+        const ggml_cuda_mmvq_q8_multi_args & args, const void * vy, int ncols_x, int ncols_dst, int stride_col_y, cudaStream_t stream);
+
 // Short rows (K = 128 / 256 / 512), 1..8 columns, optional channels (batched matmul): several rows per wave,
 // bit-identical to mul_mat_vec_q<Q8_0>. Returns false for other shapes. GGML_MMVQ_Q8_SMALLK=0 disables.
 bool ggml_cuda_mmvq_q8_smallk(

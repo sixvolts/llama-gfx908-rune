@@ -1657,12 +1657,19 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
         x_qs[i*sram_stride + k0 + 0]        = v.x;
         x_qs[i*sram_stride + k0 + QI_MXFP4] = v.y;
+#if defined(GGML_USE_HIP) && defined(CDNA)
+        static_assert(threads_per_row / QI_MXFP4 == MMQ_TILE_NE_K / QI_MXFP4, "MXFP4 CDNA scale fusion requires 1:1 kbx");
+        if (kqsx == 0) {
+            x_df[i*sram_stride + kbx] = ggml_cuda_e8m0_to_fp32(bxi->e)*0.5f;
+        }
+#endif
 #else
         x_qs[i*(2*MMQ_TILE_NE_K + 1) + k0 + 0]        = v.x;
         x_qs[i*(2*MMQ_TILE_NE_K + 1) + k0 + QI_MXFP4] = v.y;
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE)  || defined(AMD_WMMA_AVAILABLE)
     }
 
+#if !(defined(AMD_MFMA_AVAILABLE) && defined(GGML_USE_HIP) && defined(CDNA))
     constexpr int blocks_per_tile_x_row = MMQ_TILE_NE_K / QI_MXFP4;
     constexpr int rows_per_warp = warp_size / blocks_per_tile_x_row;
     const int kbxd = threadIdx.x % blocks_per_tile_x_row;
@@ -1683,6 +1690,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         x_df[i*(MMQ_TILE_NE_K/QI_MXFP4) + i/QI_MXFP4 + kbxd] = ggml_cuda_e8m0_to_fp32(bxi->e)*0.5f;
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     }
+#endif // !(defined(AMD_MFMA_AVAILABLE) && defined(GGML_USE_HIP) && defined(CDNA))
 }
 
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_mxfp4_fp4(

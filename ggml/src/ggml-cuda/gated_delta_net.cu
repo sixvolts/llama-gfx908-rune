@@ -658,6 +658,7 @@ static ggml_cuda_gdn_mma_args<T> ggml_cuda_gdn_mma_args_from_tensor(const ggml_t
         (const float *) state->data,
         (float *) dst->data,
         nullptr,
+        S_v,
         H,
         q->ne[1],
         v->ne[2],
@@ -673,7 +674,7 @@ static ggml_cuda_gdn_mma_args<T> ggml_cuda_gdn_mma_args_from_tensor(const ggml_t
         (int64_t) (beta->nb[2] / sizeof(float)),
         (int64_t) (beta->nb[3] / sizeof(float)),
         1.0f / sqrtf((float) q->ne[0]),
-        g->ne[0] == 1 && ggml_get_op_params_i32(dst, 0) < v->ne[2] && S_v == 128 && q->ne[0] == 128,
+        g->ne[0] == 1 && ggml_get_op_params_i32(dst, 0) < v->ne[2] && (S_v == 128 || S_v == 64) && q->ne[0] == 128,
     };
 }
 

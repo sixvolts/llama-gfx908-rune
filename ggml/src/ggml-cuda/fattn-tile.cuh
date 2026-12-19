@@ -436,9 +436,11 @@ static constexpr __device__ int ggml_cuda_fattn_tile_get_nbatch_K(
 // Sparse attention is only implemented for FP16 data.
 static constexpr bool ggml_cuda_flash_attn_ext_tile_may_use_sparse(
         const ggml_type type_K, const ggml_type type_V, const int DKQ, const int DV, const int ncols2, const bool use_logit_softcap) {
-    return type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16 && DKQ > 64 && ncols2 > 1 && !use_logit_softcap &&
-           ggml_cuda_fattn_tile_get_config_amd_impl(type_K, type_V, DKQ, DV, ncols2) != 0 &&
-           ggml_cuda_fattn_tile_get_config_amd_rdna_impl(type_K, type_V, DKQ, DV, ncols2) != 0;
+    return ((type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) ||
+            (type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0 && DKQ == 256 && DV == 256)) &&
+           DKQ > 64 && ncols2 > 1 && !use_logit_softcap &&
+           ggml_cuda_fattn_tile_get_config_amd_impl(GGML_TYPE_F16, GGML_TYPE_F16, DKQ, DV, ncols2) != 0 &&
+           ggml_cuda_fattn_tile_get_config_amd_rdna_impl(GGML_TYPE_F16, GGML_TYPE_F16, DKQ, DV, ncols2) != 0;
 }
 
 bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV);
@@ -1202,7 +1204,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
             const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(type_K, type_V, DKQ, DV, ncols2, cc);
             fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, 1, ncols2, use_logit_softcap, false, type_K, type_V, false, true>;
             launch_fattn<DV, 1, ncols2, T_K, T_V>
-                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, true, warp_size);
+                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, true, warp_size);
             return;
         }
     }

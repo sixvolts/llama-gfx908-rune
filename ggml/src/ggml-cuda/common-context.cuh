@@ -237,6 +237,13 @@ struct ggml_backend_cuda_context {
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
     std::unique_ptr<ggml_cuda_internal_async> internal_async;
 
+    // Fused TOP_K_MASK + FLASH_ATTN_EXT override: lets sparse flash attention compact directly from top_k + raw_mask
+    struct {
+        const ggml_tensor * dst      = nullptr;
+        const ggml_tensor * raw_mask = nullptr;
+        const ggml_tensor * top_k    = nullptr;
+    } fattn_topk_override;
+
     ~ggml_backend_cuda_context();
 
     cudaStream_t stream(int device, int stream) {

@@ -154,7 +154,7 @@ template <int R, int C> __device__ __forceinline__ void store(matrix<R, C> & m, 
 // Each block owns V independent value columns and advances by C tokens.
 // Keep recurrent state in FP32; pack high/residual BF16 operands inside the block.
 // T: type of q, k and v
-template <typename T, int C, int V, int BLOCKS = 1>
+template <typename T, int C, int V, int BLOCKS = 1, int S_V = D>
 static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_mma_args<T> a) {
 #if defined(AMPERE_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)) || defined(AMD_MFMA_AVAILABLE)
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
@@ -166,7 +166,7 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
 #else
     constexpr int N = 8;
 #endif // GGML_USE_HIP
-    static_assert(C >= 16 && (C & (C - 1)) == 0 && V % N == 0 && D % V == 0, "invalid GDN tile");
+    static_assert(C >= 16 && (C & (C - 1)) == 0 && V % N == 0 && S_V % V == 0, "invalid GDN tile");
     extern __shared__ __align__(128) unsigned char bytes[];
     auto & s    = *reinterpret_cast<shared<C, V> *>(bytes);
     const int lane = threadIdx.x;
@@ -174,15 +174,16 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
     const int tid = warp * warp_size + lane;
     const int sub = warp_size > 32 ? lane / 32 : 0;
     const int slane = warp_size > 32 ? lane % 32 : lane;
-    const int slice = blockIdx.x % (D / V);
-    const int h = (blockIdx.x / (D / V)) % a.H;
-    const int seq = blockIdx.x / ((D / V) * a.H);
+    constexpr int n_slices = S_V / V;
+    const int slice = blockIdx.x % n_slices;
+    const int h = (blockIdx.x / n_slices) % a.H;
+    const int seq = blockIdx.x / (n_slices * a.H);
     const int v0 = slice * V;
-    const int64_t soff = ((int64_t) seq * a.H + h) * D * D;
+    const int64_t soff = ((int64_t) seq * a.H + h) * D * S_V;
     const int64_t qoff = (seq / a.rq3) * a.sq3 + (h % a.H_k) * a.sq1;
     const int64_t voff = seq * a.sv3 + h * a.sv1 + v0;
     const int64_t goff = seq * a.sb3 + h * a.sb1;
-    float * out = a.dst + ((int64_t) seq * a.n_tokens * a.H + h) * D + v0;
+    float * out = a.dst + ((int64_t) seq * a.n_tokens * a.H + h) * S_V + v0;
     constexpr int state_tiles = (D / 16) * (V / N);
     constexpr int PER_WARP = state_tiles / warps;
     static_assert(state_tiles % warps == 0, "state must divide across warps");
@@ -272,17 +273,17 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
                 read_qk(t0 + C + warp * input_rows + sub, next_q, next_k);
             }
         }
-        // V32 overlaps Gram work with one output tile per projection warp.
-        constexpr bool SPLIT_PROJECTION = C == 16 && V == 32;
+        // V32 overlaps Gram work with one output tile per projection warp (requires 8 warps/block).
+        constexpr bool SPLIT_PROJECTION = C == 16 && V == 32 && warps >= 8;
         acc            base_output[((C / 16) * (V / N) + warps - 1) / warps];
         // delta = beta * (v - decay * K S), base output = decay * Q S
         auto           project = [&]() {
-            if constexpr (V == 32) {
+            if constexpr (SPLIT_PROJECTION) {
                 if (warp < 4) {
                     return;
                 }
             }
-            for (int ti = (V == 32 ? warp - 4 : warp); ti < (C / 16) * (V / N); ti += (V == 32 ? 4 : warps)) {
+            for (int ti = (SPLIT_PROJECTION ? warp - 4 : warp); ti < (C / 16) * (V / N); ti += (SPLIT_PROJECTION ? 4 : warps)) {
                 const int r = (ti / (V / N)) * 16;
                 const int c = (ti % (V / N)) * N;
                 acc qs;
@@ -301,7 +302,7 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
             }
         };
         // A = beta * strict_tril(K K^T * decay), P = tril(Q K^T * decay)
-        for (int ti = warp; ti < 2 * (C / 16) * (C / N) && (V != 32 || warp < 4); ti += (V == 32 ? 4 : warps)) {
+        for (int ti = warp; ti < 2 * (C / 16) * (C / N) && (!SPLIT_PROJECTION || warp < 4); ti += (SPLIT_PROJECTION ? 4 : warps)) {
             const bool gram = ti < (C / 16) * (C / N);
             const int  t = ti % ((C / 16) * (C / N)), r = (t / (C / N)) * 16, c = (t % (C / N)) * N;
             acc        x;
@@ -323,7 +324,7 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
                 }
             }
         }
-        if constexpr (V == 32) {
+        if constexpr (SPLIT_PROJECTION) {
             project();
         }
         __syncthreads();
@@ -352,7 +353,7 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
                 }
             }
         }
-        if constexpr (V != 32) {
+        if constexpr (!SPLIT_PROJECTION) {
             project();
         }
         __syncthreads();
@@ -377,7 +378,7 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
                 const int t = r + acc::get_i(i);
                 const int v = c + acc::get_j(i);
                 if (t < valid) {
-                    out[(t0 + t) * a.H * D + v] = base_output[ti / warps].x[i] + x.x[i];
+                    out[(t0 + t) * a.H * S_V + v] = base_output[ti / warps].x[i] + x.x[i];
                 }
             }
         }
@@ -420,7 +421,7 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
 #endif // defined(AMPERE_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)) || defined(AMD_MFMA_AVAILABLE)
 }
 
-template <typename T, int C, int V, int BLOCKS = 1>
+template <typename T, int C, int V, int BLOCKS = 1, int S_V = D>
 static bool init(int device) {
     static std::once_flag once[GGML_CUDA_MAX_DEVICES];
     static bool           available[GGML_CUDA_MAX_DEVICES] = {};
@@ -429,7 +430,7 @@ static bool init(int device) {
         if (sizeof(shared<C, V>) > ggml_cuda_info().devices[device].smpbo) {
             return;
         }
-        const auto status = cudaFuncSetAttribute((const void *) gdn_single<T, C, V, BLOCKS>,
+        const auto status = cudaFuncSetAttribute((const void *) gdn_single<T, C, V, BLOCKS, S_V>,
                                                  cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(shared<C, V>));
         available[device] = status == cudaSuccess;
         if (status != cudaSuccess) {
@@ -444,7 +445,9 @@ enum class gdn_path {
     slice32_one_block,
     slice32_two_blocks,
     slice64,
-    whole_head
+    whole_head,
+    sv64_c32_v16,
+    sv64_c16_v32,
 };
 
 template <typename T>
@@ -464,13 +467,31 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args<T> 
     }
 #ifdef GGML_USE_HIP
     if (GGML_CUDA_CC_IS_RDNA3_5(info.cc)) {
-        if (a.n_tokens < 2048) {
+        if (a.S_v != 128 || a.n_tokens < 2048) {
             return gdn_path::ar;
         }
         return init<T, 16, 64>(device) ? gdn_path::slice64 : gdn_path::ar;
     }
     if (GGML_CUDA_CC_IS_CDNA(info.cc)) {
         if (!amd_mfma_available(info.cc)) {
+            return gdn_path::ar;
+        }
+        if (a.S_v == 64) {
+            static const bool sv64_en = [] {
+                const char * e = getenv("GGML_CUDA_GDN_MMA_SV64");
+                return !e || atoi(e) != 0;
+            }();
+            if (!sv64_en) {
+                return gdn_path::ar;
+            }
+            if (a.H * a.n_seqs * 2 <= 40) {
+                if (init<T, 32, 16, 1, 64>(device)) {
+                    return gdn_path::sv64_c32_v16;
+                }
+            }
+            return init<T, 16, 32, 1, 64>(device) ? gdn_path::sv64_c16_v32 : gdn_path::ar;
+        }
+        if (a.S_v != 128) {
             return gdn_path::ar;
         }
         const int64_t blocks            = a.H * a.n_seqs * 2;
@@ -489,6 +510,9 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args<T> 
     GGML_UNUSED_VARS(info);
     return gdn_path::ar;
 #else
+    if (a.S_v != 128) {
+        return gdn_path::ar;
+    }
     // Enable only architectures benchmarked for this schedule. MMA support alone does not imply a speedup.
     if (!ampere_mma_available(info.cc) ||
         (info.cc != GGML_CUDA_CC_AMPERE_GA10X && info.cc != GGML_CUDA_CC_ADA_LOVELACE &&
@@ -525,7 +549,13 @@ bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args<T> & a, c
     }
 #ifdef GGML_USE_HIP
     const int warp_size = ggml_cuda_info().devices[device].warp_size;
-    gdn_single<T, 16, 64><<<a.H * a.n_seqs * 2, dim3(warp_size, 256 / warp_size), sizeof(shared<16, 64>), stream>>>(a);
+    if (path == gdn_path::sv64_c32_v16) {
+        gdn_single<T, 32, 16, 1, 64><<<a.H * a.n_seqs * 4, dim3(warp_size, 256 / warp_size), sizeof(shared<32, 16>), stream>>>(a);
+    } else if (path == gdn_path::sv64_c16_v32) {
+        gdn_single<T, 16, 32, 1, 64><<<a.H * a.n_seqs * 2, dim3(warp_size, 256 / warp_size), sizeof(shared<16, 32>), stream>>>(a);
+    } else {
+        gdn_single<T, 16, 64><<<a.H * a.n_seqs * 2, dim3(warp_size, 256 / warp_size), sizeof(shared<16, 64>), stream>>>(a);
+    }
 #else
     if (path == gdn_path::slice32_two_blocks) {
         gdn_single<T, 16, 32, 2><<<a.H * a.n_seqs * 4, dim3(32, 8), sizeof(shared<16, 32>), stream>>>(a);

@@ -126,18 +126,23 @@ static __global__ void top_k_radix_histogram_v2(
         int shift) {
     constexpr int NBINS = 1 << RADIX_BITS;
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps = BLOCK_SIZE / warp_size;
     static_assert(BLOCK_SIZE == NBINS, "one thread per bin");
 
     const int row = blockIdx.x / blocks_per_row;
     const int row_block = blockIdx.x % blocks_per_row;
     const int tid = threadIdx.x;
+    const int warp = tid / warp_size;
     const int lane = tid % warp_size;
     const float * row_src = src + (size_t) row * ncols;
     const int64_t col_begin = (int64_t) row_block * block_cols;
     const int64_t col_end   = min(col_begin + block_cols, (int64_t) ncols);
-    __shared__ int histogram[NBINS];
+    __shared__ int histogram[nwarps][NBINS];
 
-    histogram[tid] = 0;
+#pragma unroll
+    for (int w = 0; w < nwarps; ++w) {
+        histogram[w][tid] = 0;
+    }
     __syncthreads();
 
     const top_k_radix_state state = states[row];
@@ -150,23 +155,27 @@ static __global__ void top_k_radix_histogram_v2(
             valid = (key & state.prefix_mask) == state.prefix;
             bin = (key >> shift) & (NBINS - 1);
         }
-        ggml_cuda_thread_mask_t act = ggml_cuda_ballot(valid);
-        while (act) {
-            const int leader = (sizeof(ggml_cuda_thread_mask_t) == 8 ? __ffsll((unsigned long long) act) : __ffs((unsigned int) act)) - 1;
-            const int b = ggml_cuda_shfl(bin, leader, warp_size);
-            const ggml_cuda_thread_mask_t same = ggml_cuda_ballot(valid && bin == b);
+        const ggml_cuda_thread_mask_t act = ggml_cuda_ballot(valid);
+        if (!act) {
+            continue;
+        }
+        const int leader = (sizeof(ggml_cuda_thread_mask_t) == 8 ? __ffsll((unsigned long long) act) : __ffs((unsigned int) act)) - 1;
+        const int b0 = ggml_cuda_shfl(bin, leader, warp_size);
+        if (ggml_cuda_ballot(valid && bin == b0) == act) {
             if (lane == leader) {
-                atomicAdd(&histogram[b], ggml_cuda_popc(same));
+                histogram[warp][b0] += ggml_cuda_popc(act);
             }
-            if (bin == b) {
-                valid = false;
-            }
-            act &= ~same;
+        } else if (valid) {
+            atomicAdd(&histogram[warp][bin], 1);
         }
     }
     __syncthreads();
 
-    const int c = histogram[tid];
+    int c = 0;
+#pragma unroll
+    for (int w = 0; w < nwarps; ++w) {
+        c += histogram[w][tid];
+    }
     if (c != 0) {
         atomicAdd(&global_hist[(size_t) row * NBINS + tid], c);
     }

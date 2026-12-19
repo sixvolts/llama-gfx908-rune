@@ -400,3 +400,167 @@ bool ggml_cuda_mmvq_q8_v2(
     return false;
 #endif
 }
+
+template <int NB, int ncols, int RPB, int NW = 2, int CH = 2>
+static __global__ void __launch_bounds__(64*NW, 1) mmvq_q8_0_v2_multi(
+        const ggml_cuda_mmvq_q8_multi_args args, const void * __restrict__ vy, const int stride_col_y) {
+    constexpr int warp_size = 64;
+    constexpr int nwarps    = NW;
+    constexpr int qi        = QI8_0;
+    constexpr int vdr       = VDR_Q8_0_Q8_1_MMVQ;
+    constexpr int bpi       = vdr*nwarps*warp_size/qi;
+    constexpr int NIT       = (NB + bpi - 1)/bpi;
+    constexpr int C         = CH < NIT ? CH : NIT;
+
+    int m = 0;
+    int blk0 = 0;
+#pragma unroll
+    for (int k = 0; k < GGML_CUDA_MMVQ_Q8_MULTI_MAX; ++k) {
+        if (k < args.n_outs && (int) blockIdx.x >= args.block_end[k]) {
+            m = k + 1;
+            blk0 = args.block_end[k];
+        }
+    }
+    const void * __restrict__ vx = args.vx[m];
+    float      * __restrict__ dst = args.dst[m];
+    const int nrows          = args.nrows[m];
+    const int stride_row_x   = args.stride_row_x[m];
+    const int stride_col_dst = args.stride_col_dst[m];
+    const int row0           = RPB * ((int) blockIdx.x - blk0);
+
+    const int tid  = warp_size*threadIdx.y + threadIdx.x;
+    const int kb_l = tid/(qi/vdr);
+    const int kqs  = vdr*(tid % (qi/vdr));
+
+    float tmp[ncols][RPB] = {{0.0f}};
+
+#pragma unroll
+    for (int it0 = 0; it0 < NIT; it0 += C) {
+        int  v[C][RPB][vdr];
+        half dw[C][RPB];
+        int  u[C][ncols][vdr];
+        half du[C][ncols];
+#pragma unroll
+        for (int c = 0; c < C; ++c) {
+            const int kbx = kb_l + (it0 + c)*bpi;
+            if (it0 + c < NIT && kbx < NB) {
+#pragma unroll
+                for (int i = 0; i < RPB; ++i) {
+                    const block_q8_0 * bq = (const block_q8_0 *) vx + (row0 + i)*stride_row_x + kbx;
+                    if (RPB == 1 || row0 + i < nrows) {
+                        int2 q;
+                        __builtin_memcpy(&q, bq->qs + 4*kqs, sizeof(q));
+                        v[c][i][0] = q.x;
+                        v[c][i][1] = q.y;
+                        dw[c][i]   = bq->d;
+                    } else {
+                        v[c][i][0] = 0; v[c][i][1] = 0; dw[c][i] = __float2half(0.0f);
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < ncols; ++j) {
+                    const block_q8_1 * by = (const block_q8_1 *) vy + j*stride_col_y + kbx;
+                    u[c][j][0] = get_int_b4(by->qs, kqs);
+                    u[c][j][1] = get_int_b4(by->qs, kqs + 1);
+                    du[c][j]   = __low2half(by->ds);
+                }
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < C; ++c) {
+            const int kbx = kb_l + (it0 + c)*bpi;
+            if (it0 + c < NIT && kbx < NB) {
+#pragma unroll
+                for (int j = 0; j < ncols; ++j) {
+#pragma unroll
+                    for (int i = 0; i < RPB; ++i) {
+                        tmp[j][i] += vec_dot_q8_0_q8_1_impl<float, vdr>(v[c][i], u[c][j], dw[c][i], du[c][j]);
+                    }
+                }
+            }
+        }
+    }
+
+    if constexpr (nwarps > 1) {
+        __shared__ float tmp_shared[nwarps-1][ncols][RPB][warp_size];
+        if (threadIdx.y > 0) {
+#pragma unroll
+            for (int j = 0; j < ncols; ++j) {
+#pragma unroll
+                for (int i = 0; i < RPB; ++i) {
+                    tmp_shared[threadIdx.y-1][j][i][threadIdx.x] = tmp[j][i];
+                }
+            }
+        }
+        __syncthreads();
+        if (threadIdx.y > 0) {
+            return;
+        }
+#pragma unroll
+        for (int j = 0; j < ncols; ++j) {
+#pragma unroll
+            for (int i = 0; i < RPB; ++i) {
+                tmp[j][i] += tmp_shared[0][j][i][threadIdx.x];
+            }
+        }
+    }
+#pragma unroll
+    for (int offset = warp_size/2; offset > 0; offset >>= 1) {
+#pragma unroll
+        for (int j = 0; j < ncols; ++j) {
+#pragma unroll
+            for (int i = 0; i < RPB; ++i) {
+                tmp[j][i] += ggml_cuda_shfl_xor(tmp[j][i], offset, warp_size);
+            }
+        }
+    }
+    dst += row0;
+#pragma unroll
+    for (int j = 0; j < ncols; ++j) {
+#pragma unroll
+        for (int i = 0; i < RPB; ++i) {
+            if ((int) threadIdx.x == i && (RPB == 1 || row0 + i < nrows)) {
+                dst[j*stride_col_dst + i] = tmp[j][i];
+            }
+        }
+    }
+}
+
+template <int NB, int ncols, int RPB, int NW, int CH>
+static void mmvq_q8_0_v2_multi_launch(ggml_cuda_mmvq_q8_multi_args args, const void * vy, int stride_col_y, cudaStream_t stream) {
+    int total_blocks = 0;
+    for (int k = 0; k < args.n_outs; ++k) {
+        total_blocks += (args.nrows[k] + RPB - 1) / RPB;
+        args.block_end[k] = total_blocks;
+    }
+    const dim3 block_nums(total_blocks, 1, 1);
+    const dim3 block_dims(64, NW, 1);
+    mmvq_q8_0_v2_multi<NB, ncols, RPB, NW, CH><<<block_nums, block_dims, 0, stream>>>(args, vy, stride_col_y);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+bool ggml_cuda_mmvq_q8_v2_multi(
+        const ggml_cuda_mmvq_q8_multi_args & args, const void * vy, int ncols_x, int ncols_dst, int stride_col_y, cudaStream_t stream) {
+#if defined(GGML_USE_HIP)
+    static const bool enabled = !getenv("GGML_MMVQ_Q8_MULTI") || atoi(getenv("GGML_MMVQ_Q8_MULTI")) != 0;
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    if (!enabled || !GGML_CUDA_CC_IS_CDNA(cc) || ncols_x != 5632 || ncols_dst < 1 || ncols_dst > 8 ||
+        args.n_outs < 2 || args.n_outs > GGML_CUDA_MMVQ_Q8_MULTI_MAX) {
+        return false;
+    }
+    switch (ncols_dst) {
+        case 1: mmvq_q8_0_v2_multi_launch<176, 1, 1, 2, 1 << 20>(args, vy, stride_col_y, stream); return true;
+        case 2: mmvq_q8_0_v2_multi_launch<176, 2, 2, 2, 2>(args, vy, stride_col_y, stream); return true;
+        case 3: mmvq_q8_0_v2_multi_launch<176, 3, 2, 2, 2>(args, vy, stride_col_y, stream); return true;
+        case 4: mmvq_q8_0_v2_multi_launch<176, 4, 2, 2, 2>(args, vy, stride_col_y, stream); return true;
+        case 5: mmvq_q8_0_v2_multi_launch<176, 5, 2, 1, 1>(args, vy, stride_col_y, stream); return true;
+        case 6: mmvq_q8_0_v2_multi_launch<176, 6, 2, 1, 1>(args, vy, stride_col_y, stream); return true;
+        case 7: mmvq_q8_0_v2_multi_launch<176, 7, 2, 1, 1>(args, vy, stride_col_y, stream); return true;
+        case 8: mmvq_q8_0_v2_multi_launch<176, 8, 2, 1, 1>(args, vy, stride_col_y, stream); return true;
+        default: return false;
+    }
+#else
+    GGML_UNUSED_VARS(args, vy, ncols_x, ncols_dst, stride_col_y, stream);
+    return false;
+#endif
+}

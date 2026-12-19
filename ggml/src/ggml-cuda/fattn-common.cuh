@@ -428,7 +428,7 @@ static __device__ __forceinline__ void dequantize_V_q8_0(const void * GGML_CUDA_
 // Quantized K/V data is dequantized while it is loaded, the tile has the same layout as for FP16 data.
 // KV points to the first block of a row, stride_KV is the number of blocks per row and j_0 is the first value to load.
 // dequantize_KV writes ne values per call.
-template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection,
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool use_sparse, bool KV_indirection,
           typename T_src, typename T_dst, int ne, dequantize_V_t dequantize_KV>
 struct flash_attn_load_tile_dequant {
     static __device__ __forceinline__ void load(
@@ -468,8 +468,13 @@ struct flash_attn_load_tile_dequant {
                 }
 
                 int64_t i_KV = k_VKQ_0 + i;
-                if constexpr (KV_indirection) {
-                    if ((!oob_check || i < i_sup) && indices) {
+                bool valid = !oob_check || i < i_sup;
+                if constexpr (use_sparse) {
+                    const int32_t index = valid ? indices[k_VKQ_0 + i] : -1;
+                    valid = index >= 0;
+                    i_KV  = valid ? index : 0;
+                } else if constexpr (KV_indirection) {
+                    if (valid && indices) {
                         i_KV = max(indices[k_VKQ_0 + i], 0);
                     }
                 }
@@ -479,7 +484,7 @@ struct flash_attn_load_tile_dequant {
                     const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
 
                     __align__(16) T_dst tmp[cpy_ne] = {};
-                    if (!oob_check || i < i_sup) {
+                    if (valid) {
 #pragma unroll
                         for (int l = 0; l < cpy_nv; l += ne) {
                             dequantize_KV(KV + i_KV*stride_KV, tmp + l*cpy_ne/cpy_nv, j_0 + k*cpy_nv + l);
@@ -493,21 +498,21 @@ struct flash_attn_load_tile_dequant {
     }
 };
 
-template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
-struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q4_0, half2> :
-    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q4_0, half2, 4, dequantize_V_q4_0<half, 4>> {};
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool use_sparse, bool KV_indirection>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, use_sparse, KV_indirection, false, block_q4_0, half2> :
+    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, use_sparse, KV_indirection, block_q4_0, half2, 4, dequantize_V_q4_0<half, 4>> {};
 
-template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
-struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q8_0, half2> :
-    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q8_0, half2, 8, dequantize_V_q8_0<half, 8>> {};
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool use_sparse, bool KV_indirection>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, use_sparse, KV_indirection, false, block_q8_0, half2> :
+    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, use_sparse, KV_indirection, block_q8_0, half2, 8, dequantize_V_q8_0<half, 8>> {};
 
-template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
-struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q4_0, float> :
-    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q4_0, float, 4, dequantize_V_q4_0<float, 4>> {};
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool use_sparse, bool KV_indirection>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, use_sparse, KV_indirection, false, block_q4_0, float> :
+    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, use_sparse, KV_indirection, block_q4_0, float, 4, dequantize_V_q4_0<float, 4>> {};
 
-template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
-struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q8_0, float> :
-    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q8_0, float, 4, dequantize_V_q8_0<float, 4>> {};
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool use_sparse, bool KV_indirection>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, use_sparse, KV_indirection, false, block_q8_0, float> :
+    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, use_sparse, KV_indirection, block_q8_0, float, 4, dequantize_V_q8_0<float, 4>> {};
 
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle, typename T_src, typename T_dst>
 static __device__ __forceinline__ void flash_attn_load_tile(
@@ -542,6 +547,9 @@ static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
 
 void ggml_cuda_flash_attn_ext_compact_mask(
         const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
+
+void ggml_cuda_flash_attn_ext_compact_topk(
+        const ggml_tensor * raw_mask, const ggml_tensor * top_k, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t n_kv_max, cudaStream_t stream);
 
 template<int D, int ncols1, int ncols2> // D == head size
 __launch_bounds__(D, 1)
@@ -815,7 +823,15 @@ void launch_fattn(
         n_lists = size_t((Q->ne[1] + ncols1 - 1) / ncols1) * mask->ne[3];
 
         KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists);
-        ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
+        if (ncols1 == 1 && ctx.fattn_topk_override.dst == KQV &&
+                ctx.fattn_topk_override.raw_mask != nullptr && ctx.fattn_topk_override.top_k != nullptr) {
+            mask = ctx.fattn_topk_override.raw_mask;
+            ggml_cuda_flash_attn_ext_compact_topk(
+                mask, ctx.fattn_topk_override.top_k, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists,
+                Q->ne[1], n_kv_max, main_stream);
+        } else {
+            ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
+        }
     }
 
     // the kernel reads only the rows listed by kv_rows or by the sparse indices, and row 0 for the padding

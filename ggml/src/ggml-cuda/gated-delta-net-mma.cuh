@@ -16,6 +16,7 @@ struct ggml_cuda_gdn_mma_args {
     float *       dst;
     float *       state_out;
 
+    int64_t S_v;
     int64_t H;
     int64_t H_k;
     int64_t n_tokens;

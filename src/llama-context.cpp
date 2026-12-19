@@ -2210,29 +2210,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return e ? atoi(e) : 1;
         }();
         const std::pair<uint32_t, uint32_t> resv_shape = { ubatch.n_tokens, ubatch.n_seqs };
-        bool resv_full_pre = false;
-        if (resv_full > 0 && (ggml_backend_sched_get_n_copies(sched.get()) > 1 || resv_full == 2) &&
+        const bool want_resv_full =
+            resv_full > 0 && (ggml_backend_sched_get_n_copies(sched.get()) > 1 || resv_full == 2) &&
             mctx && ubatch.n_seqs > 0 && ubatch.n_tokens / ubatch.n_seqs > 32 &&
             !(resv_full_sched == sched.get() && resv_full_n == ggml_backend_sched_get_n_reserves(sched.get())) &&
-            std::find(resv_full_bad.begin(), resv_full_bad.end(), resv_shape) == resv_full_bad.end()) {
-            mctx->set_n_kv_min(UINT32_MAX);
-            ggml_backend_sched_reset(sched.get());
-            auto * res_rsv = gf_res_reserve.get();
-            res_rsv->reset();
-            ggml_cgraph * gf_rsv = nullptr;
-            try {
-                gf_rsv = model.build_graph(graph_params(res_rsv, ubatch, mctx, gtype));
-            } catch (const std::exception &) {
-                gf_rsv = nullptr;
-            }
-            mctx->set_n_kv_min(0);
-            if (gf_rsv && ggml_backend_sched_reserve(sched.get(), gf_rsv)) {
-                resv_full_sched = sched.get();
-                resv_full_n     = ggml_backend_sched_get_n_reserves(sched.get());
-                resv_full_pre   = true;
-            }
-            res_rsv->reset();
-        }
+            std::find(resv_full_bad.begin(), resv_full_bad.end(), resv_shape) == resv_full_bad.end();
 
         ggml_backend_sched_reset(sched.get());
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
@@ -2252,6 +2234,46 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
             ret = GGML_STATUS_FAILED;
             return nullptr;
+        }
+
+        bool resv_full_pre = false;
+        if (want_resv_full) {
+            const int n_nodes_cur = ggml_graph_n_nodes(gf);
+            mctx->set_n_kv_min(UINT32_MAX);
+            ggml_backend_sched_reset(sched.get());
+            auto * res_rsv = gf_res_reserve.get();
+            res_rsv->reset();
+            ggml_cgraph * gf_rsv = nullptr;
+            try {
+                gf_rsv = model.build_graph(graph_params(res_rsv, ubatch, mctx, gtype));
+            } catch (const std::exception &) {
+                gf_rsv = nullptr;
+            }
+            mctx->set_n_kv_min(0);
+            // Only pre-reserve when the full-KV graph has the same node topology as the current ubatch
+            // (e.g. sparse-indexer models skip the indexer while n_kv <= top_k, changing node count).
+            if (gf_rsv && ggml_graph_n_nodes(gf_rsv) == n_nodes_cur && ggml_backend_sched_reserve(sched.get(), gf_rsv)) {
+                resv_full_sched = sched.get();
+                resv_full_n     = ggml_backend_sched_get_n_reserves(sched.get());
+                resv_full_pre   = true;
+            }
+            res_rsv->reset();
+
+            // Rebuild gf after resetting sched so tensor backend assignments match gf cleanly.
+            res->reset();
+            ggml_backend_sched_reset(sched.get());
+            ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+            try {
+                gf = model.build_graph(gparams);
+            } catch (const std::exception & err) {
+                LLAMA_LOG_ERROR("%s: failed to rebuild graph: %s\n", __func__, err.what());
+                gf = nullptr;
+            }
+            if (!gf) {
+                LLAMA_LOG_ERROR("%s: failed to reinitialize graph\n", __func__);
+                ret = GGML_STATUS_FAILED;
+                return nullptr;
+            }
         }
 
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
