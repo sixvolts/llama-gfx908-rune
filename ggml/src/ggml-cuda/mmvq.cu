@@ -1972,6 +1972,48 @@ void * ggml_cuda_q8_1_cache_reserve(int device, const ggml_tensor * dst, int64_t
     return slot_ptr;
 }
 
+void * ggml_cuda_q8_1_cache_reserve_2d(int device, const void * data, size_t nbytes, ggml_type type,
+        int64_t ne10, int64_t ne11, int64_t ne10_padded) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || data == nullptr || nbytes == 0) {
+        return nullptr;
+    }
+    auto & c = g_q8_1_cache[device];
+    if (c.buf == nullptr) {
+        return nullptr;
+    }
+    const size_t q8_1_bytes = (size_t)(ne11 * ne10_padded) * sizeof(block_q8_1) / QK8_1;
+    if (q8_1_bytes == 0 || q8_1_bytes > Q8_1_CACHE_SLOT_BYTES) {
+        return nullptr;
+    }
+    ggml_cuda_q8_1_cache_invalidate(device, data, nbytes);
+
+    int slot_idx = -1;
+    for (int ci = 0; ci < c.n_used; ++ci) {
+        if (!c.entries[ci].valid) {
+            slot_idx = ci;
+            break;
+        }
+    }
+    if (slot_idx < 0 && c.n_used < Q8_1_CACHE_SLOTS) {
+        slot_idx = c.n_used++;
+    }
+    if (slot_idx < 0) {
+        slot_idx = c.next_evict;
+        c.next_evict = (c.next_evict + 1) % Q8_1_CACHE_SLOTS;
+    }
+
+    const uintptr_t src_lo = reinterpret_cast<uintptr_t>(data);
+    char * slot_ptr = c.buf + (size_t) slot_idx * Q8_1_CACHE_SLOT_BYTES;
+    c.entries[slot_idx] = {
+        src_lo, src_lo + nbytes,
+        ne10, ne11, 1, 1,
+        ne10, ne10 * ne11, ne10 * ne11,
+        type, slot_ptr, true
+    };
+    c.last_produced_slot = slot_idx;
+    return slot_ptr;
+}
+
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
@@ -2071,6 +2113,7 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+    int64_t s11_q8_override = 0;
     // [TAG_CONVERT_SCRATCH] the producer of src1 may have written the q8_1 rows already
     const void * src1_q8_1_d = ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1);
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
@@ -2092,6 +2135,28 @@ void ggml_cuda_mul_mat_vec_q(
                     break;
                 }
             }
+#if defined(GGML_USE_HIP)
+            // K-slice hit into a full cached row (e.g. Meta TP4 ffn_latent_up K=384 slice of K=1536 rms_norm_f32 output):
+            // safe when mmvq_q8_0_v2 handles the matvec (it bounds every load strictly by kbx < NB).
+            if (src1_q8_1_d == nullptr && GGML_CUDA_CC_IS_CDNA(cc) && src0->type == GGML_TYPE_Q8_0 &&
+                    ids == nullptr && fusion == nullptr && dst->type == GGML_TYPE_F32 &&
+                    ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 && ne11 >= 1 && ne11 <= 8 &&
+                    (ne10 == 384 || ne10 == 640 || ne10 == 1536 || ne10 == 1792 || ne10 == 2048 || ne10 == 2560 || ne10 == 4096)) {
+                for (int ci = 0; ci < qcache.n_used; ++ci) {
+                    const auto & e = qcache.entries[ci];
+                    if (e.valid && e.src_type == src1->type && e.ne10 > ne10 &&
+                            e.ne11 == ne11 && e.ne12 == 1 && e.ne13 == 1 &&
+                            e.s11 == s11 && src_lo >= e.src_lo &&
+                            src_lo + (uintptr_t) ne10 * ts_src1 <= e.src_lo + (uintptr_t) e.ne10 * ts_src1 &&
+                            ((src_lo - e.src_lo) % (QK8_1 * ts_src1)) == 0) {
+                        const int64_t blk_off = (int64_t) ((src_lo - e.src_lo) / (QK8_1 * ts_src1));
+                        src1_q8_1_d     = e.dst_ptr + blk_off * sizeof(block_q8_1);
+                        s11_q8_override = GGML_PAD(e.ne10, MATRIX_ROW_PADDING) / QK8_1;
+                        break;
+                    }
+                }
+            }
+#endif
             if (src1_q8_1_d == nullptr) {
                 int slot_idx = -1;
                 for (int ci = 0; ci < qcache.n_used; ++ci) {
@@ -2127,7 +2192,7 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
-    const int64_t s11 = ne10_padded / QK8_1;
+    const int64_t s11 = s11_q8_override ? s11_q8_override : (ne10_padded / QK8_1);
     const int64_t s1  =  dst->nb[1] / ts_dst;
     const int64_t s02 = src0->nb[2] / ts_src0;
     const int64_t s2  =  dst->nb[2] / ts_dst;
@@ -2155,8 +2220,11 @@ void ggml_cuda_mul_mat_vec_q(
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
 }
 
-bool ggml_cuda_mul_mat_vec_q8_multi(ggml_backend_cuda_context & ctx, ggml_tensor ** nodes, int n_outs) {
+bool ggml_cuda_mul_mat_vec_q8_multi(ggml_backend_cuda_context & ctx, ggml_tensor ** nodes, int n_outs, ggml_tensor * qkv_dst) {
     if (n_outs < 2 || n_outs > GGML_CUDA_MMVQ_Q8_MULTI_MAX) {
+        return false;
+    }
+    if (qkv_dst != nullptr && n_outs < 3) {
         return false;
     }
     const ggml_tensor * src1 = nodes[0]->src[1];
@@ -2177,6 +2245,7 @@ bool ggml_cuda_mul_mat_vec_q8_multi(ggml_backend_cuda_context & ctx, ggml_tensor
 
     ggml_cuda_mmvq_q8_multi_args args{};
     args.n_outs = n_outs;
+    int64_t qkv_offs = 0;
     for (int k = 0; k < n_outs; ++k) {
         const ggml_tensor * dst  = nodes[k];
         const ggml_tensor * src0 = dst->src[0];
@@ -2188,11 +2257,17 @@ bool ggml_cuda_mul_mat_vec_q8_multi(ggml_backend_cuda_context & ctx, ggml_tensor
                 ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
             return false;
         }
-        args.vx[k]             = src0->data;
-        args.dst[k]            = (float *) dst->data;
-        args.nrows[k]          = (int) src0->ne[1];
-        args.stride_row_x[k]   = (int) (src0->nb[1] / ts_src0);
-        args.stride_col_dst[k] = (int) (dst->nb[1] / ts_dst);
+        args.vx[k]           = src0->data;
+        args.nrows[k]        = (int) src0->ne[1];
+        args.stride_row_x[k] = (int) (src0->nb[1] / ts_src0);
+        if (qkv_dst != nullptr && k < 3) {
+            args.dst[k]            = (float *) qkv_dst->data + qkv_offs;
+            args.stride_col_dst[k] = (int) (qkv_dst->nb[1] / ts_dst);
+            qkv_offs              += src0->ne[1];
+        } else {
+            args.dst[k]            = (float *) dst->data;
+            args.stride_col_dst[k] = (int) (dst->nb[1] / ts_dst);
+        }
     }
 
     cudaStream_t stream = ctx.stream();

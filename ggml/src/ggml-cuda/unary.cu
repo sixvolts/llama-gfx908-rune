@@ -1,5 +1,7 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
+#include "common-reduce.cuh"
+#include "mmvq.cuh"
 #include "unary.cuh"
 #include "convert.cuh"
 
@@ -781,6 +783,56 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
 
 /* fused relu + sqr */
 
+static __global__ void relu_sqr_f32_q8_1(
+        const float * __restrict__ x,
+        float *       __restrict__ dst,
+        block_q8_1 *  __restrict__ q8_dst,
+        const int                  ne0,
+        const int                  q8_stride_row) {
+    const int row    = blockIdx.x;
+    const int tid    = threadIdx.x;
+    const int ncols4 = ne0 >> 2;
+
+    const float4 * x4   = reinterpret_cast<const float4 *>(x + (int64_t) row * ne0);
+    float4       * dst4 = reinterpret_cast<float4 *>(dst + (int64_t) row * ne0);
+    block_q8_1   * q8c  = q8_dst + (int64_t) row * q8_stride_row;
+
+    for (int i = tid; i < ncols4; i += blockDim.x) {
+        const float4 xv = x4[i];
+        float4 v;
+        const float rx = fmaxf(xv.x, 0.0f); v.x = rx * rx;
+        const float ry = fmaxf(xv.y, 0.0f); v.y = ry * ry;
+        const float rz = fmaxf(xv.z, 0.0f); v.z = rz * rz;
+        const float rw = fmaxf(xv.w, 0.0f); v.w = rw * rw;
+        dst4[i] = v;
+
+        float amax = fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w));
+        amax = warp_reduce_max<8>(amax);
+        const float  d  = amax / 127.0f;
+        const int8_t q0 = amax == 0.0f ? 0 : (int8_t) roundf(v.x / d);
+        const int8_t q1 = amax == 0.0f ? 0 : (int8_t) roundf(v.y / d);
+        const int8_t q2 = amax == 0.0f ? 0 : (int8_t) roundf(v.z / d);
+        const int8_t q3 = amax == 0.0f ? 0 : (int8_t) roundf(v.w / d);
+        const int sum = warp_reduce_sum<8>((int) q0 + (int) q1 + (int) q2 + (int) q3);
+
+        block_q8_1 * b = q8c + (i >> 3);
+        char4 qv;
+        qv.x = q0; qv.y = q1; qv.z = q2; qv.w = q3;
+        reinterpret_cast<char4 *>(b->qs)[i & 7] = qv;
+        if ((i & 7) == 0) {
+            b->ds = make_half2(d, d * (float) sum);
+        }
+    }
+    for (int ib = ne0 / QK8_1 + tid; ib < q8_stride_row; ib += blockDim.x) {
+        block_q8_1 * b = q8c + ib;
+        b->ds = make_half2(0.0f, 0.0f);
+        #pragma unroll
+        for (int j = 0; j < QK8_1 / 4; ++j) {
+            reinterpret_cast<int *>(b->qs)[j] = 0;
+        }
+    }
+}
+
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node) {
     const ggml_tensor * src = relu_node->src[0];
     cudaStream_t stream = ctx.stream();
@@ -788,6 +840,24 @@ void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_n
     GGML_ASSERT(ggml_is_contiguous(src));
     GGML_ASSERT(src->type == GGML_TYPE_F32 || src->type == GGML_TYPE_F16);
     GGML_ASSERT(src->type == sqr_node->type);
+
+    if (src->type == GGML_TYPE_F32 && ctx.curr_stream_no == 0 && ggml_is_contiguous(sqr_node)) {
+        const int64_t ne0   = sqr_node->ne[0];
+        const int64_t nrows = sqr_node->ne[1] * sqr_node->ne[2] * sqr_node->ne[3];
+        if ((ne0 % QK8_1) == 0 && nrows > 0 && nrows <= 64 &&
+                (((uintptr_t) src->data) & 15) == 0 && (((uintptr_t) sqr_node->data) & 15) == 0) {
+            const int64_t ne0_padded = GGML_PAD(ne0, MATRIX_ROW_PADDING);
+            void * q8_slot = ggml_cuda_q8_1_cache_reserve(ctx.device, sqr_node, ne0_padded);
+            if (q8_slot != nullptr) {
+                const int block_size = (ne0 / 4 <= 256) ? 256 : 512;
+                const ggml_cuda_kernel_launch_params lp(dim3((unsigned int) nrows, 1, 1), dim3(block_size, 1, 1), 0, stream);
+                ggml_cuda_kernel_launch(relu_sqr_f32_q8_1, lp,
+                    (const float *) src->data, (float *) sqr_node->data, static_cast<block_q8_1 *>(q8_slot),
+                    (int) ne0, (int)(ne0_padded / QK8_1));
+                return;
+            }
+        }
+    }
 
     const int k = ggml_nelements(src);
     if (src->type == GGML_TYPE_F16) {

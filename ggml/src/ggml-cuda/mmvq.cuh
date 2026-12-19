@@ -14,11 +14,13 @@ void ggml_cuda_q8_1_cache_invalidate(int device, const void * ptr, size_t nbytes
 void ggml_cuda_q8_1_cache_begin_fuse(int device);
 void ggml_cuda_q8_1_cache_invalidate_post_fuse(int device, const void * ptr, size_t nbytes);
 void * ggml_cuda_q8_1_cache_reserve(int device, const ggml_tensor * dst, int64_t ne00_padded);
+void * ggml_cuda_q8_1_cache_reserve_2d(int device, const void * data, size_t nbytes, ggml_type type,
+        int64_t ne10, int64_t ne11, int64_t ne10_padded);
 
 void ggml_cuda_mul_mat_vec_q(ggml_backend_cuda_context & ctx,
     const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
 
-bool ggml_cuda_mul_mat_vec_q8_multi(ggml_backend_cuda_context & ctx, ggml_tensor ** nodes, int n_outs);
+bool ggml_cuda_mul_mat_vec_q8_multi(ggml_backend_cuda_context & ctx, ggml_tensor ** nodes, int n_outs, ggml_tensor * qkv_dst = nullptr);
 
 void ggml_cuda_op_mul_mat_vec_q(
     ggml_backend_cuda_context & ctx,

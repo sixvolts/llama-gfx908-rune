@@ -40,3 +40,29 @@ bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor 
 void ggml_cuda_op_gated_delta_net_prologue(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
                                            ggml_cuda_gated_delta_net_fused_cache cache,
                                            ggml_cuda_gated_delta_net_prologue pro);
+
+// NemoChonk S_k=128, S_v=64, r-Householder prologue for wave64 CDNA decode:
+// reads raw q/k/v directly from mixed, applies inline L2 norm (q only at ir==r-1),
+// inline softplus+clamp+pad (g only at ir==0), and inline sigmoid(beta).
+struct ggml_cuda_gated_delta_net_r3_prologue {
+    const float * q_raw;      // [128, H, 1, n_tok]
+    const float * k_raw;      // [128, H, r, n_tok]
+    const float * v_raw;      // [64,  H, r, n_tok]
+    int64_t       sq_tok;
+    int64_t       sk_r, sk_tok;
+    int64_t       sv_r, sv_tok;
+    float         eps;
+    float         qk_scale;
+    const float * alpha;      // [H, n_tok]
+    int64_t       s_alpha_tok;
+    const float * dt;         // [H]
+    const float * a;          // [H]
+    float         cmin, cmax;
+    const float * beta;       // [H*r, n_tok]
+    int64_t       s_beta_tok;
+    int           r;
+};
+
+void ggml_cuda_op_gated_delta_net_r3_prologue(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+                                              ggml_cuda_gated_delta_net_fused_cache cache,
+                                              ggml_cuda_gated_delta_net_r3_prologue pro);

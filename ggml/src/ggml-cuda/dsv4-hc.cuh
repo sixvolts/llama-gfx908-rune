@@ -13,3 +13,6 @@ void ggml_cuda_op_dsv4_hc_weights(ggml_backend_cuda_context & ctx, const ggml_te
 // fused DSV4_HC_PRE (hc=3, F32) -> RMS_NORM -> MUL(weight) (+ optional inline Q8_1 cache write)
 void ggml_cuda_op_dsv4_hc_pre_rms_norm_mul(ggml_backend_cuda_context & ctx,
         const ggml_tensor * pre_node, const ggml_tensor * rms_node, ggml_tensor * mul_node);
+// fused DSV4_HC_POST (hc=3, F32, comb F16/F32) -> DSV4_HC_PRE -> RMS_NORM -> MUL(weight) (+ optional inline Q8_1 cache write)
+void ggml_cuda_op_dsv4_hc_post_pre_rms_norm_mul(ggml_backend_cuda_context & ctx,
+        ggml_tensor * post_node, const ggml_tensor * pre_node, const ggml_tensor * rms_node, ggml_tensor * mul_node);

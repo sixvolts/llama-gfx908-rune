@@ -68,6 +68,79 @@ static __global__ void norm_f32(const float * x,
     }
 }
 
+// Fused LayerNorm + mul + add with inline Q8_1 cache output (e.g. indexer_q_norm -> indexer_attn_q_b).
+template <int block_size>
+static __global__ void norm_f32_mul_add_q8_1(
+        const float * __restrict__ x,
+        float *       __restrict__ dst,
+        block_q8_1 *  __restrict__ q8_dst,
+        const float * __restrict__ mul,
+        const float * __restrict__ add,
+        const int                  ncols,
+        const int                  q8_stride_row,
+        const float                eps) {
+    const int row    = blockIdx.x;
+    const int tid    = threadIdx.x;
+    const int ncols4 = ncols >> 2;
+
+    __shared__ float2 s_sum2[32];
+
+    const float4 * x4   = reinterpret_cast<const float4 *>(x + (int64_t) row * ncols);
+    const float4 * mul4 = reinterpret_cast<const float4 *>(mul);
+    const float4 * add4 = reinterpret_cast<const float4 *>(add);
+    float4       * dst4 = reinterpret_cast<float4 *>(dst + (int64_t) row * ncols);
+    block_q8_1   * q8c  = q8_dst + (int64_t) row * q8_stride_row;
+
+    float2 mean_var = make_float2(0.0f, 0.0f);
+    for (int i = tid; i < ncols4; i += block_size) {
+        const float4 v = x4[i];
+        mean_var.x += v.x + v.y + v.z + v.w;
+        mean_var.y += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+
+    mean_var = block_reduce<block_reduce_method::SUM, block_size>(mean_var, s_sum2);
+    const float mean    = mean_var.x / ncols;
+    const float var     = mean_var.y / ncols - mean * mean;
+    const float inv_std = rsqrtf(var + eps);
+
+    for (int i = tid; i < ncols4; i += block_size) {
+        const float4 xv = x4[i];
+        const float4 mv = mul4[i];
+        const float4 av = add4[i];
+        float4 v;
+        v.x = (xv.x - mean) * inv_std * mv.x + av.x;
+        v.y = (xv.y - mean) * inv_std * mv.y + av.y;
+        v.z = (xv.z - mean) * inv_std * mv.z + av.z;
+        v.w = (xv.w - mean) * inv_std * mv.w + av.w;
+        dst4[i] = v;
+
+        float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+        amax = warp_reduce_max<8>(amax);
+        const float  d  = amax / 127.0f;
+        const int8_t q0 = amax == 0.0f ? 0 : (int8_t) roundf(v.x / d);
+        const int8_t q1 = amax == 0.0f ? 0 : (int8_t) roundf(v.y / d);
+        const int8_t q2 = amax == 0.0f ? 0 : (int8_t) roundf(v.z / d);
+        const int8_t q3 = amax == 0.0f ? 0 : (int8_t) roundf(v.w / d);
+        const int sum = warp_reduce_sum<8>((int) q0 + (int) q1 + (int) q2 + (int) q3);
+
+        block_q8_1 * b = q8c + (i >> 3);
+        char4 qv;
+        qv.x = q0; qv.y = q1; qv.z = q2; qv.w = q3;
+        reinterpret_cast<char4 *>(b->qs)[i & 7] = qv;
+        if ((i & 7) == 0) {
+            b->ds = make_half2(d, d * (float) sum);
+        }
+    }
+    for (int ib = ncols / QK8_1 + tid; ib < q8_stride_row; ib += block_size) {
+        block_q8_1 * b = q8c + ib;
+        b->ds = make_half2(0.0f, 0.0f);
+        #pragma unroll
+        for (int j = 0; j < QK8_1 / 4; ++j) {
+            reinterpret_cast<int *>(b->qs)[j] = 0;
+        }
+    }
+}
+
 template <int block_size>
 static __global__ void group_norm_f32(const float * x, float * dst, const int group_size, const int ne_elements, const float eps) {
     // blockIdx.x: num_groups idx
@@ -872,6 +945,20 @@ void ggml_cuda_op_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_
         const float *       weight_d = (const float *) weight->data;
         if (add) {
             const ggml_tensor * bias = add->src[0] == mul ? add->src[1] : add->src[0];
+            if (ctx.curr_stream_no == 0 && ne02 == 1 && ne03 == 1 && ne01 >= 1 && ne01 <= MMVQ_MAX_BATCH_SIZE &&
+                    s01 == ne00 && (ne00 % QK8_1) == 0 && ne00 >= 256 && ggml_is_contiguous(add) &&
+                    (((uintptr_t) src0_d) & 15) == 0 && (((uintptr_t) dst_d) & 15) == 0 &&
+                    (((uintptr_t) weight_d) & 15) == 0 && (((uintptr_t) bias->data) & 15) == 0) {
+                const int64_t ne00_padded = GGML_PAD(ne00, MATRIX_ROW_PADDING);
+                void * q8_slot = ggml_cuda_q8_1_cache_reserve(ctx.device, add, ne00_padded);
+                if (q8_slot != nullptr) {
+                    const ggml_cuda_kernel_launch_params lp(dim3((unsigned int) ne01, 1, 1), dim3(512, 1, 1), 0, stream);
+                    ggml_cuda_kernel_launch(norm_f32_mul_add_q8_1<512>, lp,
+                        src0_d, dst_d, static_cast<block_q8_1 *>(q8_slot), weight_d, (const float *) bias->data,
+                        (int) ne00, (int)(ne00_padded / QK8_1), eps);
+                    return;
+                }
+            }
             norm_f32_cuda<true, true>(src0_d, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream, weight_d,
                                       (const float *) bias->data);
         } else {

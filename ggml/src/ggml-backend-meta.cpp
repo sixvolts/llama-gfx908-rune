@@ -3469,6 +3469,65 @@ static bool ggml_backend_meta_cpy_tensor_async(
     return true;
 }
 
+static void ggml_backend_meta_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params) {
+    GGML_UNUSED(backend);
+    if (!params || !params->add_alloc_dep) {
+        return;
+    }
+    // Alloc-deps only (no node reordering, no extra scratch): prevent compute-buffer aliasing that blocks
+    // per-GPU fusion of MoE weighted reduction and DSV4_HC_POST + DSV4_HC_PRE + RMS_NORM + MUL on Meta TP.
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        ggml_tensor * n0 = cgraph->nodes[i];
+        if (n0->op == GGML_OP_MUL && n0->ne[1] >= 2 && n0->ne[1] <= 16 && n0->ne[0] > 1 && n0->src[0] && n0->src[1]) {
+            ggml_tensor * experts = nullptr;
+            ggml_tensor * weights = nullptr;
+            if (ggml_are_same_shape(n0->src[0], n0) && n0->src[1]->ne[0] == 1 && n0->src[1]->ne[1] == n0->ne[1]) {
+                experts = n0->src[0];
+                weights = n0->src[1];
+            } else if (ggml_are_same_shape(n0->src[1], n0) && n0->src[0]->ne[0] == 1 && n0->src[0]->ne[1] == n0->ne[1]) {
+                experts = n0->src[1];
+                weights = n0->src[0];
+            }
+            if (experts && weights) {
+                const int n_exp = (int) n0->ne[1];
+                int mul_count = 1;
+                ggml_tensor * expert_scale = nullptr;
+                if (i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_MUL &&
+                        ggml_are_same_shape(cgraph->nodes[i + 1], n0) &&
+                        (cgraph->nodes[i + 1]->src[0] == n0 || cgraph->nodes[i + 1]->src[1] == n0)) {
+                    ggml_tensor * w2 = cgraph->nodes[i + 1]->src[0] == n0 ? cgraph->nodes[i + 1]->src[1] : cgraph->nodes[i + 1]->src[0];
+                    if (w2 && w2->ne[0] == 1 && w2->ne[1] == n_exp) {
+                        expert_scale = weights;
+                        weights      = w2;
+                        mul_count    = 2;
+                    }
+                }
+                const int last_idx = i + 2 * n_exp + mul_count - 2;
+                if (last_idx < cgraph->n_nodes && cgraph->nodes[last_idx]->op == GGML_OP_ADD &&
+                        cgraph->nodes[last_idx]->ne[0] == experts->ne[0]) {
+                    ggml_tensor * dst = cgraph->nodes[last_idx];
+                    params->add_alloc_dep(params->user_data, experts, dst);
+                    params->add_alloc_dep(params->user_data, weights, dst);
+                    if (expert_scale) {
+                        params->add_alloc_dep(params->user_data, expert_scale, dst);
+                    }
+                    i = last_idx;
+                    continue;
+                }
+            }
+        }
+        if (i + 3 < cgraph->n_nodes &&
+                n0->op == GGML_OP_DSV4_HC_POST &&
+                cgraph->nodes[i + 1]->op == GGML_OP_DSV4_HC_PRE &&
+                cgraph->nodes[i + 2]->op == GGML_OP_RMS_NORM &&
+                cgraph->nodes[i + 3]->op == GGML_OP_MUL &&
+                cgraph->nodes[i + 1]->src[0] == n0 &&
+                cgraph->nodes[i + 2]->src[0] == cgraph->nodes[i + 1]) {
+            params->add_alloc_dep(params->user_data, n0->src[1], cgraph->nodes[i + 3]);
+        }
+    }
+}
+
 static const ggml_backend_i ggml_backend_meta_i = {
     /* .get_name                = */ ggml_backend_meta_get_name,
     /* .free                    = */ ggml_backend_meta_free,
@@ -3485,7 +3544,7 @@ static const ggml_backend_i ggml_backend_meta_i = {
     /* .graph_compute           = */ ggml_backend_meta_graph_compute,
     /* .event_record            = */ ggml_backend_meta_event_record,
     /* .event_wait              = */ ggml_backend_meta_event_wait,
-    /* .graph_optimize          = */ nullptr,
+    /* .graph_optimize          = */ ggml_backend_meta_graph_optimize,
 };
 
 bool ggml_backend_is_meta(ggml_backend_t backend) {

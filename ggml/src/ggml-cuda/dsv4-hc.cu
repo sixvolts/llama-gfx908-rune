@@ -610,6 +610,256 @@ static __global__ void dsv4_hc_post_hc3_f32_vec4(
         xv.w * p2 + r0.w * c20 + r1.w * c21 + r2.w * c22);
 }
 
+// Fused DSV4_HC_POST (hc == 3, F32) -> DSV4_HC_PRE -> RMS_NORM -> MUL(norm_w) (+ optional inline Q8_1 cache write).
+// Writes both updated streams (post_dst) and normalized next-sublayer input (mul_dst + q8_dst) in one pass.
+template <int block_size, int vpt, bool do_q8, typename TComb>
+static __global__ void dsv4_hc_post_pre_rms_norm_mul_hc3_f32(
+        const float * __restrict__ x,
+        const float * __restrict__ residual,
+        const float * __restrict__ post_w,
+        const TComb * __restrict__ comb,
+        float *       __restrict__ post_dst,
+        const float * __restrict__ pre_w,
+        const float * __restrict__ norm_w,
+        float *       __restrict__ mul_dst,
+        block_q8_1 *  __restrict__ q8_dst,
+        int                        n_embd,
+        int64_t                    sx1_4,
+        int64_t                    sr1_4,
+        int64_t                    sr2_4,
+        int64_t                    sp0,
+        int64_t                    sp1,
+        int64_t                    sc0,
+        int64_t                    sc1,
+        int64_t                    sc2,
+        int64_t                    spd1_4,
+        int64_t                    spd2_4,
+        int64_t                    sw0,
+        int64_t                    sw1,
+        int64_t                    sd1_4,
+        int64_t                    q8_stride_row,
+        float                      hc_scale,
+        float                      eps) {
+    const int it     = blockIdx.x;
+    const int tid    = threadIdx.x;
+    const int ncols4 = n_embd / 4;
+
+    __shared__ float s_sum[32];
+
+    const float p0 = post_w[0 * sp0 + it * sp1];
+    const float p1 = post_w[1 * sp0 + it * sp1];
+    const float p2 = post_w[2 * sp0 + it * sp1];
+
+    const int64_t c_base = it * sc2;
+    auto load_c = [&](int64_t r, int64_t c) -> float {
+        const TComb v = comb[r * sc0 + c * sc1 + c_base];
+        if constexpr (std::is_same<TComb, half>::value) {
+            return __half2float(v);
+        } else {
+            return v;
+        }
+    };
+    const float c00 = load_c(0, 0), c01 = load_c(0, 1), c02 = load_c(0, 2);
+    const float c10 = load_c(1, 0), c11 = load_c(1, 1), c12 = load_c(1, 2);
+    const float c20 = load_c(2, 0), c21 = load_c(2, 1), c22 = load_c(2, 2);
+
+    const float w0 = pre_w[0 * sw0 + it * sw1] * hc_scale;
+    const float w1 = pre_w[1 * sw0 + it * sw1] * hc_scale;
+    const float w2 = pre_w[2 * sw0 + it * sw1] * hc_scale;
+
+    const float4 * x4    = reinterpret_cast<const float4 *>(x) + it * sx1_4;
+    const float4 * r4    = reinterpret_cast<const float4 *>(residual) + it * sr2_4;
+    float4       * pd4   = reinterpret_cast<float4 *>(post_dst) + it * spd2_4;
+    const float4 * nw4   = reinterpret_cast<const float4 *>(norm_w);
+    float4       * mdst4 = reinterpret_cast<float4 *>(mul_dst) + it * sd1_4;
+
+    float4 xs[vpt];
+    float  tmp = 0.0f;
+
+    #pragma unroll
+    for (int k = 0; k < vpt; ++k) {
+        const int i = tid + k * block_size;
+        if (i < ncols4) {
+            const float4 xv = x4[i];
+            const float4 r0 = r4[i];
+            const float4 r1 = r4[i + sr1_4];
+            const float4 r2 = r4[i + 2 * sr1_4];
+
+            const float4 d0 = make_float4(
+                xv.x * p0 + r0.x * c00 + r1.x * c01 + r2.x * c02,
+                xv.y * p0 + r0.y * c00 + r1.y * c01 + r2.y * c02,
+                xv.z * p0 + r0.z * c00 + r1.z * c01 + r2.z * c02,
+                xv.w * p0 + r0.w * c00 + r1.w * c01 + r2.w * c02);
+            const float4 d1 = make_float4(
+                xv.x * p1 + r0.x * c10 + r1.x * c11 + r2.x * c12,
+                xv.y * p1 + r0.y * c10 + r1.y * c11 + r2.y * c12,
+                xv.z * p1 + r0.z * c10 + r1.z * c11 + r2.z * c12,
+                xv.w * p1 + r0.w * c10 + r1.w * c11 + r2.w * c12);
+            const float4 d2 = make_float4(
+                xv.x * p2 + r0.x * c20 + r1.x * c21 + r2.x * c22,
+                xv.y * p2 + r0.y * c20 + r1.y * c21 + r2.y * c22,
+                xv.z * p2 + r0.z * c20 + r1.z * c21 + r2.z * c22,
+                xv.w * p2 + r0.w * c20 + r1.w * c21 + r2.w * c22);
+
+            pd4[i]              = d0;
+            pd4[i + spd1_4]     = d1;
+            pd4[i + 2 * spd1_4] = d2;
+
+            float4 v;
+            v.x = d0.x * w0 + d1.x * w1 + d2.x * w2;
+            v.y = d0.y * w0 + d1.y * w1 + d2.y * w2;
+            v.z = d0.z * w0 + d1.z * w1 + d2.z * w2;
+            v.w = d0.w * w0 + d1.w * w1 + d2.w * w2;
+            xs[k] = v;
+            tmp += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+    }
+
+    tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+    const float inv_rms = rsqrtf(tmp / (float) n_embd + eps);
+
+    #pragma unroll
+    for (int k = 0; k < vpt; ++k) {
+        const int i = tid + k * block_size;
+        if (i < ncols4) {
+            const float4 m = nw4[i];
+            float4 r;
+            r.x = xs[k].x * inv_rms * m.x;
+            r.y = xs[k].y * inv_rms * m.y;
+            r.z = xs[k].z * inv_rms * m.z;
+            r.w = xs[k].w * inv_rms * m.w;
+            mdst4[i] = r;
+            if constexpr (do_q8) {
+                xs[k] = r;
+            }
+        }
+    }
+
+    if constexpr (do_q8) {
+        block_q8_1 * q8c = q8_dst + it * q8_stride_row;
+        #pragma unroll
+        for (int k = 0; k < vpt; ++k) {
+            const int  i     = tid + k * block_size;
+            const bool valid = i < ncols4;
+            const float4 v   = valid ? xs[k] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+            float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+            amax = warp_reduce_max<8>(amax);
+
+            const float  d  = amax / 127.0f;
+            const int8_t q0 = amax == 0.0f ? 0 : (int8_t) roundf(v.x / d);
+            const int8_t q1 = amax == 0.0f ? 0 : (int8_t) roundf(v.y / d);
+            const int8_t q2 = amax == 0.0f ? 0 : (int8_t) roundf(v.z / d);
+            const int8_t q3 = amax == 0.0f ? 0 : (int8_t) roundf(v.w / d);
+
+            const int sum = warp_reduce_sum<8>((int) q0 + (int) q1 + (int) q2 + (int) q3);
+
+            if (valid) {
+                block_q8_1 * b = q8c + (i >> 3);
+                char4 qv;
+                qv.x = q0; qv.y = q1; qv.z = q2; qv.w = q3;
+                reinterpret_cast<char4 *>(b->qs)[i & 7] = qv;
+                if ((i & 7) == 0) {
+                    b->ds = make_half2(d, d * (float) sum);
+                }
+            }
+        }
+        for (int ib = n_embd / QK8_1 + tid; ib < (int) q8_stride_row; ib += block_size) {
+            block_q8_1 * b = q8c + ib;
+            b->ds = make_half2(0.0f, 0.0f);
+            #pragma unroll
+            for (int j = 0; j < QK8_1 / 4; ++j) {
+                reinterpret_cast<int *>(b->qs)[j] = 0;
+            }
+        }
+    }
+}
+
+template <int block_size, int vpt, typename TComb>
+static void launch_dsv4_hc_post_pre_rms_norm_mul(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * x, const ggml_tensor * residual, const ggml_tensor * post_w, const ggml_tensor * comb,
+        ggml_tensor * post_dst, const ggml_tensor * pre_w, const ggml_tensor * norm_w, ggml_tensor * mul_dst,
+        block_q8_1 * q8_dst, int64_t q8_stride_row, float hc_scale, float eps) {
+    const int64_t n_embd   = x->ne[0];
+    const int64_t n_tokens = x->ne[1];
+    const int64_t sx1_4    = (int64_t)(x->nb[1] / sizeof(float4));
+    const int64_t sr1_4    = (int64_t)(residual->nb[1] / sizeof(float4));
+    const int64_t sr2_4    = (int64_t)(residual->nb[2] / sizeof(float4));
+    const int64_t sp0      = (int64_t)(post_w->nb[0] / sizeof(float));
+    const int64_t sp1      = post_w->ne[1] == 1 ? 0 : (int64_t)(post_w->nb[1] / sizeof(float));
+    const int64_t sc0      = (int64_t)(comb->nb[0] / sizeof(TComb));
+    const int64_t sc1      = (int64_t)(comb->nb[1] / sizeof(TComb));
+    const int64_t sc2      = comb->ne[2] > 1 ? (int64_t)(comb->nb[2] / sizeof(TComb)) : 0;
+    const int64_t spd1_4   = (int64_t)(post_dst->nb[1] / sizeof(float4));
+    const int64_t spd2_4   = (int64_t)(post_dst->nb[2] / sizeof(float4));
+    const int64_t sw0      = (int64_t)(pre_w->nb[0] / sizeof(float));
+    const int64_t sw1      = pre_w->ne[1] == 1 ? 0 : (int64_t)(pre_w->nb[1] / sizeof(float));
+    const int64_t sd1_4    = (int64_t)(mul_dst->nb[1] / sizeof(float4));
+
+    const ggml_cuda_kernel_launch_params lp(dim3((unsigned int) n_tokens, 1, 1), dim3(block_size, 1, 1), 0, ctx.stream());
+    if (q8_dst != nullptr) {
+        ggml_cuda_kernel_launch(dsv4_hc_post_pre_rms_norm_mul_hc3_f32<block_size, vpt, true, TComb>, lp,
+            (const float *) x->data, (const float *) residual->data, (const float *) post_w->data, (const TComb *) comb->data,
+            (float *) post_dst->data, (const float *) pre_w->data, (const float *) norm_w->data, (float *) mul_dst->data,
+            q8_dst, (int) n_embd, sx1_4, sr1_4, sr2_4, sp0, sp1, sc0, sc1, sc2, spd1_4, spd2_4, sw0, sw1, sd1_4,
+            q8_stride_row, hc_scale, eps);
+    } else {
+        ggml_cuda_kernel_launch(dsv4_hc_post_pre_rms_norm_mul_hc3_f32<block_size, vpt, false, TComb>, lp,
+            (const float *) x->data, (const float *) residual->data, (const float *) post_w->data, (const TComb *) comb->data,
+            (float *) post_dst->data, (const float *) pre_w->data, (const float *) norm_w->data, (float *) mul_dst->data,
+            nullptr, (int) n_embd, sx1_4, sr1_4, sr2_4, sp0, sp1, sc0, sc1, sc2, spd1_4, spd2_4, sw0, sw1, sd1_4,
+            0, hc_scale, eps);
+    }
+}
+
+void ggml_cuda_op_dsv4_hc_post_pre_rms_norm_mul(ggml_backend_cuda_context & ctx,
+        ggml_tensor * post_node, const ggml_tensor * pre_node, const ggml_tensor * rms_node, ggml_tensor * mul_node) {
+    const ggml_tensor * x        = post_node->src[0];
+    const ggml_tensor * residual = post_node->src[1];
+    const ggml_tensor * post_w   = post_node->src[2];
+    const ggml_tensor * comb     = post_node->src[3];
+    const ggml_tensor * pre_w    = pre_node->src[1];
+    const ggml_tensor * norm_w   = (mul_node->src[0] == rms_node) ? mul_node->src[1] : mul_node->src[0];
+
+    const int64_t n_embd   = x->ne[0];
+    const int64_t n_tokens = x->ne[1];
+    const float   hc_scale = ggml_get_op_params_f32(pre_node, 0);
+    float         eps      = 0.0f;
+    memcpy(&eps, rms_node->op_params, sizeof(float));
+
+    block_q8_1 * q8_dst        = nullptr;
+    int64_t      q8_stride_row = 0;
+    if (ctx.curr_stream_no == 0 && n_tokens <= MMVQ_MAX_BATCH_SIZE && (n_embd % QK8_1) == 0 &&
+            ggml_is_contiguous(mul_node)) {
+        const int64_t n_embd_padded = GGML_PAD(n_embd, MATRIX_ROW_PADDING);
+        void * q8_slot = ggml_cuda_q8_1_cache_reserve(ctx.device, mul_node, n_embd_padded);
+        if (q8_slot != nullptr) {
+            q8_dst        = static_cast<block_q8_1 *>(q8_slot);
+            q8_stride_row = n_embd_padded / QK8_1;
+        }
+    }
+
+    auto dispatch = [&](auto comb_tag) {
+        using TComb = decltype(comb_tag);
+        if (n_embd == 3072) {
+            launch_dsv4_hc_post_pre_rms_norm_mul<768, 1, TComb>(ctx, x, residual, post_w, comb, post_node, pre_w, norm_w, mul_node, q8_dst, q8_stride_row, hc_scale, eps);
+        } else if (n_embd <= 4096) {
+            launch_dsv4_hc_post_pre_rms_norm_mul<1024, 1, TComb>(ctx, x, residual, post_w, comb, post_node, pre_w, norm_w, mul_node, q8_dst, q8_stride_row, hc_scale, eps);
+        } else if (n_embd <= 6144) {
+            launch_dsv4_hc_post_pre_rms_norm_mul<768, 2, TComb>(ctx, x, residual, post_w, comb, post_node, pre_w, norm_w, mul_node, q8_dst, q8_stride_row, hc_scale, eps);
+        } else {
+            GGML_ASSERT(n_embd <= 8192);
+            launch_dsv4_hc_post_pre_rms_norm_mul<512, 4, TComb>(ctx, x, residual, post_w, comb, post_node, pre_w, norm_w, mul_node, q8_dst, q8_stride_row, hc_scale, eps);
+        }
+    };
+    if (comb->type == GGML_TYPE_F16) {
+        dispatch(half{});
+    } else {
+        dispatch(float{});
+    }
+}
+
 template <typename T>
 static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * weights_scale) {
     const ggml_tensor * x = dst->src[0];
