@@ -1240,6 +1240,7 @@ struct ggml_backend_sched {
     int n_copies;
     int cur_copy;
     int next_copy;
+    int64_t n_reserves;
     ggml_backend_event_t events[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_MAX_COPIES];
     struct ggml_tensor ** graph_inputs;
     int n_graph_inputs;
@@ -2235,6 +2236,7 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             GGML_LOG_ERROR("%s: failed to reserve graph buffers\n", __func__);
             return false;
         }
+        sched->n_reserves++;
 
         if (shared && ggml_backend_sched_get_buffers_size(sched) > size_prev) {
             ggml_backend_sched_on_realloc(sched, backend_ids_changed, graph_size_changed);
@@ -2680,6 +2682,7 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
     if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
         return false;
     }
+    sched->n_reserves++;
 
     ggml_backend_sched_reset(sched);
 
@@ -2793,6 +2796,11 @@ int ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched) {
 int ggml_backend_sched_get_n_copies(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     return sched->n_copies;
+}
+
+int64_t ggml_backend_sched_get_n_reserves(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    return sched->n_reserves;
 }
 
 int ggml_backend_sched_get_n_backends(ggml_backend_sched_t sched) {

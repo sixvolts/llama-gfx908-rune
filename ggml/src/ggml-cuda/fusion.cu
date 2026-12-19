@@ -685,6 +685,7 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
     args.softmax         = false;
     args.delayed_softmax = false;
     args.prob_bias       = false;
+    args.bias_on_logits  = false;
     args.norm            = false;
     args.norm_bias       = false;
     args.n_groups        = 0;
@@ -730,11 +731,15 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
             return false;
         }
 
-        // src of bias add is the unreshaped probs (-2 instead of -1)
-        const ggml_tensor * selection = nodes[node_idx - 2];
-        if (nodes[node_idx]->op == GGML_OP_ADD && nodes[node_idx]->src[0] == selection) {
-            args.prob_bias = true;
-            selection = nodes[node_idx];
+        // src of bias add is either the unreshaped probs (-2) or the raw logits (router_bias_on_logits, e.g. NemoChonk)
+        const ggml_tensor * probs_unreshaped = nodes[node_idx - 2];
+        const ggml_tensor * raw_logits       = args.sqrt_softplus ? nodes[node_idx - 3]->src[0] : probs_unreshaped->src[0];
+        const ggml_tensor * selection        = probs_unreshaped;
+        if (nodes[node_idx]->op == GGML_OP_ADD &&
+                (nodes[node_idx]->src[0] == probs_unreshaped || nodes[node_idx]->src[0] == raw_logits)) {
+            args.prob_bias      = true;
+            args.bias_on_logits = (nodes[node_idx]->src[0] == raw_logits);
+            selection           = nodes[node_idx];
             node_idx++;
         }
 

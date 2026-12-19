@@ -966,7 +966,7 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
     auto it = cuda_graphs.find(first_node_ptr);
     if (it == cuda_graphs.end()) {
         // Bound per-device multi-shape graph cache (e.g. MTP draft vs process shapes, c1..c6 batches)
-        constexpr size_t MAX_CACHED_GRAPHS = 16;
+        constexpr size_t MAX_CACHED_GRAPHS = 48;
         if (cuda_graphs.size() >= MAX_CACHED_GRAPHS) {
             auto victim = cuda_graphs.begin();
             for (auto vit = cuda_graphs.begin(); vit != cuda_graphs.end(); ++vit) {

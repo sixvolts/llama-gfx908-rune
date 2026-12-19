@@ -135,7 +135,7 @@ void ggml_cuda_op_softcap_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor 
 
     const int64_t ne0   = dst->ne[0];
     const int64_t nrows = dst->ne[1] * dst->ne[2] * dst->ne[3];
-    if (ctx.curr_stream_no == 0 && (ne0 % QK8_1) == 0 && nrows <= 32 &&
+    if (ctx.curr_stream_no == 0 && (ne0 % QK8_1) == 0 && nrows <= 64 &&
             (((uintptr_t) src0_d) & 15) == 0 && (((uintptr_t) dst_d) & 15) == 0 &&
             ggml_is_contiguous(dst)) {
         const int64_t ne0_padded = GGML_PAD(ne0, MATRIX_ROW_PADDING);

@@ -431,6 +431,7 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
+    void set_n_kv_min(uint32_t n) override { n_kv_min = n; }
 
     ggml_type type_k() const;
     ggml_type type_v() const;
@@ -508,4 +509,5 @@ private:
 
     // see llama_kv_cache::get_n_kv_rows
     uint32_t n_kv_rows = 0;
+    uint32_t n_kv_min  = 0;
 };

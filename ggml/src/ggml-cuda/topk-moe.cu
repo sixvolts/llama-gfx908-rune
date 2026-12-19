@@ -13,6 +13,7 @@ struct topk_moe_config {
     bool  use_sqrt_softplus;
     bool  with_norm;
     bool  delayed_softmax;
+    bool  bias_on_logits;
     int   n_groups;
     int   n_group_used;
     float norm_bias;
@@ -191,11 +192,17 @@ __global__ void topk_moe_cuda(const float *         logits,
         wt[i] = -INFINITY;
     }
 
+    [[maybe_unused]] float raw_wt[has_bias ? experts_per_thread : 1];
+
     ggml_cuda_pdl_sync();
 #pragma unroll
     for (int i = 0; i < n_experts; i += warp_size) {
         const int expert  = i + threadIdx.x;
-        wt[i / warp_size] = (n_experts % warp_size == 0 || expert < n_experts) ? logits[expert] : -INFINITY;
+        const float v     = (n_experts % warp_size == 0 || expert < n_experts) ? logits[expert] : -INFINITY;
+        wt[i / warp_size] = v;
+        if constexpr (has_bias) {
+            raw_wt[i / warp_size] = v;
+        }
     }
 
     // Weights and IDs can alias logits, so wait until every row in the block reads its logits.
@@ -235,8 +242,9 @@ __global__ void topk_moe_cuda(const float *         logits,
 #pragma unroll
         for (int i = 0; i < n_experts; i += warp_size) {
             const int expert = i + threadIdx.x;
+            const float base = config.bias_on_logits ? raw_wt[i / warp_size] : wt[i / warp_size];
             selection_wt[i / warp_size] =
-                (n_experts % warp_size == 0 || expert < n_experts) ? wt[i / warp_size] + bias[expert] : -INFINITY;
+                (n_experts % warp_size == 0 || expert < n_experts) ? base + bias[expert] : -INFINITY;
             if (__isnanf(selection_wt[i / warp_size])) {
                 selection_wt[i / warp_size] = -FLT_MAX;
             }
@@ -410,11 +418,12 @@ topk_moe_512_sigmoid_bias_bitonic(
     const int lane = t & 63;      // 0..63
     const float * row_logits = logits + (int64_t) row * 512;
 
-    float w = 1.0f / (1.0f + expf(-row_logits[t]));
+    const float raw = row_logits[t];
+    float w = 1.0f / (1.0f + expf(-raw));
     if (__isnanf(w)) {
         w = -FLT_MAX;
     }
-    float my_sel = w + bias[t];
+    float my_sel = (config.bias_on_logits ? raw : w) + bias[t];
     if (__isnanf(my_sel)) {
         my_sel = -FLT_MAX;
     }
@@ -663,6 +672,7 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     config.use_sqrt_softplus = args.sqrt_softplus;
     config.with_norm         = with_norm;
     config.delayed_softmax   = args.delayed_softmax;
+    config.bias_on_logits    = args.bias_on_logits;
     config.n_groups          = args.n_groups;
     config.n_group_used      = args.n_group_used;
     config.norm_bias         = norm_bias;

@@ -3244,10 +3244,24 @@ const llama_ubatch & llama_kv_cache_context::get_ubatch() const {
 }
 
 uint32_t llama_kv_cache_context::get_n_kv() const {
+    if (n_kv_min > (uint32_t) n_kv && kv) {
+        static const uint32_t kv_reserve_max = [] {
+            const char * e = getenv("LLAMA_KV_RESERVE_MAX");
+            return e ? (uint32_t) std::max(0, atoi(e)) : 0u;
+        }();
+        const uint32_t cap = kv_reserve_max > 0 ? std::min(kv->get_size(), kv_reserve_max) : kv->get_size();
+        return std::max((uint32_t) n_kv, std::min(n_kv_min, cap));
+    }
     return n_kv;
 }
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {
+    if (n_kv_min > 0 && n_kv_rows > 0) {
+        const uint32_t eff_n_kv = get_n_kv();
+        if (eff_n_kv > n_kv_rows) {
+            return eff_n_kv;
+        }
+    }
     return n_kv_rows;
 }
 
@@ -3260,11 +3274,11 @@ ggml_type llama_kv_cache_context::type_v() const {
 }
 
 ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il) const {
-    return kv->get_k(ctx, il, n_kv, sinfos[i_cur]);
+    return kv->get_k(ctx, il, get_n_kv(), sinfos[i_cur]);
 }
 
 ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) const {
-    return kv->get_v(ctx, il, n_kv, sinfos[i_cur]);
+    return kv->get_v(ctx, il, get_n_kv(), sinfos[i_cur]);
 }
 
 ggml_tensor * llama_kv_cache_context::get_k_scale(int32_t il) const {

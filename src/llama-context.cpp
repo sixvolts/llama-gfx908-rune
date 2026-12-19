@@ -2202,6 +2202,38 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         gf_res_prev_active = nullptr;
         res->reset();
 
+        // LLAMA_PP_RESERVE_FULL (default 1, =0 disables): on multi-stage pipelines (n_copies > 1), when the
+        // scheduler's reservation is stale for prompt graphs, pre-reserve at full KV reserve cap (LLAMA_KV_RESERVE_MAX)
+        // before allocating, eliminating per-LLAMA_KV_PAD_PREFILL pipeline drains across all stages.
+        static const int resv_full = [] {
+            const char * e = getenv("LLAMA_PP_RESERVE_FULL");
+            return e ? atoi(e) : 1;
+        }();
+        const std::pair<uint32_t, uint32_t> resv_shape = { ubatch.n_tokens, ubatch.n_seqs };
+        bool resv_full_pre = false;
+        if (resv_full > 0 && (ggml_backend_sched_get_n_copies(sched.get()) > 1 || resv_full == 2) &&
+            mctx && ubatch.n_seqs > 0 && ubatch.n_tokens / ubatch.n_seqs > 32 &&
+            !(resv_full_sched == sched.get() && resv_full_n == ggml_backend_sched_get_n_reserves(sched.get())) &&
+            std::find(resv_full_bad.begin(), resv_full_bad.end(), resv_shape) == resv_full_bad.end()) {
+            mctx->set_n_kv_min(UINT32_MAX);
+            ggml_backend_sched_reset(sched.get());
+            auto * res_rsv = gf_res_reserve.get();
+            res_rsv->reset();
+            ggml_cgraph * gf_rsv = nullptr;
+            try {
+                gf_rsv = model.build_graph(graph_params(res_rsv, ubatch, mctx, gtype));
+            } catch (const std::exception &) {
+                gf_rsv = nullptr;
+            }
+            mctx->set_n_kv_min(0);
+            if (gf_rsv && ggml_backend_sched_reserve(sched.get(), gf_rsv)) {
+                resv_full_sched = sched.get();
+                resv_full_n     = ggml_backend_sched_get_n_reserves(sched.get());
+                resv_full_pre   = true;
+            }
+            res_rsv->reset();
+        }
+
         ggml_backend_sched_reset(sched.get());
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
 
@@ -2230,6 +2262,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             }
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
+        }
+
+        if (resv_full_pre && ggml_backend_sched_get_n_reserves(sched.get()) != resv_full_n) {
+            resv_full_bad.push_back(resv_shape);
+            resv_full_sched = nullptr;
+            LLAMA_LOG_WARN("%s: LLAMA_PP_RESERVE_FULL: prompt graph (n_tokens %u, n_seqs %u) did not fit full reservation, disabled for this shape\n",
+                __func__, ubatch.n_tokens, ubatch.n_seqs);
         }
 
         gf_res_prev_active = res;
@@ -3329,15 +3368,18 @@ void llama_context::output_reorder() {
             assert(sampling.probs_count.size() > 0);
             assert(sampling.candidates_count.size() > 0);
 
-            for (uint64_t k = 0; k < n_vocab; ++k) {
+            const uint64_t n_swap_logits = std::max(sampling.logits_count[i0], sampling.logits_count[i1]);
+            for (uint64_t k = 0; k < n_swap_logits; ++k) {
                 std::swap(sampling.logits.data[i0*n_vocab + k], sampling.logits.data[i1*n_vocab + k]);
             }
 
-            for (uint64_t k = 0; k < n_vocab; ++k) {
+            const uint64_t n_swap_probs = std::max(sampling.probs_count[i0], sampling.probs_count[i1]);
+            for (uint64_t k = 0; k < n_swap_probs; ++k) {
                 std::swap(sampling.probs.data[i0*n_vocab + k], sampling.probs.data[i1*n_vocab + k]);
             }
 
-            for (uint64_t k = 0; k < n_vocab; ++k) {
+            const uint64_t n_swap_cands = std::max(sampling.candidates_count[i0], sampling.candidates_count[i1]);
+            for (uint64_t k = 0; k < n_swap_cands; ++k) {
                 std::swap(sampling.candidates.data[i0*n_vocab + k], sampling.candidates.data[i1*n_vocab + k]);
             }
 

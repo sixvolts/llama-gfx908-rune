@@ -12,6 +12,7 @@ struct ggml_cuda_topk_moe_args {
     bool softmax{};
     bool delayed_softmax{};
     bool prob_bias{};
+    bool bias_on_logits{}; // add bias to raw logits before gating (e.g. NemoChonk router_bias_space="logit")
     bool norm{};
     bool norm_bias{};    // the weight sum gets SCALE (sum + bias) instead of CLAMP
     bool scale{};

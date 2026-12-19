@@ -1177,9 +1177,13 @@ private:
 
     // LLAMA_SPEC_DEFER: run deferred draft-mtp catch-up on a dedicated worker thread so GPU 1 (ctx_dft)
     // processes view k asynchronously while the target hive (ctx_tgt) computes view k+1 in parallel.
+    // LLAMA_CKPT_SPEC_MARKER (default 1, =0 disables): mid-prompt checkpoints push a marker onto spec_q
+    // instead of blocking on spec_flush(), capturing ctx_dft + spec state when catch-up reaches that point.
     struct spec_deferred_view {
         common_batch batch;
         uint64_t     seq = 0;
+        std::shared_ptr<common_prompt_checkpoint> ckpt;
+        int          ckpt_slot = -1;
     };
     std::deque<spec_deferred_view> spec_q;
     mutable std::mutex             spec_mtx;
@@ -1208,6 +1212,11 @@ private:
         return d;
     }
 
+    static bool spec_ckpt_marker_on() {
+        static const bool on = !getenv("LLAMA_CKPT_SPEC_MARKER") || atoi(getenv("LLAMA_CKPT_SPEC_MARKER")) != 0;
+        return on;
+    }
+
     void spec_worker_ensure() {
         if (spec_thread.joinable()) {
             return;
@@ -1228,10 +1237,19 @@ private:
                 }
                 std::exception_ptr err;
                 try {
-                    const bool ok = common_speculative_process_seq(spec.get(), item.batch, item.seq);
-                    if (!ok) {
-                        SRV_ERR("%s", "failed to process speculative batch\n");
-                        throw std::runtime_error("failed to process speculative batch");
+                    if (item.ckpt) {
+                        if (ctx_dft) {
+                            item.ckpt->update_dft(ctx_dft, item.ckpt_slot, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                        }
+                        if (spec) {
+                            common_speculative_get_state(spec.get(), item.ckpt_slot, item.ckpt->data_spec);
+                        }
+                    } else {
+                        const bool ok = common_speculative_process_seq(spec.get(), item.batch, item.seq);
+                        if (!ok) {
+                            SRV_ERR("%s", "failed to process speculative batch\n");
+                            throw std::runtime_error("failed to process speculative batch");
+                        }
                     }
                 } catch (...) {
                     err = std::current_exception();
@@ -1307,7 +1325,12 @@ private:
         queue_tasks.yield_to_queue([&]() {
             std::unique_lock<std::mutex> lk(spec_mtx);
             spec_cv_done.wait(lk, [&]() {
-                const int in_flight = (int) spec_q.size() + (spec_working ? 1 : 0);
+                int in_flight = spec_working ? 1 : 0;
+                for (const auto & qv : spec_q) {
+                    if (!qv.ckpt) {
+                        in_flight++;
+                    }
+                }
                 return in_flight <= max_in_flight;
             });
             if (spec_err && spec_q.empty() && !spec_working) {
@@ -3146,8 +3169,10 @@ private:
     }
 
     // n_tokens_cur: the number of tokens added to the batch for the current slot
-    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
-        if (spec_busy()) {
+    // final: this batch completes the prompt (keep synchronous flush so draft catch-up overlaps the last ubatches)
+    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, bool final = false) {
+        const bool use_marker = spec_ckpt_marker_on() && !final && ctx_dft && spec && spec_defer_depth() >= 1 && spec_busy();
+        if (spec_busy() && !use_marker) {
             spec_flush();
         }
         const int id_task = slot.task->id;
@@ -3214,9 +3239,21 @@ private:
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
         cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-        cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-        // stash the draft's speculative state with the checkpoint
-        common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+        if (use_marker) {
+            spec_worker_ensure();
+            spec_deferred_view m;
+            m.ckpt      = ckpt;
+            m.ckpt_slot = slot.id;
+            {
+                std::lock_guard<std::mutex> lk(spec_mtx);
+                spec_q.push_back(std::move(m));
+            }
+            spec_cv_work.notify_one();
+        } else {
+            cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            // stash the draft's speculative state with the checkpoint
+            common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+        }
 
         slot.prompt.checkpoints.push_back(std::move(ckpt));
 
@@ -3716,6 +3753,10 @@ private:
                     if (nwrite == 0) {
                         send_error(task, "Unable to save slot", ERROR_TYPE_SERVER);
                         break;
+                    }
+
+                    if (spec_busy()) {
+                        spec_flush();
                     }
 
                     size_t nwrite_ckpt = 0;
@@ -4388,6 +4429,9 @@ private:
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
+                            /* .top_k    = */ slot.task->params.sampling.top_k,
+                            /* .top_p    = */ slot.task->params.sampling.top_p,
+                            /* .min_p    = */ slot.task->params.sampling.min_p,
                         };
 
                         drafting.push_back(&slot);
@@ -4748,6 +4792,9 @@ private:
                                 auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
 
                                 if (reuse.ckpt) {
+                                    if (spec_busy()) {
+                                        spec_flush();
+                                    }
                                     const auto & cur = *reuse.ckpt;
 
                                     // restore the context checkpoint
@@ -5088,7 +5135,7 @@ private:
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
                     //       yet processed and therefore it is not part of the checkpoint.
                     if (do_checkpoint) {
-                        create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
+                        create_checkpoint(slot, n_tokens_cur, pos_min, pos_max, slot.state == SLOT_STATE_DONE_PROMPT);
                     }
                 }
 

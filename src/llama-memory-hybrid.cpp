@@ -272,6 +272,12 @@ llama_memory_status llama_memory_hybrid_context::get_status() const {
     return status;
 }
 
+void llama_memory_hybrid_context::set_n_kv_min(uint32_t n) {
+    if (ctx_attn) {
+        ctx_attn->set_n_kv_min(n);
+    }
+}
+
 const llama_ubatch & llama_memory_hybrid_context::get_ubatch() const {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
     return ubatches[i_next];

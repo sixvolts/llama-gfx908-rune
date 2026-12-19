@@ -643,6 +643,18 @@ llama_memory_status llama_memory_hybrid_idx_context::get_status() const {
     return res;
 }
 
+void llama_memory_hybrid_idx_context::set_n_kv_min(uint32_t n) {
+    llama_memory_hybrid_context::set_n_kv_min(n);
+    if (ctx_idx) {
+        ctx_idx->set_n_kv_min(n);
+        if (n > 0 && get_idx()->get_n_kv() != get_attn()->get_n_kv()) {
+            const uint32_t m = std::min(get_idx()->get_n_kv(), get_attn()->get_n_kv());
+            llama_memory_hybrid_context::set_n_kv_min(m);
+            ctx_idx->set_n_kv_min(m);
+        }
+    }
+}
+
 bool llama_memory_hybrid_idx_context::kpool_track() const {
     // Derived from mem instead of being cached.
     return mem != nullptr && mem->get_mem_idx() != nullptr && mem->get_kpool() > 0 && !ns_ubatch.empty();

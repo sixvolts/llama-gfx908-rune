@@ -196,6 +196,7 @@ public:
     bool apply() override;
 
     llama_memory_status get_status() const override;
+    void set_n_kv_min(uint32_t n) override;
 
     //
     // llama_memory_hybrid_idx_context specific API

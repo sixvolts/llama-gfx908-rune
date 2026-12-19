@@ -564,4 +564,9 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+
+    // LLAMA_PP_RESERVE_FULL: track last full-n_kv prompt reservation to avoid per-pad-step pipeline drains
+    const void * resv_full_sched = nullptr;
+    int64_t      resv_full_n     = -1;
+    std::vector<std::pair<uint32_t, uint32_t>> resv_full_bad;
 };

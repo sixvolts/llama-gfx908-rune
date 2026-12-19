@@ -5,6 +5,7 @@
 #include "common-fastdiv.cuh"
 #include "common-math.cuh"
 #include "mmvq.cuh"
+#include "mmvq-q8.cuh"
 #include "convert.cuh"
 #include "quantize.cuh"
 #include "fusion.cuh"
@@ -1611,6 +1612,18 @@ static void mul_mat_vec_q_switch_type(
                  nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
             break;
         case GGML_TYPE_Q8_0:
+            if (!ids && !fusion.x_bias && !fusion.gate && !fusion.x_scale && !fusion.gate_scale &&
+                    type_dst == GGML_TYPE_F32 && nrows_x == nrows_dst && nsamples_x == 1 && nsamples_dst == 1) {
+                if (ggml_cuda_mmvq_q8_smallk(vx, vy, (float *) dst, ncols_x, nrows_x, ncols_dst,
+                        stride_row_x, stride_col_y, stride_col_dst,
+                        nchannels_x, nchannels_y, nchannels_dst,
+                        stride_channel_x, stride_channel_y, stride_channel_dst, stream) ||
+                    ggml_cuda_mmvq_q8_v2(vx, vy, (float *) dst, ncols_x, nrows_x, ncols_dst,
+                        stride_row_x, stride_col_y, stride_col_dst,
+                        nchannels_x, nchannels_y, nchannels_dst, nsamples_x, nsamples_dst, stream)) {
+                    break;
+                }
+            }
             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q8_0>
                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
@@ -1720,7 +1733,7 @@ static void mul_mat_vec_q_switch_type(
 // Per-device persistent Q8_1 activation cache for MMVQ (HIP-graph safe: fixed device slot addresses).
 // Cleared at graph_compute start/end and invalidated whenever any node writes to overlapping memory.
 static constexpr int    Q8_1_CACHE_SLOTS      = 32;
-static constexpr size_t Q8_1_CACHE_SLOT_BYTES = 262144; // 256 KiB (covers batch 1..4 MoE routed/shared activations incl. unsharded GPU)
+static constexpr size_t Q8_1_CACHE_SLOT_BYTES = 524288; // 512 KiB (covers up to 60 rows x 7168 MoE activations incl. n=4..6)
 
 struct ggml_cuda_q8_1_cache_entry {
     uintptr_t src_lo;

@@ -31,15 +31,20 @@
 #define SPEC_VOCAB_MAX_SIZE_DIFFERENCE  128
 #define SPEC_VOCAB_CHECK_START_TOKEN_ID 5
 
-// Rebuild seq_id's draft sampler at the target's temperature: rejection weighs q against p, so
-// both have to sample alike. Only temp and seed carry over; the draft keeps its own top_k.
+// Rebuild seq_id's draft sampler to match the target's sampling distribution (temp, seed, top_k, top_p, min_p):
+// rejection weighs q against p, so matching the filter thresholds maximizes acceptance.
+// top_k is capped at 64 to keep GPU top-k + host rejection transfer tiny.
 static void spec_retune(
         std::vector<common_sampler_ptr> & smpls,
         std::vector<common_params_sampling> & cfg,
-        const llama_model * model,
+        llama_context * ctx_dft,
+        std::vector<llama_sampler *> * backend_chains,
         llama_seq_id seq_id,
         float temp,
-        uint32_t seed) {
+        uint32_t seed,
+        int32_t top_k,
+        float top_p,
+        float min_p) {
     if (cfg.size() != smpls.size()) {
         const size_t n_old = cfg.size();
         cfg.resize(smpls.size());
@@ -50,24 +55,51 @@ static void spec_retune(
         }
     }
 
+    const int32_t eff_top_k = top_k > 0 ? std::min<int32_t>(top_k, 64) : 64;
     auto & cur = cfg[seq_id];
 
-    if (cur.temp == temp && cur.seed == seed) {
+    if (cur.temp == temp && cur.seed == seed && cur.top_k == eff_top_k &&
+            cur.top_p == top_p && cur.min_p == min_p) {
         return;
     }
 
-    cur.temp = temp;
-    cur.seed = seed;
+    const bool top_k_changed = (cur.top_k != eff_top_k);
+    cur.temp  = temp;
+    cur.seed  = seed;
+    cur.top_k = eff_top_k;
+    cur.top_p = top_p;
+    cur.min_p = min_p;
 
     common_params_sampling sparams;
     sparams.no_perf  = false;
-    sparams.top_k    = 10;
+    sparams.top_k    = eff_top_k;
+    sparams.top_p    = cur.top_p;
+    sparams.min_p    = cur.min_p;
     sparams.temp     = cur.temp;
     // must be explicit, the default reseeds at random; mixed so it differs from the target's
     sparams.seed     = cur.seed == LLAMA_DEFAULT_SEED ? cur.seed : cur.seed ^ 0x85ebca6bu;
-    sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_TEMPERATURE };
+    sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K };
+    if (cur.top_p < 1.0f) {
+        sparams.samplers.push_back(COMMON_SAMPLER_TYPE_TOP_P);
+    }
+    if (cur.min_p > 0.0f) {
+        sparams.samplers.push_back(COMMON_SAMPLER_TYPE_MIN_P);
+    }
+    sparams.samplers.push_back(COMMON_SAMPLER_TYPE_TEMPERATURE);
 
-    smpls[seq_id].reset(common_sampler_init(model, sparams));
+    smpls[seq_id].reset(common_sampler_init(llama_get_model(ctx_dft), sparams));
+
+    // Keep the backend top_k chain in sync with eff_top_k so GPU top-k does not truncate below target top_k.
+    if (top_k_changed && backend_chains != nullptr && (size_t) seq_id < backend_chains->size() && (*backend_chains)[seq_id] != nullptr) {
+        llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+        llama_sampler_chain_add(chain, llama_sampler_init_top_k(eff_top_k));
+        if (llama_set_sampler(ctx_dft, seq_id, chain)) {
+            llama_sampler_free((*backend_chains)[seq_id]);
+            (*backend_chains)[seq_id] = chain;
+        } else {
+            llama_sampler_free(chain);
+        }
+    }
 }
 
 const std::map<std::string, common_speculative_type> common_speculative_type_from_name_map = {
@@ -378,7 +410,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
             // result_q is only set when the caller wants rejection, so it also gates the retune
             if (dp.result_q) {
-                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed);
+                spec_retune(smpls, smpls_cfg, ctx_dft, nullptr, seq_id, dp.temp, dp.seed, dp.top_k, dp.top_p, dp.min_p);
             }
 
             // a reset reseeds the chain, which breaks probabilistic drafting
@@ -2378,7 +2410,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             // result_q is only set when the caller wants rejection, so it also gates the retune
             if (dp.result_q) {
-                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed);
+                spec_retune(smpls, smpls_cfg, ctx_dft, &backend_chains, seq_id, dp.temp, dp.seed, dp.top_k, dp.top_p, dp.min_p);
             }
 
             // a reset reseeds the chain, which breaks probabilistic drafting
