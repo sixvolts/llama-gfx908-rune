@@ -3208,10 +3208,19 @@ bool llama_kv_cache_context::apply() {
         const char * e = getenv("LLAMA_KV_PAD_PREFILL");
         return e ? (uint32_t) std::max(0, atoi(e)) : 0u;
     }();
+    static const uint32_t kv_pad_decode = [] {
+        const char * e = getenv("LLAMA_KV_PAD_DECODE");
+        return e ? (uint32_t) std::max(0, atoi(e)) : 0u;
+    }();
     if (kv_pad_prefill > 0 && ubatches[i_cur].n_tokens > 32) {
         n_kv = std::min(kv->get_size(), std::max(kv_pad_prefill, (uint32_t) GGML_PAD((uint32_t) n_kv, kv_pad_prefill)));
         if (n_kv_rows > 0) {
             n_kv_rows = std::min((uint32_t) n_kv, std::max(kv_pad_prefill, (uint32_t) GGML_PAD((uint32_t) n_kv_rows, kv_pad_prefill)));
+        }
+    } else if (kv_pad_decode > 0 && ubatches[i_cur].n_tokens <= 32) {
+        n_kv = std::min(kv->get_size(), std::max(kv_pad_decode, (uint32_t) GGML_PAD((uint32_t) n_kv, kv_pad_decode)));
+        if (n_kv_rows > 0) {
+            n_kv_rows = std::min((uint32_t) n_kv, std::max(kv_pad_decode, (uint32_t) GGML_PAD((uint32_t) n_kv_rows, kv_pad_decode)));
         }
     }
 

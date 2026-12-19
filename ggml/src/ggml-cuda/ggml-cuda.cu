@@ -1562,7 +1562,7 @@ struct ggml_backend_cuda_comm_context {
 
 #ifdef USE_CUDA_GRAPH
     static constexpr int MAX_WHOLE_GRAPHS = 16;
-    static constexpr int MAX_SEEN_FPS     = 16;
+    static constexpr int MAX_SEEN_FPS     = 32;
     struct whole_graph_entry {
         uint64_t        last_uid    = 0;
         uint64_t        fp_lo       = 0;
@@ -1578,6 +1578,7 @@ struct ggml_backend_cuda_comm_context {
         uint64_t inval_epoch = 0;
         size_t   n_sub       = 0;
         uint64_t tick        = 0;
+        uint32_t count       = 0;
     };
     whole_graph_entry whole_graphs[MAX_WHOLE_GRAPHS];
     seen_fp_entry     seen_fps[MAX_SEEN_FPS];
@@ -2518,7 +2519,7 @@ struct ggml_cuda_stage_slot {
 
 struct ggml_cuda_stage_ring {
     static constexpr int    N_SMALL      = 24;
-    static constexpr int    N_LARGE      = 6;
+    static constexpr int    N_LARGE      = 5;
     static constexpr size_t SMALL_THRESH = 256 << 10; // 256 KiB
     std::mutex           mtx;
     ggml_cuda_stage_slot small_slots[N_SMALL];
@@ -2555,7 +2556,7 @@ static bool ggml_cuda_cpy_host_staged(
     if (s.size < nbytes) {
         static const size_t min_large_bytes = [] {
             const char * e = getenv("GGML_CUDA_STAGE_RING_MIN_MB");
-            return e ? (size_t) std::max(1, atoi(e)) << 20 : (size_t) 64 << 20;
+            return e ? (size_t) std::max(1, atoi(e)) << 20 : (size_t) 128 << 20;
         }();
         const size_t min_cap = is_small ? ggml_cuda_stage_ring::SMALL_THRESH : min_large_bytes;
         const size_t new_cap = std::max(min_cap, std::max(nbytes, s.size + s.size / 2));
@@ -2605,7 +2606,7 @@ static bool ggml_cuda_host_to_dev_staged(
     if (s.size < nbytes) {
         static const size_t min_large_bytes = [] {
             const char * e = getenv("GGML_CUDA_STAGE_RING_MIN_MB");
-            return e ? (size_t) std::max(1, atoi(e)) << 20 : (size_t) 64 << 20;
+            return e ? (size_t) std::max(1, atoi(e)) << 20 : (size_t) 128 << 20;
         }();
         const size_t min_cap = is_small ? ggml_cuda_stage_ring::SMALL_THRESH : min_large_bytes;
         const size_t new_cap = std::max(min_cap, std::max(nbytes, s.size + s.size / 2));
@@ -2771,7 +2772,9 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 #ifdef GGML_USE_HIP
         if (max_graph_tokens > 0) {
             if ((node->op == GGML_OP_MUL_MAT_ID && node->ne[2] > max_graph_tokens) ||
-                (node->op == GGML_OP_ROPE && node->src[1] != nullptr && node->src[1]->ne[0] > max_graph_tokens)) {
+                (node->op == GGML_OP_ROPE && node->src[1] != nullptr && node->src[1]->ne[0] > max_graph_tokens) ||
+                (node->op == GGML_OP_MUL_MAT && node->ne[2] == 1 && node->ne[3] == 1 && node->ne[1] > max_graph_tokens) ||
+                (node->op == GGML_OP_SSM_SCAN && node->src[1] != nullptr && node->src[1]->ne[2] > max_graph_tokens)) {
                 use_cuda_graph = false;
                 break;
             }
@@ -3263,22 +3266,36 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         if (graph_compatible) {
             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
 
+            static const int min_warmup_runs = [] {
+                const char * e = getenv("GGML_CUDA_GRAPH_MIN_RUNS");
+#ifdef GGML_USE_HIP
+                return e ? std::max(1, atoi(e)) : 4;
+#else
+                return e ? std::max(1, atoi(e)) : 1;
+#endif
+            }();
             if (!graph->warmup_complete) {
-                // Warmup: need at least 2 calls with no property change on the 2nd call
+                // Warmup: require consecutive calls with no property change before capturing
                 if (!properties_changed) {
-                    graph->warmup_complete = true;
-                    if (ggml_cuda_graph_debug_enabled()) {
-                        GGML_LOG_DEBUG("%s: CUDA graph warmup complete\n", __func__);
+                    graph->warmup_runs++;
+                    if (graph->warmup_runs >= min_warmup_runs) {
+                        graph->warmup_complete = true;
+                        if (ggml_cuda_graph_debug_enabled()) {
+                            GGML_LOG_DEBUG("%s: CUDA graph warmup complete\n", __func__);
+                        }
+                        use_cuda_graph = true;
+                        cuda_graph_update_required = true;
                     }
-                    use_cuda_graph = true;
-                    cuda_graph_update_required = true;
+                } else {
+                    graph->warmup_runs = 0;
                 }
-                // else: properties changed or first call - execute directly (use_cuda_graph stays false)
+                // else: properties changed or still warming up - execute directly (use_cuda_graph stays false)
             } else {
                 // Post-warmup: normal CUDA graph operation
                 if (properties_changed) {
                     // Properties changed - reset warmup, execute directly until stable again
                     graph->warmup_complete = false;
+                    graph->warmup_runs = 0;
                     if (ggml_cuda_graph_debug_enabled()) {
                         GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
                     }
@@ -3404,9 +3421,11 @@ static bool ggml_backend_cuda_comm_p2p_whole_graph_prepare(
     }
 
     // Track seen structural fingerprints so alternating shapes (e.g. MTP draft/process or varying
-    // verification batch sizes) still capture after 1 warmup run even when graph_uid changed.
+    // verification batch sizes) still capture once hot even when graph_uid changed, while short
+    // transient shapes (e.g. 8-token warmups or batch tails) skip throwaway multi-GPU captures.
     bool seen_before = false;
     int  seen_slot   = 0;
+    uint32_t seen_count = 0;
     uint64_t seen_oldest = UINT64_MAX;
     for (int s = 0; s < ggml_backend_cuda_comm_context::MAX_SEEN_FPS; ++s) {
         const auto & sf = comm_ctx->seen_fps[s];
@@ -3421,12 +3440,18 @@ static bool ggml_backend_cuda_comm_p2p_whole_graph_prepare(
         }
     }
     if (!seen_before) {
-        comm_ctx->seen_fps[seen_slot] = { h1, h2, cur_epoch, n_subgraphs, ++comm_ctx->whole_graph_lru_clock };
+        comm_ctx->seen_fps[seen_slot] = { h1, h2, cur_epoch, n_subgraphs, ++comm_ctx->whole_graph_lru_clock, 1u };
+        seen_count = 1u;
     } else {
         comm_ctx->seen_fps[seen_slot].tick = ++comm_ctx->whole_graph_lru_clock;
+        seen_count = ++comm_ctx->seen_fps[seen_slot].count;
     }
 
-    if (!allow_capture && !seen_before) {
+    static const uint32_t wg_min_runs = [] {
+        const char * e = getenv("GGML_META_WHOLE_GRAPH_MIN_RUNS");
+        return e ? (uint32_t) std::max(1, atoi(e)) : 3u;
+    }();
+    if (!allow_capture && seen_count <= wg_min_runs) {
         return false;
     }
 
@@ -3442,7 +3467,7 @@ static bool ggml_backend_cuda_comm_p2p_whole_graph_prepare(
             if (i + 1 < n_subgraphs) {
                 ggml_tensor * ar = cg->nodes[cg->n_nodes - 1];
                 const int64_t ne = ggml_nelements(ar);
-                if (ar->type != GGML_TYPE_F32 || ne < 0 || ne > 16384 ||
+                if (ar->type != GGML_TYPE_F32 || ne < 0 || ne > 131072 ||
                         (ne > 0 && (!ggml_is_contiguously_allocated(ar) ||
                                     ((uintptr_t) ar->data & 0xF) != 0 ||
                                     (ggml_nbytes(ar) & 0xF) != 0))) {
@@ -3473,7 +3498,12 @@ static bool ggml_backend_cuda_comm_p2p_whole_graph_prepare(
         auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(comm_ctx->backends[r]->context);
         CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
     }
-    comm_ctx->destroy_whole_graph_slot(slot);
+    {
+#ifdef GGML_USE_HIP
+        std::lock_guard<std::mutex> hip_graph_lock(ggml_hip_graph_compile_mtx);
+#endif
+        comm_ctx->destroy_whole_graph_slot(slot);
+    }
 
     auto & entry = comm_ctx->whole_graphs[slot];
     for (size_t r = 0; r < n; ++r) {
@@ -3484,6 +3514,9 @@ static bool ggml_backend_cuda_comm_p2p_whole_graph_prepare(
         cudaError_t rc = cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed);
         if (rc != cudaSuccess) {
             (void) cudaGetLastError();
+#ifdef GGML_USE_HIP
+            std::lock_guard<std::mutex> hip_graph_lock(ggml_hip_graph_compile_mtx);
+#endif
             comm_ctx->destroy_whole_graph_slot(slot);
             comm_ctx->whole_graph_failed_uid = graph_uid;
             return false;
@@ -3507,25 +3540,30 @@ static bool ggml_backend_cuda_comm_p2p_whole_graph_prepare(
         }
         ggml_cuda_q8_1_cache_clear(cuda_ctx->device);
 
-        cudaGraph_t graph = nullptr;
-        rc = cudaStreamEndCapture(cuda_ctx->stream(), &graph);
-        if (!ar_ok || rc != cudaSuccess || graph == nullptr) {
-            if (graph != nullptr) {
-                CUDA_CHECK(cudaGraphDestroy(graph));
+        {
+#ifdef GGML_USE_HIP
+            std::lock_guard<std::mutex> hip_graph_lock(ggml_hip_graph_compile_mtx);
+#endif
+            cudaGraph_t graph = nullptr;
+            rc = cudaStreamEndCapture(cuda_ctx->stream(), &graph);
+            if (!ar_ok || rc != cudaSuccess || graph == nullptr) {
+                if (graph != nullptr) {
+                    CUDA_CHECK(cudaGraphDestroy(graph));
+                }
+                (void) cudaGetLastError();
+                comm_ctx->destroy_whole_graph_slot(slot);
+                comm_ctx->whole_graph_failed_uid = graph_uid;
+                return false;
             }
-            (void) cudaGetLastError();
-            comm_ctx->destroy_whole_graph_slot(slot);
-            comm_ctx->whole_graph_failed_uid = graph_uid;
-            return false;
-        }
 
-        rc = cudaGraphInstantiate(&entry.exec[r], graph, nullptr, nullptr, 0);
-        CUDA_CHECK(cudaGraphDestroy(graph));
-        if (rc != cudaSuccess) {
-            (void) cudaGetLastError();
-            comm_ctx->destroy_whole_graph_slot(slot);
-            comm_ctx->whole_graph_failed_uid = graph_uid;
-            return false;
+            rc = cudaGraphInstantiate(&entry.exec[r], graph, nullptr, nullptr, 0);
+            CUDA_CHECK(cudaGraphDestroy(graph));
+            if (rc != cudaSuccess) {
+                (void) cudaGetLastError();
+                comm_ctx->destroy_whole_graph_slot(slot);
+                comm_ctx->whole_graph_failed_uid = graph_uid;
+                return false;
+            }
         }
     }
 

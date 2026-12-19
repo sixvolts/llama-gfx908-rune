@@ -3125,12 +3125,16 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             for (size_t i = 0; i < n_sub; i++) {
                 ggml_cgraph * cg = bcj.cgraphs[i].cgraph_main;
                 backend_ctx->whole_graph_subgraphs[j * n_sub + i] = cg;
-                if (i + 1 < n_sub && ggml_nelements(cg->nodes[cg->n_nodes - 1]) > 16384) {
+                if (i + 1 < n_sub && ggml_nelements(cg->nodes[cg->n_nodes - 1]) > 131072) {
                     all_small = false;
                 }
             }
         }
-        const bool allow_capture = (!needs_rebuild && backend_ctx->whole_graph_stable_runs >= 1);
+        static const size_t wg_min_runs = [] {
+            const char * e = getenv("GGML_META_WHOLE_GRAPH_MIN_RUNS");
+            return e ? (size_t) std::max(1, atoi(e)) : (size_t) 3;
+        }();
+        const bool allow_capture = (!needs_rebuild && backend_ctx->whole_graph_stable_runs >= wg_min_runs);
         if (all_small && backend_ctx->comm_p2p_whole_graph_prepare(
                 backend_ctx->comm_ctx, cgraph->uid, backend_ctx->whole_graph_subgraphs.data(), n_sub, allow_capture)) {
             return backend_ctx->dispatch_whole_graph_exec_parallel();
@@ -3151,7 +3155,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 ggml_cgraph * cgraph_ij = backend_ctx->backend_configs[j].cgraphs[i].cgraph_main;
                 ggml_tensor * node_ij = cgraph_ij->nodes[cgraph_ij->n_nodes - 1];
                 backend_ctx->ar_tensors_flat[i * n_backends + j] = node_ij;
-                if (ggml_nelements(node_ij) > 16384) {
+                if (ggml_nelements(node_ij) > 131072) {
                     all_small = false;
                 }
             }
@@ -3231,12 +3235,13 @@ struct ggml_meta_stage_slot {
     size_t                            capacity = 0;
     ggml_backend_event_t              d2h_done = nullptr;
     std::vector<ggml_backend_event_t> h2d_done;
+    std::vector<uint8_t>              h2d_recorded;
     bool                              in_use   = false;
 };
 
 struct ggml_meta_stage_ring {
     static constexpr size_t N_SMALL       = 24;
-    static constexpr size_t N_LARGE       = 6;
+    static constexpr size_t N_LARGE       = 5;
     static constexpr size_t SMALL_THRESH  = 256 << 10; // 256 KiB
     std::mutex           mtx;
     ggml_meta_stage_slot small_slots[N_SMALL];
@@ -3328,8 +3333,11 @@ static bool ggml_backend_meta_cpy_tensor_async(
         : ring.large_slots[ring.next_large++ % ggml_meta_stage_ring::N_LARGE];
 
     if (slot.in_use) {
-        for (ggml_backend_event_t ev : slot.h2d_done) {
-            ggml_backend_event_synchronize(ev);
+        for (size_t j = 0; j < slot.h2d_done.size(); j++) {
+            if (j < slot.h2d_recorded.size() && slot.h2d_recorded[j]) {
+                ggml_backend_event_synchronize(slot.h2d_done[j]);
+                slot.h2d_recorded[j] = 0;
+            }
         }
     }
 
@@ -3341,6 +3349,7 @@ static bool ggml_backend_meta_cpy_tensor_async(
     }
     if (slot.h2d_done.empty()) {
         slot.h2d_done.resize(n_dst, nullptr);
+        slot.h2d_recorded.assign(n_dst, 0);
         for (size_t j = 0; j < n_dst; j++) {
             slot.h2d_done[j] = ggml_backend_event_new(ggml_backend_get_device(dst_bes[j]));
             if (slot.h2d_done[j] == nullptr) {
@@ -3352,7 +3361,7 @@ static bool ggml_backend_meta_cpy_tensor_async(
     if (slot.capacity < nbytes) {
         static const size_t min_large_bytes = [] {
             const char * e = getenv("GGML_META_STAGE_MIN_MB");
-            return e ? (size_t) std::max(1, atoi(e)) << 20 : (size_t) 64 << 20;
+            return e ? (size_t) std::max(1, atoi(e)) << 20 : (size_t) 128 << 20;
         }();
         const size_t min_cap = is_small ? ggml_meta_stage_ring::SMALL_THRESH : min_large_bytes;
         const size_t new_cap = std::max(min_cap, std::max(nbytes, slot.capacity + slot.capacity / 2));
@@ -3369,21 +3378,58 @@ static bool ggml_backend_meta_cpy_tensor_async(
     }
 
     void * host_ptr = ggml_backend_buffer_get_base(slot.buf);
+    const bool try_p2p_bcast = (!is_small && n_dst > 1);
     if (src_is_cpu) {
         ggml_backend_synchronize(backend_src);
         memcpy(host_ptr, src->data, nbytes);
-        for (size_t j = 0; j < n_dst; j++) {
-            ggml_backend_tensor_set_async(dst_bes[j], dst_ts[j], host_ptr, 0, nbytes);
-            ggml_backend_event_record(slot.h2d_done[j], dst_bes[j]);
+        if (try_p2p_bcast) {
+            ggml_backend_tensor_set_async(dst_bes[0], dst_ts[0], host_ptr, 0, nbytes);
+            ggml_backend_event_record(slot.h2d_done[0], dst_bes[0]);
+            slot.h2d_recorded[0] = 1;
+            for (size_t j = 1; j < n_dst; j++) {
+                if (dst_bes[j]->iface.cpy_tensor_async != nullptr &&
+                        dst_bes[j]->iface.cpy_tensor_async(dst_bes[0], dst_bes[j], dst_ts[0], dst_ts[j])) {
+                    slot.h2d_recorded[j] = 0;
+                } else {
+                    ggml_backend_tensor_set_async(dst_bes[j], dst_ts[j], host_ptr, 0, nbytes);
+                    ggml_backend_event_record(slot.h2d_done[j], dst_bes[j]);
+                    slot.h2d_recorded[j] = 1;
+                }
+            }
+        } else {
+            for (size_t j = 0; j < n_dst; j++) {
+                ggml_backend_tensor_set_async(dst_bes[j], dst_ts[j], host_ptr, 0, nbytes);
+                ggml_backend_event_record(slot.h2d_done[j], dst_bes[j]);
+                slot.h2d_recorded[j] = 1;
+            }
         }
     } else {
         ggml_backend_tensor_get_async(src_simple_be, src_simple_t, host_ptr, 0, nbytes);
         ggml_backend_event_record(slot.d2h_done, src_simple_be);
 
-        for (size_t j = 0; j < n_dst; j++) {
-            ggml_backend_event_wait(dst_bes[j], slot.d2h_done);
-            ggml_backend_tensor_set_async(dst_bes[j], dst_ts[j], host_ptr, 0, nbytes);
-            ggml_backend_event_record(slot.h2d_done[j], dst_bes[j]);
+        if (try_p2p_bcast) {
+            ggml_backend_event_wait(dst_bes[0], slot.d2h_done);
+            ggml_backend_tensor_set_async(dst_bes[0], dst_ts[0], host_ptr, 0, nbytes);
+            ggml_backend_event_record(slot.h2d_done[0], dst_bes[0]);
+            slot.h2d_recorded[0] = 1;
+            for (size_t j = 1; j < n_dst; j++) {
+                if (dst_bes[j]->iface.cpy_tensor_async != nullptr &&
+                        dst_bes[j]->iface.cpy_tensor_async(dst_bes[0], dst_bes[j], dst_ts[0], dst_ts[j])) {
+                    slot.h2d_recorded[j] = 0;
+                } else {
+                    ggml_backend_event_wait(dst_bes[j], slot.d2h_done);
+                    ggml_backend_tensor_set_async(dst_bes[j], dst_ts[j], host_ptr, 0, nbytes);
+                    ggml_backend_event_record(slot.h2d_done[j], dst_bes[j]);
+                    slot.h2d_recorded[j] = 1;
+                }
+            }
+        } else {
+            for (size_t j = 0; j < n_dst; j++) {
+                ggml_backend_event_wait(dst_bes[j], slot.d2h_done);
+                ggml_backend_tensor_set_async(dst_bes[j], dst_ts[j], host_ptr, 0, nbytes);
+                ggml_backend_event_record(slot.h2d_done[j], dst_bes[j]);
+                slot.h2d_recorded[j] = 1;
+            }
         }
     }
     slot.in_use = true;

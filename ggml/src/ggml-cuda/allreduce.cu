@@ -309,7 +309,7 @@ struct ggml_cuda_ar_host_mapping {
 
 static constexpr int    GGML_CUDA_P2P_MAX_RANKS    = 8;
 static constexpr int    GGML_CUDA_P2P_SMALL_SLOTS  = 8;
-static constexpr size_t GGML_CUDA_P2P_SMALL_ELEMS  = 16384;          // 64 KB F32
+static constexpr size_t GGML_CUDA_P2P_SMALL_ELEMS  = 131072;         // 512 KB F32 (covers up to 23 tokens @ n_embd=5632)
 static constexpr int    GGML_CUDA_P2P_LARGE_SLOTS  = 4;
 static constexpr int    GGML_CUDA_P2P_LARGE_BLOCKS = 64;
 static constexpr size_t GGML_CUDA_P2P_LARGE_ELEMS  = 2 * 1024 * 1024; // 8 MB F32 -> 4 MB BF16 per chunk
@@ -1258,15 +1258,16 @@ static bool ggml_cuda_ar_allreduce_p2p(
             auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
             cudaStream_t stream = cuda_ctx->stream();
             float * data = static_cast<float *>(tensors[i]->data);
+            const int nt = (ne >= 8192) ? 1024 : ((ne >= 2048) ? 512 : 256);
             switch (n) {
                 case 2:
-                    ggml_cuda_p2p_ar_small_f32_kernel<2><<<1, 256, 0, stream>>>(data, ptrs, i, (int) ne, compute_flag[i] ? 1 : 0, token);
+                    ggml_cuda_p2p_ar_small_f32_kernel<2><<<1, nt, 0, stream>>>(data, ptrs, i, (int) ne, compute_flag[i] ? 1 : 0, token);
                     break;
                 case 4:
-                    ggml_cuda_p2p_ar_small_f32_kernel<4><<<1, 256, 0, stream>>>(data, ptrs, i, (int) ne, compute_flag[i] ? 1 : 0, token);
+                    ggml_cuda_p2p_ar_small_f32_kernel<4><<<1, nt, 0, stream>>>(data, ptrs, i, (int) ne, compute_flag[i] ? 1 : 0, token);
                     break;
                 case 8:
-                    ggml_cuda_p2p_ar_small_f32_kernel<8><<<1, 256, 0, stream>>>(data, ptrs, i, (int) ne, compute_flag[i] ? 1 : 0, token);
+                    ggml_cuda_p2p_ar_small_f32_kernel<8><<<1, nt, 0, stream>>>(data, ptrs, i, (int) ne, compute_flag[i] ? 1 : 0, token);
                     break;
                 default:
                     return false;
@@ -1420,15 +1421,16 @@ bool ggml_cuda_ar_p2p_launch_rank(
 
     if (op.is_small) {
         const auto & ch = p->p2p_batch_chunks[op.chunk_start];
+        const int nt = (ch.chunk_ne >= 8192) ? 1024 : ((ch.chunk_ne >= 2048) ? 512 : 256);
         switch (n) {
             case 2:
-                ggml_cuda_p2p_ar_small_f32_kernel<2><<<1, 256, 0, stream>>>(base_data, ch.ptrs, rank, (int) ch.chunk_ne, my_active, ch.token);
+                ggml_cuda_p2p_ar_small_f32_kernel<2><<<1, nt, 0, stream>>>(base_data, ch.ptrs, rank, (int) ch.chunk_ne, my_active, ch.token);
                 break;
             case 4:
-                ggml_cuda_p2p_ar_small_f32_kernel<4><<<1, 256, 0, stream>>>(base_data, ch.ptrs, rank, (int) ch.chunk_ne, my_active, ch.token);
+                ggml_cuda_p2p_ar_small_f32_kernel<4><<<1, nt, 0, stream>>>(base_data, ch.ptrs, rank, (int) ch.chunk_ne, my_active, ch.token);
                 break;
             case 8:
-                ggml_cuda_p2p_ar_small_f32_kernel<8><<<1, 256, 0, stream>>>(base_data, ch.ptrs, rank, (int) ch.chunk_ne, my_active, ch.token);
+                ggml_cuda_p2p_ar_small_f32_kernel<8><<<1, nt, 0, stream>>>(base_data, ch.ptrs, rank, (int) ch.chunk_ne, my_active, ch.token);
                 break;
             default:
                 return false;
@@ -1489,7 +1491,7 @@ bool ggml_cuda_ar_p2p_launch_graph_node(
     cudaStream_t stream = cuda_ctx->stream();
     const int my_active = (tensor->flags & GGML_TENSOR_FLAG_COMPUTE) ? 1 : 0;
     float * data = static_cast<float *>(tensor->data);
-    const int nt = (ne >= 2048) ? 512 : 256;
+    const int nt = (ne >= 8192) ? 1024 : ((ne >= 2048) ? 512 : 256);
     switch (n) {
         case 2:
             ggml_cuda_p2p_ar_small_f32_graph_kernel<2><<<1, nt, 0, stream>>>(data, ptrs, p->p2p_dev_counter[rank], rank, (int) ne, my_active);
