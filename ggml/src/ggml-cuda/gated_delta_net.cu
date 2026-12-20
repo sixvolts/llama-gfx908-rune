@@ -612,17 +612,19 @@ gated_delta_net_cuda_w64_s128_r3_pro(
         }
     }
 
-    __shared__ float2 sh_k[4][64];
-    __shared__ float2 sh_q[64];
-    __shared__ float  sh_g_log;
-    __shared__ float  sh_g_val;
-    __shared__ float  sh_beta[4];
+    // Double-buffered LDS cuts barriers in half (2->1 for single-token decode, 8->4 for MTP verify)
+    __shared__ float2 sh_k[2][4][64];
+    __shared__ float2 sh_q[2][64];
+    __shared__ float  sh_g_log[2];
+    __shared__ float  sh_g_val[2];
+    __shared__ float  sh_beta[2][4];
 
     const float dt_h = pro.dt[h_idx];
     const float a_h  = pro.a[h_idx];
     const bool  use_sh = (r <= 4 && blockDim.y >= (unsigned int) (r + 1));
 
     for (int tok = 0; tok < n_seq_tokens; ++tok) {
+        const int     buf     = tok & 1;
         const int64_t tok_idx = (int64_t) sequence * n_seq_tokens + tok;
         const float * k_tok   = pro.k_raw + tok_idx * pro.sk_tok + (int64_t) h_idx * 128;
         const float * v_tok   = pro.v_raw + tok_idx * pro.sv_tok + (int64_t) h_idx * 64 + (col_ok ? col : 0);
@@ -635,9 +637,9 @@ gated_delta_net_cuda_w64_s128_r3_pro(
                 const float k_inv = rsqrtf(k_ss * (1.0f / 128.0f) + pro.eps);
                 k2.x = (k2.x * k_inv) * pro.qk_scale;
                 k2.y = (k2.y * k_inv) * pro.qk_scale;
-                sh_k[warp][lane] = k2;
+                sh_k[buf][warp][lane] = k2;
                 if (lane == 0) {
-                    sh_beta[warp] = 1.0f / (1.0f + expf(-b_tok[warp * H]));
+                    sh_beta[buf][warp] = 1.0f / (1.0f + expf(-b_tok[warp * H]));
                 }
             } else if (warp == r) {
                 float2 q2 = reinterpret_cast<const float2 *>(pro.q_raw + tok_idx * pro.sq_tok + (int64_t) h_idx * 128)[lane];
@@ -645,13 +647,13 @@ gated_delta_net_cuda_w64_s128_r3_pro(
                 const float q_inv = rsqrtf(q_ss * (1.0f / 128.0f) + pro.eps);
                 q2.x = (q2.x * q_inv) * pro.qk_scale;
                 q2.y = (q2.y * q_inv) * pro.qk_scale;
-                sh_q[lane] = q2;
+                sh_q[buf][lane] = q2;
                 if (lane == 0) {
                     const float ax = pro.alpha[tok_idx * pro.s_alpha_tok + h_idx] + dt_h;
                     const float sp = (ax > 20.0f) ? ax : log1pf(expf(ax));
                     const float g0 = fminf(fmaxf(sp * a_h, pro.cmin), pro.cmax);
-                    sh_g_log = g0;
-                    sh_g_val = expf(g0);
+                    sh_g_log[buf] = g0;
+                    sh_g_val[buf] = expf(g0);
                 }
             }
             __syncthreads();
@@ -659,10 +661,10 @@ gated_delta_net_cuda_w64_s128_r3_pro(
             if (col_ok) {
                 for (int ir = 0; ir < r; ++ir) {
                     const int    t        = tok * r + ir;
-                    const float2 k2       = sh_k[ir][lane];
+                    const float2 k2       = sh_k[buf][ir][lane];
                     const float  v_col    = v_tok[ir * pro.sv_r];
-                    const float  g_log    = (ir == 0) ? sh_g_log : 0.0f;
-                    const float  beta_val = sh_beta[ir];
+                    const float  g_log    = (ir == 0) ? sh_g_log[buf] : 0.0f;
+                    const float  beta_val = sh_beta[buf][ir];
 
                     if constexpr (replay) {
                         if (rep.st[0] != nullptr) {
@@ -683,7 +685,7 @@ gated_delta_net_cuda_w64_s128_r3_pro(
 
                     const float kv_col = gdn_w64_reduce_sum<true>(s.x * k2.x + s.y * k2.y);
                     if (ir == 0) {
-                        const float g_val     = sh_g_val;
+                        const float g_val     = sh_g_val[buf];
                         const float delta_col = (v_col - g_val * kv_col) * beta_val;
                         s.x = g_val * s.x + k2.x * delta_col;
                         s.y = g_val * s.y + k2.y * delta_col;
@@ -694,7 +696,7 @@ gated_delta_net_cuda_w64_s128_r3_pro(
                     }
 
                     if (ir == r - 1) {
-                        const float2 q2       = sh_q[lane];
+                        const float2 q2       = sh_q[buf][lane];
                         const float  attn_col = gdn_w64_reduce_sum<false>(s.x * q2.x + s.y * q2.y);
                         if (lane == 63) {
                             attn_data[0] = attn_col * scale;
@@ -705,7 +707,6 @@ gated_delta_net_cuda_w64_s128_r3_pro(
                     attn_data += attn_stride;
                 }
             }
-            __syncthreads();
         } else if (col_ok) {
             const float ax = pro.alpha[tok_idx * pro.s_alpha_tok + h_idx] + dt_h;
             const float sp = (ax > 20.0f) ? ax : log1pf(expf(ax));

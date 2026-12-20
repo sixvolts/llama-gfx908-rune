@@ -472,12 +472,17 @@ __device__ __forceinline__ tile<16, 8, float, DATA_LAYOUT_I_MAJOR> load_f32(cons
 
 template <int K, bool TA = false, bool TB = false, int AR, int AC, int BR, int BC>
 __device__ __forceinline__ void product_f32(acc & c, const matrix_f32<AR, AC> & a, const matrix_f32<BR, BC> & b, int row, int col) {
+    auto at_cur = load_f32<TA>(a, row, 0);
+    auto bt_cur = load_f32<TB>(b, col, 0);
 #pragma unroll
-    for (int k = 0; k < K; k += 8) {
-        const auto at = load_f32<TA>(a, row, k);
-        const auto bt = load_f32<TB>(b, col, k);
-        mma(c, at, bt);
+    for (int k = 8; k < K; k += 8) {
+        const auto at_nxt = load_f32<TA>(a, row, k);
+        const auto bt_nxt = load_f32<TB>(b, col, k);
+        mma(c, at_cur, bt_cur);
+        at_cur = at_nxt;
+        bt_cur = bt_nxt;
     }
+    mma(c, at_cur, bt_cur);
 }
 
 template <int R, int C> __device__ __forceinline__ void store_f32(matrix_f32<R, C> & m, const acc & x, int r, int c) {
@@ -491,12 +496,12 @@ template <int AR, int AC, int BR, int BC>
 __device__ __forceinline__ void block_mul_16x16_f32(
         acc & c, const matrix_f32<AR, AC> & a, int ra, int ka,
         const matrix_f32<BR, BC> & b, int kb, int cb) {
-#pragma unroll
-    for (int k = 0; k < 16; k += 8) {
-        const auto at = load_f32<false>(a, ra, ka + k);
-        const auto bt = load_f32<true>(b, cb, kb + k);
-        mma(c, at, bt);
-    }
+    const auto at0 = load_f32<false>(a, ra, ka);
+    const auto bt0 = load_f32<true>(b, cb, kb);
+    const auto at1 = load_f32<false>(a, ra, ka + 8);
+    const auto bt1 = load_f32<true>(b, cb, kb + 8);
+    mma(c, at0, bt0);
+    mma(c, at1, bt1);
 }
 #endif // defined(AMD_MFMA_AVAILABLE)
 
@@ -794,26 +799,23 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single_cdna1(ggml_cuda
 
 // CDNA1 (gfx908) exact-FP32 r=3 sparse-Q C=48 chunked GDN kernel (NemoChonk Householder rank-3):
 // - Exploits q[3*m+0] == q[3*m+1] == 0: Q is 16x128 (3x smaller), P is 16x48 (3 tiles), Q*S & P*solved are 1 tile
-// - Disjoint LDS unions u1{state, inverse} and u2{lower, solved}: 58,624 B <= 64 KB
-// - 16x16 block-triangular inversion of (I+A): 3 parallel 16x16 diagonal blocks (max 14 pivots) + 6 FP32 MFMAs
-// - Block-lower-triangular solved = inverse * delta (16/32/48 K-steps) overlapped with M20
+// - Exploits g[3*m+1] == g[3*m+2] == 0: precomputes exact 16-entry exp_p and 16x16 exp_diff once per chunk in Phase 0
+// - Direct block forward substitution: only stores 6 lower-tri 16x16 Gram blocks + 3 diag 16x16 inverses (63,616 B <= 64 KB),
+//   overlapping Q*S with diagonal inversion (Phase 2a) and all 3 P tiles with 0-barrier Warp 0 solve (Phase 2b) -> 6 barriers/chunk
 struct alignas(128) shared_f32_r3 {
-    matrix_f32<16, D>  q;
-    matrix_f32<48, D>  k;
-    matrix_f32<16, 48> p;
-    matrix_f32<48, 16> delta;
+    matrix_f32<16, D>  q;            //  8,256 B
+    matrix_f32<48, D>  k;            // 24,768 B
+    matrix_f32<16, 48> p;            //  3,136 B
+    matrix_f32<48, 16> delta;        //  3,264 B
+    matrix_f32<48, 16> solved;       //  3,264 B
+    matrix_f32<D,  16> state;        //  8,704 B
+    matrix_f32<16, 16> lower[6];     //  6,528 B (0:A00, 1:A10, 2:A11, 3:A20, 4:A21, 5:A22)
+    matrix_f32<16, 16> diag_inv[3];  //  3,264 B (0:M00, 1:M11, 2:M22)
+    matrix_f32<16, 16> rhs;          //  1,088 B (Warp 0 forward-sub scratch)
 
-    union {
-        matrix_f32<D,  16> state;
-        matrix_f32<48, 48> inverse;
-    } u1;
-
-    union {
-        matrix_f32<48, 48> lower;
-        matrix_f32<48, 16> solved;
-    } u2;
-
-    float prefix[48], beta[48];
+    float beta[48];                  //    192 B
+    float exp_p[16];                 //     64 B
+    float exp_diff[16 * 17];         //  1,088 B ([mr*17 + mc] = expf(pm[mr] - pm[mc]))
 };
 
 template <typename T, int BLOCKS, int S_V>
@@ -907,194 +909,170 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single_cdna1_f32_r3(gg
             s.q.store2(m, d + 2, make_float2(q.z * a.scale, q.w * a.scale));
         }
 
-        // Single-wavefront prefix scan for C=48
+        // Single-wavefront sparse-g prefix scan (g[3*m+1]==g[3*m+2]==0) + exact expf table (0 extra barriers)
         if (warp == 0) {
-            float       g    = lane < valid ? a.g[goff + (t0 + lane) * a.sb2] : 0.f;
             const float beta = lane < valid ? a.beta[goff + (t0 + lane) * a.sb2] : 0.f;
+            if (lane < C) {
+                s.beta[lane] = beta;
+            }
+            float pm = (lane < 16 && 3 * lane < valid) ? a.g[goff + (t0 + 3 * lane) * a.sb2] : 0.f;
 #pragma unroll
-            for (int offset = 1; offset < warp_size; offset *= 2) {
-                const float prev = ggml_cuda_shfl_up(g, offset, warp_size);
-                if (lane >= offset) {
-                    g += prev;
+            for (int offset = 1; offset < 16; offset *= 2) {
+                const float prev = ggml_cuda_shfl_up(pm, offset, warp_size);
+                if (lane < 16 && lane >= offset) {
+                    pm += prev;
                 }
             }
-            if (lane < C) {
-                s.prefix[lane] = g;
-                s.beta[lane]   = beta;
+            if (lane < 16) {
+                s.exp_p[lane] = expf(pm);
+            }
+#pragma unroll
+            for (int it = 0; it < 4; ++it) {
+                const int   idx = it * 64 + lane;
+                const int   mr  = idx / 16;
+                const int   mc  = idx % 16;
+                const float pr  = ggml_cuda_shfl(pm, mr, warp_size);
+                const float pc  = ggml_cuda_shfl(pm, mc, warp_size);
+                s.exp_diff[mr * 17 + mc] = (mc < mr) ? expf(pr - pc) : (mc == mr ? 1.f : 0.f);
             }
         }
 
-        // Store state to LDS u1.state
+        // Store state to LDS
 #pragma unroll
         for (int j = 0; j < PER_WARP; ++j) {
             const int ti = warp + j * warps;
-            store_f32(s.u1.state, state[j], ti * 16, 0);
+            store_f32(s.state, state[j], ti * 16, 0);
         }
-        __syncthreads();
+        __syncthreads(); // Barrier 1
 
-        // Phase 1: 6 lower-tri Gram tiles + 3 sparse P tiles + 1 Q*S tile + 3 K*S tiles = 13 tiles across 4 warps
-        acc base_output;
-        auto run_gram = [&](int r, int c) {
+        // Phase 1: ONLY 9 tiles (6 lower-tri Gram + 3 K*S); P[0..2] and Q*S overlap Phase 2!
+        auto run_gram = [&](int blk_idx, int r, int c) {
             acc x;
             product_f32<D, false, false>(x, s.k, s.k, r, c);
 #pragma unroll
             for (int i = 0; i < acc::ne; ++i) {
-                const int   rr = r + acc::get_i(i), cc = c + acc::get_j(i);
-                const float v  = (rr < valid && cc < rr) ? x.x[i] * expf(s.prefix[rr] - s.prefix[cc]) * s.beta[rr] : 0.f;
-                s.u2.lower.store(rr, cc, v);
-            }
-        };
-        auto run_p = [&](int c) {
-            acc x;
-            product_f32<D, false, false>(x, s.q, s.k, 0, c);
-#pragma unroll
-            for (int i = 0; i < acc::ne; ++i) {
-                const int   m  = acc::get_i(i), cc = c + acc::get_j(i);
-                const int   rr = 3 * m + 2;
-                const float v  = (rr < valid && cc <= rr) ? x.x[i] * expf(s.prefix[rr] - s.prefix[cc]) : 0.f;
-                s.p.store(m, cc, v);
+                const int   li = acc::get_i(i), lj = acc::get_j(i);
+                const int   rr = r + li,        cc = c + lj;
+                const float v  = (rr < valid && cc < rr) ? x.x[i] * s.exp_diff[(rr / 3) * 17 + (cc / 3)] * s.beta[rr] : 0.f;
+                s.lower[blk_idx].store(li, lj, v);
             }
         };
         auto run_ks = [&](int r) {
             acc ks;
-            product_f32<D, false, true>(ks, s.k, s.u1.state, r, 0);
+            product_f32<D, false, true>(ks, s.k, s.state, r, 0);
 #pragma unroll
             for (int i = 0; i < acc::ne; ++i) {
                 const int   t     = r + acc::get_i(i);
                 const int   v     = acc::get_j(i);
-                const float decay = expf(s.prefix[t]);
+                const float decay = s.exp_p[t / 3];
                 const float vv    = t < valid ? ggml_cuda_cast<float>(a.v[voff + (t0 + t) * a.sv2 + v]) : 0.f;
                 s.delta.store(t, v, s.beta[t] * (vv - decay * ks.x[i]));
             }
         };
 
         if (warp == 0) {
-            run_gram(0,  0);
-            run_gram(16, 0);
-            run_gram(16, 16);
-            run_p(0);
+            run_gram(0, 0,  0);
+            run_gram(1, 16, 0);
+            run_gram(2, 16, 16);
         } else if (warp == 1) {
-            run_gram(32, 0);
-            run_gram(32, 16);
+            run_gram(3, 32, 0);
             run_ks(0);
         } else if (warp == 2) {
-            run_gram(32, 32);
-            run_p(16);
+            run_gram(4, 32, 16);
             run_ks(16);
         } else {
-            run_p(32);
+            run_gram(5, 32, 32);
+            run_ks(32);
+        }
+        __syncthreads(); // Barrier 2
+
+        // Phase 2a: Warps 0..2 invert 3 diagonal 16x16 blocks M00, M11, M22 WHILE Warp 3 computes Q*S -> base_output
+        acc base_output;
+        if (warp < 3) {
+            const int diag_blk = (warp == 0) ? 0 : (warp == 1 ? 2 : 5);
+            const int sub_row  = lane / 16;
+            const int col      = lane % 16;
+#pragma unroll
+            for (int r0 = 0; r0 < 16; r0 += 4) {
+                const int r = r0 + sub_row;
+                float x = (col == r) ? 1.f : (col < r ? -s.lower[diag_blk].data[s.lower[diag_blk].index(r, col)] : 0.f);
+                for (int pivot = r0 + 2; pivot > 0; --pivot) {
+                    const float xp = ggml_cuda_shfl(x, sub_row * 16 + pivot, warp_size);
+                    if (pivot < r && col < pivot) {
+                        x -= xp * s.lower[diag_blk].data[s.lower[diag_blk].index(pivot, col)];
+                    }
+                }
+                s.diag_inv[warp].store(r, col, x);
+            }
+        } else {
             acc qs;
-            product_f32<D, false, true>(qs, s.q, s.u1.state, 0, 0);
+            product_f32<D, false, true>(qs, s.q, s.state, 0, 0);
 #pragma unroll
             for (int i = 0; i < acc::ne; ++i) {
                 const int m  = acc::get_i(i);
                 const int rr = 3 * m + 2;
-                base_output.x[i] = (rr < valid) ? expf(s.prefix[rr]) * qs.x[i] : 0.f;
-            }
-            run_ks(32);
-        }
-        __syncthreads();
-
-        // Phase 2: 16x16 block-triangular inversion of (I + A) into u1.inverse (u1.state is dead)
-        // Step 2a: 3 diagonal 16x16 blocks M00, M11, M22 in parallel on warps 0..2 (4 rows/warp, max 14 pivots)
-        if (warp < 3) {
-            const int b0      = warp * 16;
-            const int sub_row = lane / 16;
-            const int col     = lane % 16;
-#pragma unroll
-            for (int r0 = 0; r0 < 16; r0 += 4) {
-                const int r = r0 + sub_row;
-                float x = (col == r) ? 1.f : (col < r ? -s.u2.lower.data[s.u2.lower.index(b0 + r, b0 + col)] : 0.f);
-                for (int pivot = r0 + 2; pivot > 0; --pivot) {
-                    const float xp = ggml_cuda_shfl(x, sub_row * 16 + pivot, warp_size);
-                    if (pivot < r && col < pivot) {
-                        x -= xp * s.u2.lower.data[s.u2.lower.index(b0 + pivot, b0 + col)];
-                    }
-                }
-                s.u1.inverse.store(b0 + r, b0 + col, x);
+                base_output.x[i] = (rr < valid) ? s.exp_p[m] * qs.x[i] : 0.f;
             }
         }
-        __syncthreads();
+        __syncthreads(); // Barrier 3
 
-        // Step 2b: T10 = -M11*A10 (upper temp 0,16), T21 = -M22*A21 (upper temp 0,32), T20 = -M22*A20 (reg on warp 2)
-        acc t20;
+        // Phase 2b: Warp 0 runs 0-barrier direct block forward substitution (I+A)*solved = delta (24 MFMAs)
+        //           WHILE Warps 1..3 compute P(0), P(16), P(32) in parallel (16 MFMAs each)!
         if (warp == 0) {
-            acc t10;
-            block_mul_16x16_f32(t10, s.u1.inverse, 16, 16, s.u2.lower, 16, 0);
+            // x0 = M00 * d0
+            acc x0;
+            product_f32<16, false, true>(x0, s.diag_inv[0], s.delta, 0, 0);
+            store_f32(s.solved, x0, 0, 0);
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+
+            // r1 = d1 - A10 * x0;  x1 = M11 * r1
+            acc r1;
+            product_f32<16, false, true>(r1, s.lower[1], s.solved, 0, 0);
 #pragma unroll
             for (int i = 0; i < acc::ne; ++i) {
-                t10.x[i] = -t10.x[i];
+                r1.x[i] = s.delta.data[s.delta.index(16 + acc::get_i(i), acc::get_j(i))] - r1.x[i];
             }
-            store_f32(s.u1.inverse, t10, 0, 16);
-        } else if (warp == 1) {
-            acc t21;
-            block_mul_16x16_f32(t21, s.u1.inverse, 32, 32, s.u2.lower, 32, 16);
+            store_f32(s.rhs, r1, 0, 0);
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+
+            acc x1;
+            product_f32<16, false, true>(x1, s.diag_inv[1], s.rhs, 0, 0);
+            store_f32(s.solved, x1, 16, 0);
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+
+            // r2 = d2 - A20 * x0 - A21 * x1;  x2 = M22 * r2
+            acc r2;
+            block_mul_16x16_f32(r2, s.lower[3], 0, 0, s.solved, 0,  0);
+            block_mul_16x16_f32(r2, s.lower[4], 0, 0, s.solved, 16, 0);
 #pragma unroll
             for (int i = 0; i < acc::ne; ++i) {
-                t21.x[i] = -t21.x[i];
+                r2.x[i] = s.delta.data[s.delta.index(32 + acc::get_i(i), acc::get_j(i))] - r2.x[i];
             }
-            store_f32(s.u1.inverse, t21, 0, 32);
-        } else if (warp == 2) {
-            block_mul_16x16_f32(t20, s.u1.inverse, 32, 32, s.u2.lower, 32, 0);
+            store_f32(s.rhs, r2, 0, 0);
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+
+            acc x2;
+            product_f32<16, false, true>(x2, s.diag_inv[2], s.rhs, 0, 0);
+            store_f32(s.solved, x2, 32, 0);
+        } else {
+            const int c = (warp - 1) * 16;
+            acc x;
+            product_f32<D, false, false>(x, s.q, s.k, 0, c);
 #pragma unroll
             for (int i = 0; i < acc::ne; ++i) {
-                t20.x[i] = -t20.x[i];
+                const int   m  = acc::get_i(i), cc = c + acc::get_j(i);
+                const int   rr = 3 * m + 2;
+                const float v  = (rr < valid && cc <= rr) ? x.x[i] * s.exp_diff[m * 17 + (cc / 3)] : 0.f;
+                s.p.store(m, cc, v);
             }
         }
-        __syncthreads();
+        __syncthreads(); // Barrier 4
 
-        // Step 2c: M10 = T10*M00, M21 = T21*M11
-        if (warp == 0) {
-            acc m10;
-            block_mul_16x16_f32(m10, s.u1.inverse, 0, 16, s.u1.inverse, 0, 0);
-            store_f32(s.u1.inverse, m10, 16, 0);
-        } else if (warp == 1) {
-            acc m21;
-            block_mul_16x16_f32(m21, s.u1.inverse, 0, 32, s.u1.inverse, 16, 16);
-            store_f32(s.u1.inverse, m21, 32, 16);
-        }
-        __syncthreads();
-
-        // Step 2d: U20 = T20 - M21*A10 (upper temp 16,32); last read of u2.lower
-        if (warp == 2) {
-            acc p21_10;
-            block_mul_16x16_f32(p21_10, s.u1.inverse, 32, 16, s.u2.lower, 16, 0);
-#pragma unroll
-            for (int i = 0; i < acc::ne; ++i) {
-                t20.x[i] -= p21_10.x[i];
-            }
-            store_f32(s.u1.inverse, t20, 16, 32);
-        }
-        __syncthreads();
-
-        // Step 2e + Phase 3a (u2.lower is dead): M20 = U20*M00 overlapped with solved[0..15] & solved[16..31]
-        if (warp == 0) {
-            acc s0;
-            product_f32<16, false, true>(s0, s.u1.inverse, s.delta, 0, 0);
-            store_f32(s.u2.solved, s0, 0, 0);
-        } else if (warp == 1) {
-            acc s1;
-            product_f32<32, false, true>(s1, s.u1.inverse, s.delta, 16, 0);
-            store_f32(s.u2.solved, s1, 16, 0);
-        } else if (warp == 2) {
-            acc m20;
-            block_mul_16x16_f32(m20, s.u1.inverse, 16, 32, s.u1.inverse, 0, 0);
-            store_f32(s.u1.inverse, m20, 32, 0);
-        }
-        __syncthreads();
-
-        // Phase 3b: solved[32..47] = M20*delta0 + M21*delta1 + M22*delta2
-        if (warp == 2) {
-            acc s2;
-            product_f32<48, false, true>(s2, s.u1.inverse, s.delta, 32, 0);
-            store_f32(s.u2.solved, s2, 32, 0);
-        }
-        __syncthreads();
-
-        // Phase 4: Warp 3 emits out = base_output + P * solved (1 tile!) WHILE Warps 0..2 scale solved -> delta
+        // Phase 3: Warp 3 emits out = base_output + P * solved (1 tile!) WHILE Warps 0..2 scale solved -> delta
+        const int last_m = valid / 3 - 1;
         if (warp == 3) {
             acc x;
-            product_f32<48, false, true>(x, s.p, s.u2.solved, 0, 0);
+            product_f32<48, false, true>(x, s.p, s.solved, 0, 0);
 #pragma unroll
             for (int i = 0; i < acc::ne; ++i) {
                 const int m = acc::get_i(i);
@@ -1107,20 +1085,20 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single_cdna1_f32_r3(gg
                 }
             }
         } else {
-            const int   local_tid = warp * warp_size + lane;
-            const float last_p    = s.prefix[valid - 1];
+            const int local_tid = warp * warp_size + lane;
 #pragma unroll
-            for (int i = local_tid; i < C * V; i += 3 * warp_size) {
+            for (int it = 0; it < 4; ++it) {
+                const int   i   = local_tid + it * (3 * warp_size);
                 const int   t   = i / V;
                 const int   v   = i % V;
-                const float val = s.u2.solved.data[s.u2.solved.index(t, v)];
-                s.delta.store(t, v, val * expf(last_p - s.prefix[t]));
+                const float val = s.solved.data[s.solved.index(t, v)];
+                s.delta.store(t, v, val * s.exp_diff[last_m * 17 + (t / 3)]);
             }
         }
-        __syncthreads();
+        __syncthreads(); // Barrier 5
 
-        // Phase 5: State update S = decay * S + K^T * delta
-        const float decay = expf(s.prefix[valid - 1]);
+        // Phase 4: State update S = decay * S + K^T * delta
+        const float decay = s.exp_p[last_m];
 #pragma unroll
         for (int j = 0; j < PER_WARP; ++j) {
             const int ti = warp + j * warps;
@@ -1131,7 +1109,7 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single_cdna1_f32_r3(gg
             }
             product_f32<48, true, true>(state[j], s.k, s.delta, r, 0);
         }
-        __syncthreads();
+        __syncthreads(); // Barrier 6
     }
 
 #pragma unroll

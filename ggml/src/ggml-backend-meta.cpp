@@ -1300,6 +1300,14 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_0 &&
                         src_ss[0].n_segments == 1 && src_ss[0].nr[0] == 1 &&
                         tensor->ne[0] % (int64_t) n_bufs == 0) {
+                    bool equal_shards = true;
+                    for (size_t j = 1; j < n_bufs; ++j) {
+                        if (src_ss[0].ne[j] != src_ss[0].ne[0]) {
+                            equal_shards = false;
+                            break;
+                        }
+                    }
+                    GGML_ASSERT(equal_shards);
                     split_state = {GGML_BACKEND_SPLIT_AXIS_0, {0}, {1}, 1};
                 } else {
                     split_state = handle_per_row(src_ss);

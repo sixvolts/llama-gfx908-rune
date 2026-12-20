@@ -736,6 +736,9 @@ static void llama_sampler_chain_free(struct llama_sampler * smpl) {
     delete chain;
 }
 
+static bool llama_sampler_is_greedy(const struct llama_sampler * smpl);
+static bool llama_sampler_try_meta_temp_passthrough(struct llama_sampler * smpl);
+
 static bool llama_sampler_chain_backend_init(
         struct llama_sampler       * smpl,
         ggml_backend_buffer_type_t   buft,
@@ -753,27 +756,47 @@ static bool llama_sampler_chain_backend_init(
     bool backend_prefix = true;
     bool has_meta_sharded = false;
 
-    for (auto & smpl : chain->samplers) {
+    for (size_t idx = 0; idx < chain->samplers.size(); ++idx) {
+        auto & entry = chain->samplers[idx];
         bool cur_prefix = backend_prefix;
+        bool is_meta_passthrough = false;
+
+        // On Meta TP, allow temp-ext(temp<=0, delta<=0) as a zero-op pass-through right before greedy
+        // so top_k=0 + temperature=0 still runs sharded Meta greedy instead of falling back to CPU logits.
+        if (is_meta && cur_prefix) {
+            bool next_is_greedy = false;
+            for (size_t j = idx + 1; j < chain->samplers.size(); ++j) {
+                if (chain->samplers[j].ptr->iface == &llama_sampler_empty_i) {
+                    continue;
+                }
+                next_is_greedy = llama_sampler_is_greedy(chain->samplers[j].ptr);
+                break;
+            }
+            if (next_is_greedy && llama_sampler_try_meta_temp_passthrough(entry.ptr)) {
+                is_meta_passthrough = true;
+            }
+        }
 
         // to be able to run a sampler on the backend, it has to:
         // - have the .backend_init() API implemented
         // - return true during .backend_init()
         // - support the requested per-sequence output limit
-        if (cur_prefix && smpl.ptr->iface->backend_init) {
-            if (!smpl.ptr->iface->backend_init(smpl.ptr, buft, n_outputs_max_per_seq)) {
+        if (!is_meta_passthrough) {
+            if (cur_prefix && entry.ptr->iface->backend_init) {
+                if (!entry.ptr->iface->backend_init(entry.ptr, buft, n_outputs_max_per_seq)) {
+                    cur_prefix = false;
+                }
+            } else {
                 cur_prefix = false;
             }
-        } else {
-            cur_prefix = false;
         }
 
-        smpl.is_backend = cur_prefix;
+        entry.is_backend = cur_prefix;
         backend_prefix = cur_prefix;
 
         // On Meta TP backends, stop the backend prefix right after the first active sharded reducer
         // (top-k or greedy); remaining samplers run cheaply on CPU over the merged candidates.
-        if (is_meta && cur_prefix && smpl.ptr->iface != &llama_sampler_empty_i) {
+        if (is_meta && cur_prefix && !is_meta_passthrough && entry.ptr->iface != &llama_sampler_empty_i) {
             has_meta_sharded = true;
             backend_prefix = false;
         }
@@ -2230,6 +2253,7 @@ struct llama_sampler_temp_ext : public llama_sampler_backend {
     const float temp;
     const float delta;
     const float exponent;
+    bool        meta_passthrough = false;
 };
 
 static const char * llama_sampler_temp_ext_name(const struct llama_sampler * smpl) {
@@ -2338,6 +2362,10 @@ static void llama_sampler_temp_ext_backend_apply(
         struct llama_sampler_data * data) {
     auto * sctx = (llama_sampler_temp_ext *) smpl->ctx;
 
+    if (sctx->meta_passthrough) {
+        return;
+    }
+
     // Revert to standard temperature scaling if delta or temp are non-positive.
     if (sctx->delta <= 0.0f || sctx->temp <= 0.0f) {
         llama_sampler_backend_temp_sampling(ctx, gf, data, sctx->temp);
@@ -2410,6 +2438,23 @@ static struct llama_sampler_i llama_sampler_temp_ext_i = {
     /* .backend_reset     = */ nullptr,
     /* .copy_state        = */ llama_sampler_backend_copy_state<llama_sampler_temp_ext>,
 };
+
+static bool llama_sampler_is_greedy(const struct llama_sampler * smpl) {
+    return smpl != nullptr && smpl->iface == &llama_sampler_greedy_i;
+}
+
+static bool llama_sampler_try_meta_temp_passthrough(struct llama_sampler * smpl) {
+    if (smpl == nullptr || smpl->iface != &llama_sampler_temp_ext_i) {
+        return false;
+    }
+    auto * sctx = (llama_sampler_temp_ext *) smpl->ctx;
+    if (sctx->delta <= 0.0f && sctx->temp <= 0.0f) {
+        sctx->meta_passthrough = true;
+        sctx->init(true);
+        return true;
+    }
+    return false;
+}
 
 struct llama_sampler * llama_sampler_init_temp_ext(float temp, float delta, float exponent) {
     const bool is_empty = temp == 1.0f && delta <= 0.0f;
@@ -4110,11 +4155,6 @@ static bool llama_sampler_logit_bias_backend_init(
     GGML_UNUSED(n_outputs_max_per_seq);
 
     auto * sctx = (llama_sampler_logit_bias *) smpl->ctx;
-
-    if (sctx->logit_bias.empty()) {
-        sctx->init(true);
-        return true;
-    }
 
     auto * device = ggml_backend_buft_get_device(buft);
     if (device != nullptr && ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_META) {
