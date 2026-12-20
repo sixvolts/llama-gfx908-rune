@@ -117,10 +117,10 @@ static __global__ void norm_f32_mul_add_q8_1(
         float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
         amax = warp_reduce_max<8>(amax);
         const float  d  = amax / 127.0f;
-        const int8_t q0 = amax == 0.0f ? 0 : (int8_t) roundf(v.x / d);
-        const int8_t q1 = amax == 0.0f ? 0 : (int8_t) roundf(v.y / d);
-        const int8_t q2 = amax == 0.0f ? 0 : (int8_t) roundf(v.z / d);
-        const int8_t q3 = amax == 0.0f ? 0 : (int8_t) roundf(v.w / d);
+        const int8_t q0 = !(d > 0.0f) ? 0 : (int8_t) roundf(v.x / d);
+        const int8_t q1 = !(d > 0.0f) ? 0 : (int8_t) roundf(v.y / d);
+        const int8_t q2 = !(d > 0.0f) ? 0 : (int8_t) roundf(v.z / d);
+        const int8_t q3 = !(d > 0.0f) ? 0 : (int8_t) roundf(v.w / d);
         const int sum = warp_reduce_sum<8>((int) q0 + (int) q1 + (int) q2 + (int) q3);
 
         block_q8_1 * b = q8c + (i >> 3);

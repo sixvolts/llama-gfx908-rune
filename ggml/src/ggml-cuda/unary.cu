@@ -809,10 +809,10 @@ static __global__ void relu_sqr_f32_q8_1(
         float amax = fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w));
         amax = warp_reduce_max<8>(amax);
         const float  d  = amax / 127.0f;
-        const int8_t q0 = amax == 0.0f ? 0 : (int8_t) roundf(v.x / d);
-        const int8_t q1 = amax == 0.0f ? 0 : (int8_t) roundf(v.y / d);
-        const int8_t q2 = amax == 0.0f ? 0 : (int8_t) roundf(v.z / d);
-        const int8_t q3 = amax == 0.0f ? 0 : (int8_t) roundf(v.w / d);
+        const int8_t q0 = !(d > 0.0f) ? 0 : (int8_t) roundf(v.x / d);
+        const int8_t q1 = !(d > 0.0f) ? 0 : (int8_t) roundf(v.y / d);
+        const int8_t q2 = !(d > 0.0f) ? 0 : (int8_t) roundf(v.z / d);
+        const int8_t q3 = !(d > 0.0f) ? 0 : (int8_t) roundf(v.w / d);
         const int sum = warp_reduce_sum<8>((int) q0 + (int) q1 + (int) q2 + (int) q3);
 
         block_q8_1 * b = q8c + (i >> 3);

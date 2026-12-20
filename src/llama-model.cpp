@@ -808,7 +808,19 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 const int64_t conv_state_size = (hparams.ssm_d_conv - 1) * n_conv_ch;
                 if (tensor->ne[axis] != conv_state_size) {
                     GGML_ASSERT(tensor->ne[axis] % n_conv_ch == 0);
-                    return {{n_conv_ch, uint32_t(tensor->ne[axis] / n_conv_ch)}};
+                    const size_t n_cols = size_t(tensor->ne[axis] / n_conv_ch);
+                    // Each rs_replay column has the same [Q, K0..K_{r-1}, V0..V_{r-1}] layout as ssm_conv1d.
+                    // Repeating the pair per column keeps serialized host buffers canonical across TP degrees.
+                    if (2 * n_cols <= 16) {
+                        std::vector<std::pair<int64_t, uint32_t>> segs;
+                        segs.reserve(2 * n_cols);
+                        for (size_t c = 0; c < n_cols; ++c) {
+                            segs.push_back({h * d, uint32_t(1 + r)});
+                            segs.push_back({h * v_dim, uint32_t(r)});
+                        }
+                        return segs;
+                    }
+                    return {{n_conv_ch, uint32_t(n_cols)}};
                 }
                 return {{h * d * (hparams.ssm_d_conv - 1), uint32_t(1 + r)}, {h * v_dim * (hparams.ssm_d_conv - 1), uint32_t(r)}};
             }
@@ -990,6 +1002,16 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             if (std::regex_match(tensor_name, pattern_r_cache)) {
                 const int64_t conv_state_size = (hparams.ssm_d_conv - 1) * n_conv_ch;
                 if (tensor->ne[0] != conv_state_size) {
+                    const size_t n_cols = size_t(tensor->ne[0] / n_conv_ch);
+                    if (2 * n_cols <= 16) {
+                        std::vector<int64_t> grans;
+                        grans.reserve(2 * n_cols);
+                        for (size_t c = 0; c < n_cols; ++c) {
+                            grans.push_back(d * gh);
+                            grans.push_back(v_dim * gh);
+                        }
+                        return grans;
+                    }
                     return {(n_conv_ch / h) * gh};
                 }
                 return {d * gh * (hparams.ssm_d_conv - 1), v_dim * gh * (hparams.ssm_d_conv - 1)};

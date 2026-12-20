@@ -1642,6 +1642,15 @@ struct ggml_backend_cuda_comm_context {
 #endif // USE_CUDA_GRAPH
 
     ~ggml_backend_cuda_comm_context() {
+        // Ensure all rank compute streams finish any in-flight P2P AllReduce or whole-graph replay
+        // before freeing graph execs or P2P staging buffers.
+        for (ggml_backend_t be : backends) {
+            if (be != nullptr && be->context != nullptr) {
+                auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(be->context);
+                ggml_cuda_set_device(cuda_ctx->device);
+                (void) cudaStreamSynchronize(cuda_ctx->stream());
+            }
+        }
 #ifdef USE_CUDA_GRAPH
         destroy_whole_graphs();
 #endif // USE_CUDA_GRAPH
@@ -1793,7 +1802,11 @@ static bool ggml_backend_cuda_comm_allreduce_internal(
                            __func__, i, tensors[i]->data, (int) type, ne);
             return false;
         }
-        GGML_ASSERT((ggml_nbytes(tensors[i]) & 0xF) == 0);
+        if ((ggml_nbytes(tensors[i]) & 0xF) != 0) {
+            GGML_LOG_DEBUG("%s: internal unsupported: tensor[%zu] nbytes=%zu is not 16-byte aligned\n",
+                           __func__, i, ggml_nbytes(tensors[i]));
+            return false;
+        }
     }
 
     return ggml_cuda_ar_allreduce(comm_ctx->ar_pipeline, comm_ctx->backends.data(), tensors);
@@ -3435,16 +3448,22 @@ static bool ggml_backend_cuda_comm_p2p_whole_graph_prepare(
                     mix((uint64_t) t->ne[d]);
                     mix((uint64_t) t->nb[d]);
                 }
-                for (int p = 0; p < 4; ++p) {
+                for (int p = 0; p < (int)(sizeof(t->op_params) / sizeof(t->op_params[0])); ++p) {
                     mix((uint64_t) (uint32_t) t->op_params[p]);
+                }
+                mix((uint64_t) t->view_offs);
+                if (const ggml_tensor * scratch = ggml_cuda_convert_scratch(t)) {
+                    mix((uint64_t) reinterpret_cast<uintptr_t>(scratch->data));
                 }
                 for (int s = 0; s < GGML_MAX_SRC; ++s) {
                     if (t->src[s] != nullptr) {
                         const ggml_tensor * st = t->src[s];
-                        mix((uint64_t) reinterpret_cast<uintptr_t>(st->data) ^ ((uint64_t) st->type << 48));
+                        mix((uint64_t) reinterpret_cast<uintptr_t>(st->data) ^ ((uint64_t) st->type << 48) ^ ((uint64_t) st->op << 56));
+                        mix((uint64_t) st->view_offs);
                         mix((uint64_t) st->ne[0] ^ ((uint64_t) st->ne[1] << 32));
                         mix((uint64_t) st->ne[2] ^ ((uint64_t) st->ne[3] << 32));
-                        mix((uint64_t) st->nb[1] ^ ((uint64_t) st->nb[2] << 32));
+                        mix((uint64_t) st->nb[0] ^ ((uint64_t) st->nb[1] << 32));
+                        mix((uint64_t) st->nb[2] ^ ((uint64_t) st->nb[3] << 32));
                     }
                 }
             }

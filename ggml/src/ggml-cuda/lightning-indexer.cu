@@ -381,8 +381,11 @@ static __global__ void lightning_indexer_kernel_tile(
 #pragma unroll
         for (int j = 0; j < KEYS_PER_THREAD; ++j) {
             const int i_kv = start_kv + kl + j*KEY_LANES;
-            if (i_kv < n_kv && isfinite(__half2float(m_base[i_kv]))) {
-                tile_has_valid = 1;
+            if (i_kv < n_kv) {
+                const float mv = __half2float(m_base[i_kv]);
+                if (!(isinf(mv) && mv < 0.0f)) {
+                    tile_has_valid = 1;
+                }
             }
         }
     }

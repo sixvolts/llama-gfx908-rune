@@ -22,12 +22,13 @@
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((target("avx2")))
 static llama_token fast_argmax_avx2(const float * logits, int32_t n_vocab) {
-    float max_val = logits[0];
+    float max_val = -INFINITY;
     int32_t i = 0;
     if (n_vocab >= 8) {
-        __m256 vmax = _mm256_loadu_ps(logits);
-        for (i = 8; i + 8 <= n_vocab; i += 8) {
-            vmax = _mm256_max_ps(vmax, _mm256_loadu_ps(logits + i));
+        // Put vmax as the 2nd operand of _mm256_max_ps so x86 maxps(v, vmax) ignores NaN lanes in v.
+        __m256 vmax = _mm256_set1_ps(-INFINITY);
+        for (; i + 8 <= n_vocab; i += 8) {
+            vmax = _mm256_max_ps(_mm256_loadu_ps(logits + i), vmax);
         }
         alignas(32) float tmp[8];
         _mm256_store_ps(tmp, vmax);
@@ -63,7 +64,8 @@ __attribute__((target("avx2")))
 static void fast_topk_avx2(const float * logits, int32_t n_vocab, int32_t k, std::vector<llama_token_data> & cur) {
     cur.resize(k);
     for (int32_t j = 0; j < k; ++j) {
-        cur[j] = llama_token_data{j, logits[j], 0.0f};
+        const float v = std::isnan(logits[j]) ? -INFINITY : logits[j];
+        cur[j] = llama_token_data{j, v, 0.0f};
     }
     std::sort(cur.begin(), cur.end(), [](const llama_token_data & a, const llama_token_data & b) {
         return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
@@ -240,6 +242,13 @@ struct common_sampler {
             for (uint32_t i = 0; i < sampled_logits_count; i++) {
                 cur[i] = llama_token_data{sampled_ids[i], sampled_logits[i], 0.0f};
             }
+        } else if (const llama_token sampled_tok = llama_get_sampled_token_ith(ctx, idx); sampled_tok != LLAMA_TOKEN_NULL) {
+            // Backend already selected a token without copying raw logits (e.g. sharded Meta greedy);
+            // skip scanning stale/unpopulated host logits.
+            cur.resize(1);
+            cur[0] = llama_token_data{sampled_tok, 0.0f, 1.0f};
+            cur_p = { cur.data(), 1, 0, true };
+            return;
         } else {
             const auto * logits = llama_get_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
@@ -288,10 +297,13 @@ struct common_sampler {
                 if (pre_ok && params.n_probs == 0 &&
                         params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE &&
                         params.temp <= 0.0f && params.dynatemp_range == 0.0f) {
-                    // Check no earlier active filter (e.g. XTC) can alter argmax
+                    // Check no earlier active filter (e.g. XTC, typical_p) can alter argmax
                     bool only_monotone = true;
                     for (const auto s : params.samplers) {
                         if (s == COMMON_SAMPLER_TYPE_XTC && params.xtc_probability > 0.0f) {
+                            only_monotone = false;
+                        }
+                        if (s == COMMON_SAMPLER_TYPE_TYPICAL_P && params.typ_p < 1.0f) {
                             only_monotone = false;
                         }
                         if (s == COMMON_SAMPLER_TYPE_INFILL || s == COMMON_SAMPLER_TYPE_ADAPTIVE_P) {

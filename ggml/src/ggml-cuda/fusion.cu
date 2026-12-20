@@ -1334,6 +1334,10 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
                 (((uintptr_t) norm_w->data) & 15) != 0 || (((uintptr_t) mul->data) & 15) != 0) {
             return false;
         }
+        if (ggml_cuda_tensors_overlap(mul, x) || ggml_cuda_tensors_overlap(mul, hc_w) ||
+                ggml_cuda_tensors_overlap(mul, norm_w)) {
+            return false;
+        }
         return true;
     }
 
@@ -2169,7 +2173,7 @@ static __global__ void __launch_bounds__(64, 4) gdn_gated_rms_norm_64_f32_kernel
     if constexpr (do_q8) {
         const float amax = warp_reduce_max<32>(fabsf(res));
         const float d    = amax / 127.0f;
-        const int8_t q   = amax == 0.0f ? 0 : (int8_t) roundf(res / d);
+        const int8_t q   = !(d > 0.0f) ? 0 : (int8_t) roundf(res / d);
         const int qsum   = warp_reduce_sum<32>((int) q);
 
         block_q8_1 * q8_row = q8_dst + (int64_t) it * q8_stride_row;
@@ -2777,10 +2781,18 @@ static int ggml_cuda_try_fuse_mmvq_q8_multi(ggml_backend_cuda_context * cuda_ctx
                 c2->ne[0] == cgraph->nodes[i]->ne[0] + cgraph->nodes[i + 1]->ne[0] + cgraph->nodes[i + 2]->ne[0] &&
                 c2->ne[1] == src1->ne[1] && c2->ne[2] == 1 && c2->ne[3] == 1 &&
                 ggml_node_has_n_uses(cgraph, i + 0, 1) && ggml_node_has_n_uses(cgraph, i + 1, 1) &&
-                ggml_node_has_n_uses(cgraph, i + 2, 1) && ggml_node_has_n_uses(cgraph, i + n_outs, 1)) {
+                ggml_node_has_n_uses(cgraph, i + 2, 1) && ggml_node_has_n_uses(cgraph, i + n_outs, 1) &&
+                (cgraph->nodes[i + 0]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                (cgraph->nodes[i + 1]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                (cgraph->nodes[i + 2]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                (c1->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
             bool qkv_overlap = false;
-            for (int p = 3; p < n_outs; ++p) {
-                if (ggml_cuda_tensors_overlap(c2, cgraph->nodes[i + p])) {
+            for (int p = 0; p < n_outs; ++p) {
+                if (ggml_cuda_tensors_overlap(c2, cgraph->nodes[i + p]->src[0])) {
+                    qkv_overlap = true;
+                    break;
+                }
+                if (p >= 3 && ggml_cuda_tensors_overlap(c2, cgraph->nodes[i + p])) {
                     qkv_overlap = true;
                     break;
                 }
@@ -2817,7 +2829,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         const ggml_tensor * top_k    = topk_mask->src[1];
         if ((fa->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && fa->src[3] == topk_mask &&
                 raw_mask && raw_mask->type == GGML_TYPE_F16 &&
+                raw_mask->nb[0] == sizeof(half) && (raw_mask->nb[1] % sizeof(half)) == 0 && (raw_mask->nb[3] % sizeof(half)) == 0 &&
                 top_k && top_k->type == GGML_TYPE_I32 &&
+                top_k->nb[0] == sizeof(int32_t) && (top_k->nb[1] % sizeof(int32_t)) == 0 && (top_k->nb[3] % sizeof(int32_t)) == 0 &&
                 topk_mask->src[2] == nullptr && topk_mask->src[3] == nullptr && topk_mask->src[4] == nullptr &&
                 raw_mask->ne[0] == topk_mask->ne[0] && raw_mask->ne[1] == topk_mask->ne[1] &&
                 raw_mask->ne[2] == 1 && raw_mask->ne[3] == topk_mask->ne[3] &&

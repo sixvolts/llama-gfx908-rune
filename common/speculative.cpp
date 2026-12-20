@@ -49,9 +49,11 @@ static void spec_retune(
         const size_t n_old = cfg.size();
         cfg.resize(smpls.size());
 
-        // the initial sampler has no temperature, so no request may match the cache and skip a rebuild
+        // the initial sampler has no temperature and backend_chains starts at top_k = 10,
+        // so force the first spec_retune() to rebuild both smpls and backend_chains
         for (size_t i = n_old; i < cfg.size(); ++i) {
-            cfg[i].temp = NAN;
+            cfg[i].temp  = NAN;
+            cfg[i].top_k = -1;
         }
     }
 
@@ -2213,12 +2215,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         std::fill(i_batch_end.begin(), i_batch_end.end(), -1);
 
         for (int k = 0; k < n_tokens; ++k) {
-            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                if (batch_in.tokens[k].seq_id == seq_id) {
-                    i_batch_end[seq_id] = k;
-                    if (i_batch_beg[seq_id] < 0) {
-                        i_batch_beg[seq_id] = k;
-                    }
+            const llama_seq_id seq_id = batch_in.tokens[k].seq_id;
+            if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+                i_batch_end[seq_id] = k;
+                if (i_batch_beg[seq_id] < 0) {
+                    i_batch_beg[seq_id] = k;
                 }
             }
         }

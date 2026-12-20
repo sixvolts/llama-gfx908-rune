@@ -1165,7 +1165,7 @@ static __global__ void mul_mat_vec_q_moe(
     float tmp_gate[c_rows_per_block] = {0.0f};
 
 #if defined(GGML_USE_HIP) && defined(CDNA)
-    if constexpr (type == GGML_TYPE_MXFP4 && !has_fusion && c_rows_per_block <= 4) {
+    if constexpr (type == GGML_TYPE_MXFP4 && !has_fusion && c_rows_per_block <= 8) {
         static_assert(QK_MXFP4 == QK8_1, "MXFP4 fast MoE path expects QK_MXFP4 == QK8_1");
         const block_mxfp4 * bx_base = (const block_mxfp4 *) vx + kbx_offset;
         const int kqs  = vdr * (threadIdx.x % (qi/vdr)); // 0 or 2
@@ -1241,14 +1241,15 @@ static __global__ void mul_mat_vec_q_moe(
             }
         }
         if (!ran_short_k) {
-            // Longer K or rpb=8: load y once per iter and batch up to 4 rows at a time to stay <= 64 VGPRs (full 16 waves/CU).
-            constexpr int CH_ROWS = c_rows_per_block < 4 ? c_rows_per_block : 4;
+            // Longer K or rpb=8: load y once per iter and batch rows (2 at a time for rpb=8, up to 4 for rpb<=4)
+            // so vgpr_count stays <= 64 (full 16 waves/CU on CDNA1).
+            constexpr int CH_ROWS = (c_rows_per_block <= 4) ? c_rows_per_block : 2;
             for (int kbx = kbx0; kbx < blocks_per_row_x; kbx += blocks_per_iter) {
                 const int * q8p = (const int *) y[kbx].qs + kqs;
                 const int q8_0 = q8p[0], q8_1 = q8p[1], q8_4 = q8p[4], q8_5 = q8p[5];
                 const float dy = __low2float(y[kbx].ds) * 0.5f;
 
-#pragma unroll
+                #pragma unroll 1
                 for (int i0 = 0; i0 < c_rows_per_block; i0 += CH_ROWS) {
                     uint64_t aux[CH_ROWS];
                     uint8_t  ev[CH_ROWS];
@@ -1284,10 +1285,12 @@ static __global__ void mul_mat_vec_q_moe(
 
 #pragma unroll
         for (int i = 0; i < c_rows_per_block; ++i) {
-            tmp[i] += vec_dot_q_cuda(vx, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
-            if constexpr (has_fusion) {
-                if (use_gate) {
-                    tmp_gate[i] += vec_dot_q_cuda(vgate, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
+            if (c_rows_per_block == 1 || uint32_t(row0 + i) < nrows_x) {
+                tmp[i] += vec_dot_q_cuda(vx, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                if constexpr (has_fusion) {
+                    if (use_gate) {
+                        tmp_gate[i] += vec_dot_q_cuda(vgate, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                    }
                 }
             }
         }

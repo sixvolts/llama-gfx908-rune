@@ -722,7 +722,9 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         // Weight split along K (axis 0) with a mirrored activation (e.g. NemoChonk ffn_latent_up after RMSNorm):
         // each device multiplies its K-slice of src0 against the matching K-slice view of src1, producing a partial sum.
         if (tensor->op == GGML_OP_MUL_MAT && src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_0 &&
-                src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && src_ss[0].n_segments == 1) {
+                src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED &&
+                src_ss[0].n_segments == 1 && src_ss[0].nr[0] == 1 &&
+                ggml_blck_size(tensor->src[1]->type) == 1) {
             return {assume_sync ? GGML_BACKEND_SPLIT_AXIS_MIRRORED : GGML_BACKEND_SPLIT_AXIS_PARTIAL, {0}, {1}, 1};
         }
         if (src_ss[0].axis == src_ss[1].axis && src_ss[0].axis >= GGML_BACKEND_SPLIT_AXIS_2 &&
@@ -1297,17 +1299,19 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 split_state = handle_per_row(src_ss);
             } break;
             case GGML_OP_TOP_K: {
-                if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_0 &&
-                        src_ss[0].n_segments == 1 && src_ss[0].nr[0] == 1 &&
-                        tensor->ne[0] % (int64_t) n_bufs == 0) {
-                    bool equal_shards = true;
+                bool can_shard_top_k =
+                    src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_0 &&
+                    src_ss[0].n_segments == 1 && src_ss[0].nr[0] == 1 &&
+                    tensor->ne[0] % (int64_t) n_bufs == 0;
+                if (can_shard_top_k) {
                     for (size_t j = 1; j < n_bufs; ++j) {
                         if (src_ss[0].ne[j] != src_ss[0].ne[0]) {
-                            equal_shards = false;
+                            can_shard_top_k = false;
                             break;
                         }
                     }
-                    GGML_ASSERT(equal_shards);
+                }
+                if (can_shard_top_k) {
                     split_state = {GGML_BACKEND_SPLIT_AXIS_0, {0}, {1}, 1};
                 } else {
                     split_state = handle_per_row(src_ss);
@@ -1621,7 +1625,8 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
                 tensor->src[1] != nullptr && ggml_backend_buffer_is_meta(tensor->src[1]->buffer)) {
             const ggml_backend_meta_split_state ss0 = ggml_backend_meta_get_split_state(tensor->src[0], /*assume_sync =*/ true);
             const ggml_backend_meta_split_state ss1 = ggml_backend_meta_get_split_state(tensor->src[1], /*assume_sync =*/ true);
-            if (ss0.axis == GGML_BACKEND_SPLIT_AXIS_0 && ss1.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && ss0.n_segments == 1) {
+            if (ss0.axis == GGML_BACKEND_SPLIT_AXIS_0 && ss1.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED &&
+                    ss0.n_segments == 1 && ss0.nr[0] == 1 && ggml_blck_size(t_ij->src[1]->type) == 1) {
                 int64_t offset_el = 0;
                 for (size_t k = 0; k < j; ++k) {
                     offset_el += ss0.ne[k] * ss0.nr[0];
@@ -3405,8 +3410,13 @@ static bool ggml_backend_meta_cpy_tensor_async(
             return false;
         }
     }
-    if (slot.h2d_done.empty()) {
-        slot.h2d_done.resize(n_dst, nullptr);
+    if (slot.h2d_done.size() != n_dst) {
+        for (ggml_backend_event_t ev : slot.h2d_done) {
+            if (ev != nullptr) {
+                ggml_backend_event_free(ev);
+            }
+        }
+        slot.h2d_done.assign(n_dst, nullptr);
         slot.h2d_recorded.assign(n_dst, 0);
         for (size_t j = 0; j < n_dst; j++) {
             slot.h2d_done[j] = ggml_backend_event_new(ggml_backend_get_device(dst_bes[j]));

@@ -798,7 +798,11 @@ static void launch_gated_delta_net(
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
     // Fast wave64 path for S_k == 128 on CDNA (MI100+): float2 loads, DPP + readlane(63), 8-way MLP batching for prefill
     if constexpr (!KDA && !keep_rs_t) {
-        if (!prologue && warp_size == 64 && S_k == 128 && (n_tokens >= 32 || S_v == 64)) {
+        const bool aligned_f2 = !std::is_same_v<T, float> || (
+            (((uintptr_t) q_d | (uintptr_t) k_d | (uintptr_t) s_d | (uintptr_t) state_d) & 7) == 0 &&
+            ((sq1 | sq2 | sq3) & 1) == 0 &&
+            (!replay || (((uintptr_t) rep.pk | (uintptr_t) rep.st[0]) & 7) == 0 && ((rep.sk1 | rep.sk2 | rep.sk3) & 1) == 0));
+        if (!prologue && aligned_f2 && warp_size == 64 && S_k == 128 && (n_tokens >= 32 || S_v == 64)) {
             const bool is_prefill = (n_tokens >= 32);
             const int  num_warps  = (is_prefill || H * n_seqs * S_v >= 512) ? 4 : 2;
             dim3 grid_dims(H, n_seqs, (S_v + num_warps - 1) / num_warps);
