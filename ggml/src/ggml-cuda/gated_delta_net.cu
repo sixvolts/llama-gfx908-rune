@@ -544,8 +544,10 @@ gated_delta_net_cuda_w64_s128(
 
 // Wave64 CDNA GDN kernel with fused NemoChonk S_k=128, S_v=64, r-Householder prologue:
 // absorbs q/k L2 norm, q pad, v cont, alpha->softplus->mul->clamp->pad, beta sigmoid, and replay stores.
+// Uses 8 warps/block (1 single wave on 120-CU MI100 for H=10 TP4) and hoists k/q L2-norm + g/beta into LDS
+// across all 8 warps (warps 0..3 normalize k[0..2] and q in parallel once per token).
 template <bool replay>
-static __global__ void __launch_bounds__(256, 2)
+static __global__ void __launch_bounds__(512, 1)
 gated_delta_net_cuda_w64_s128_r3_pro(
         const float * __restrict__ curr_state,
         float * __restrict__       dst,
@@ -559,134 +561,224 @@ gated_delta_net_cuda_w64_s128_r3_pro(
     const uint32_t h_idx    = blockIdx.x;
     const uint32_t sequence = blockIdx.y;
     const int      lane     = threadIdx.x; // 0..63
-    const int      col      = blockIdx.z * blockDim.y + threadIdx.y;
-    if (col >= S_v_cols) {
-        return;
-    }
+    const int      warp     = threadIdx.y;
+    const int      col      = blockIdx.z * blockDim.y + warp;
+    const bool     col_ok   = col < S_v_cols;
 
     const int     r        = pro.r;
     const int64_t n_steps  = n_seq_tokens * r;
-    const int64_t state_off = ((int64_t) sequence * H + h_idx) * (128 * S_v_cols) + (int64_t) col * 128;
+    const int64_t state_off = ((int64_t) sequence * H + h_idx) * (128 * S_v_cols) + (int64_t) (col_ok ? col : 0) * 128;
     const float2 * s_in2  = reinterpret_cast<const float2 *>(curr_state + state_off);
     float2       * s_out2 = reinterpret_cast<float2 *>(state + state_off);
-    float        * attn_data = dst + ((int64_t) sequence * n_steps * H + h_idx) * S_v_cols + col;
+    float        * attn_data = dst + ((int64_t) sequence * n_steps * H + h_idx) * S_v_cols + (col_ok ? col : 0);
     const int64_t  attn_stride = S_v_cols * H;
 
-    float2 s = s_in2[lane];
+    float2 s = col_ok ? s_in2[lane] : make_float2(0.0f, 0.0f);
 
     if constexpr (replay) {
-        const int     n_r = rep.n_rep[sequence];
-        const float * pk  = rep.pk  + sequence * rep.sk3 + h_idx * rep.sk1;
-        const float * pv  = rep.pv  + sequence * rep.sv3 + h_idx * rep.sv1 + col;
-        const float * pgb = rep.pgb + sequence * rep.sg3 + h_idx * rep.sg1;
+        if (col_ok) {
+            const int     n_r = rep.n_rep[sequence];
+            const float * pk  = rep.pk  + sequence * rep.sk3 + h_idx * rep.sk1;
+            const float * pv  = rep.pv  + sequence * rep.sv3 + h_idx * rep.sv1 + col;
+            const float * pgb = rep.pgb + sequence * rep.sg3 + h_idx * rep.sg1;
 
-        for (int t = 0; t < n_r; ++t) {
-            const float2 k2       = reinterpret_cast<const float2 *>(pk)[lane];
-            const float  v_col    = pv[0];
-            const float  g_log    = pgb[0];
-            const float  beta_val = pgb[rep.n_pend * rep.sg2];
+            for (int t = 0; t < n_r; ++t) {
+                const float2 k2       = reinterpret_cast<const float2 *>(pk)[lane];
+                const float  v_col    = pv[0];
+                const float  g_log    = pgb[0];
+                const float  beta_val = pgb[rep.n_pend * rep.sg2];
 
-            const float kv_col = gdn_w64_reduce_sum<true>(s.x * k2.x + s.y * k2.y);
+                const float kv_col = gdn_w64_reduce_sum<true>(s.x * k2.x + s.y * k2.y);
 
-            if (g_log == 0.0f) {
-                const float delta_col = (v_col - kv_col) * beta_val;
-                s.x += k2.x * delta_col;
-                s.y += k2.y * delta_col;
-            } else {
-                const float g_val     = expf(g_log);
-                const float delta_col = (v_col - g_val * kv_col) * beta_val;
-                s.x = g_val * s.x + k2.x * delta_col;
-                s.y = g_val * s.y + k2.y * delta_col;
+                if (g_log == 0.0f) {
+                    const float delta_col = (v_col - kv_col) * beta_val;
+                    s.x += k2.x * delta_col;
+                    s.y += k2.y * delta_col;
+                } else {
+                    const float g_val     = expf(g_log);
+                    const float delta_col = (v_col - g_val * kv_col) * beta_val;
+                    s.x = g_val * s.x + k2.x * delta_col;
+                    s.y = g_val * s.y + k2.y * delta_col;
+                }
+
+                pk  += rep.sk2;
+                pv  += rep.sv2;
+                pgb += rep.sg2;
             }
 
-            pk  += rep.sk2;
-            pv  += rep.sv2;
-            pgb += rep.sg2;
-        }
-
-        if (rep.keep) {
-            s_out2[lane] = s;
+            if (rep.keep) {
+                s_out2[lane] = s;
+            }
         }
     }
 
+    __shared__ float2 sh_k[4][64];
+    __shared__ float2 sh_q[64];
+    __shared__ float  sh_g_log;
+    __shared__ float  sh_g_val;
+    __shared__ float  sh_beta[4];
+
     const float dt_h = pro.dt[h_idx];
     const float a_h  = pro.a[h_idx];
+    const bool  use_sh = (r <= 4 && blockDim.y >= (unsigned int) (r + 1));
 
     for (int tok = 0; tok < n_seq_tokens; ++tok) {
         const int64_t tok_idx = (int64_t) sequence * n_seq_tokens + tok;
         const float * k_tok   = pro.k_raw + tok_idx * pro.sk_tok + (int64_t) h_idx * 128;
-        const float * v_tok   = pro.v_raw + tok_idx * pro.sv_tok + (int64_t) h_idx * 64 + col;
+        const float * v_tok   = pro.v_raw + tok_idx * pro.sv_tok + (int64_t) h_idx * 64 + (col_ok ? col : 0);
         const float * b_tok   = pro.beta  + tok_idx * pro.s_beta_tok + h_idx;
 
-        const float ax = pro.alpha[tok_idx * pro.s_alpha_tok + h_idx] + dt_h;
-        const float sp = (ax > 20.0f) ? ax : log1pf(expf(ax));
-        const float g0 = fminf(fmaxf(sp * a_h, pro.cmin), pro.cmax);
-
-        for (int ir = 0; ir < r; ++ir) {
-            const int t = tok * r + ir;
-
-            float2 k2 = reinterpret_cast<const float2 *>(k_tok + ir * pro.sk_r)[lane];
-            const float k_ss  = gdn_w64_reduce_sum<true>(k2.x * k2.x + k2.y * k2.y);
-            const float k_inv = rsqrtf(k_ss * (1.0f / 128.0f) + pro.eps);
-            k2.x = (k2.x * k_inv) * pro.qk_scale;
-            k2.y = (k2.y * k_inv) * pro.qk_scale;
-
-            const float v_col    = v_tok[ir * pro.sv_r];
-            const float g_log    = (ir == 0) ? g0 : 0.0f;
-            const float beta_val = 1.0f / (1.0f + expf(-b_tok[ir * H]));
-
-            if constexpr (replay) {
-                if (rep.st[0] != nullptr) {
-                    const bool first = (blockIdx.z == 0 && threadIdx.y == 0);
-                    if (first) {
-                        float2 * dk2 = reinterpret_cast<float2 *>(rep.st[0] + sequence * rep.st3[0] + t * rep.st2[0] + h_idx * 128);
-                        dk2[lane] = k2;
-                    }
-                    if (lane == 0) {
-                        rep.st[1][sequence * rep.st3[1] + t * rep.st2[1] + h_idx * S_v_cols + col] = v_col;
-                    }
-                    if (first && lane == 0) {
-                        rep.st[2][sequence * rep.st3[2] + t * rep.st2[2] + h_idx] = g_log;
-                        rep.st[3][sequence * rep.st3[3] + t * rep.st2[3] + h_idx] = beta_val;
-                    }
+        if (use_sh) {
+            if (warp < r) {
+                float2 k2 = reinterpret_cast<const float2 *>(k_tok + warp * pro.sk_r)[lane];
+                const float k_ss  = gdn_w64_reduce_sum<true>(k2.x * k2.x + k2.y * k2.y);
+                const float k_inv = rsqrtf(k_ss * (1.0f / 128.0f) + pro.eps);
+                k2.x = (k2.x * k_inv) * pro.qk_scale;
+                k2.y = (k2.y * k_inv) * pro.qk_scale;
+                sh_k[warp][lane] = k2;
+                if (lane == 0) {
+                    sh_beta[warp] = 1.0f / (1.0f + expf(-b_tok[warp * H]));
                 }
-            }
-
-            const float kv_col = gdn_w64_reduce_sum<true>(s.x * k2.x + s.y * k2.y);
-            if (ir == 0) {
-                const float g_val     = expf(g_log);
-                const float delta_col = (v_col - g_val * kv_col) * beta_val;
-                s.x = g_val * s.x + k2.x * delta_col;
-                s.y = g_val * s.y + k2.y * delta_col;
-            } else {
-                const float delta_col = (v_col - kv_col) * beta_val;
-                s.x += k2.x * delta_col;
-                s.y += k2.y * delta_col;
-            }
-
-            if (ir == r - 1) {
+            } else if (warp == r) {
                 float2 q2 = reinterpret_cast<const float2 *>(pro.q_raw + tok_idx * pro.sq_tok + (int64_t) h_idx * 128)[lane];
                 const float q_ss  = gdn_w64_reduce_sum<true>(q2.x * q2.x + q2.y * q2.y);
                 const float q_inv = rsqrtf(q_ss * (1.0f / 128.0f) + pro.eps);
                 q2.x = (q2.x * q_inv) * pro.qk_scale;
                 q2.y = (q2.y * q_inv) * pro.qk_scale;
-                const float attn_col = gdn_w64_reduce_sum<false>(s.x * q2.x + s.y * q2.y);
-                if (lane == 63) {
-                    attn_data[0] = attn_col * scale;
+                sh_q[lane] = q2;
+                if (lane == 0) {
+                    const float ax = pro.alpha[tok_idx * pro.s_alpha_tok + h_idx] + dt_h;
+                    const float sp = (ax > 20.0f) ? ax : log1pf(expf(ax));
+                    const float g0 = fminf(fmaxf(sp * a_h, pro.cmin), pro.cmax);
+                    sh_g_log = g0;
+                    sh_g_val = expf(g0);
                 }
-            } else if (lane == 63) {
-                attn_data[0] = 0.0f;
             }
-            attn_data += attn_stride;
+            __syncthreads();
+
+            if (col_ok) {
+                for (int ir = 0; ir < r; ++ir) {
+                    const int    t        = tok * r + ir;
+                    const float2 k2       = sh_k[ir][lane];
+                    const float  v_col    = v_tok[ir * pro.sv_r];
+                    const float  g_log    = (ir == 0) ? sh_g_log : 0.0f;
+                    const float  beta_val = sh_beta[ir];
+
+                    if constexpr (replay) {
+                        if (rep.st[0] != nullptr) {
+                            const bool first = (blockIdx.z == 0 && warp == 0);
+                            if (first) {
+                                float2 * dk2 = reinterpret_cast<float2 *>(rep.st[0] + sequence * rep.st3[0] + t * rep.st2[0] + h_idx * 128);
+                                dk2[lane] = k2;
+                            }
+                            if (lane == 0) {
+                                rep.st[1][sequence * rep.st3[1] + t * rep.st2[1] + h_idx * S_v_cols + col] = v_col;
+                            }
+                            if (first && lane == 0) {
+                                rep.st[2][sequence * rep.st3[2] + t * rep.st2[2] + h_idx] = g_log;
+                                rep.st[3][sequence * rep.st3[3] + t * rep.st2[3] + h_idx] = beta_val;
+                            }
+                        }
+                    }
+
+                    const float kv_col = gdn_w64_reduce_sum<true>(s.x * k2.x + s.y * k2.y);
+                    if (ir == 0) {
+                        const float g_val     = sh_g_val;
+                        const float delta_col = (v_col - g_val * kv_col) * beta_val;
+                        s.x = g_val * s.x + k2.x * delta_col;
+                        s.y = g_val * s.y + k2.y * delta_col;
+                    } else {
+                        const float delta_col = (v_col - kv_col) * beta_val;
+                        s.x += k2.x * delta_col;
+                        s.y += k2.y * delta_col;
+                    }
+
+                    if (ir == r - 1) {
+                        const float2 q2       = sh_q[lane];
+                        const float  attn_col = gdn_w64_reduce_sum<false>(s.x * q2.x + s.y * q2.y);
+                        if (lane == 63) {
+                            attn_data[0] = attn_col * scale;
+                        }
+                    } else if (lane == 63) {
+                        attn_data[0] = 0.0f;
+                    }
+                    attn_data += attn_stride;
+                }
+            }
+            __syncthreads();
+        } else if (col_ok) {
+            const float ax = pro.alpha[tok_idx * pro.s_alpha_tok + h_idx] + dt_h;
+            const float sp = (ax > 20.0f) ? ax : log1pf(expf(ax));
+            const float g0 = fminf(fmaxf(sp * a_h, pro.cmin), pro.cmax);
+
+            for (int ir = 0; ir < r; ++ir) {
+                const int t = tok * r + ir;
+
+                float2 k2 = reinterpret_cast<const float2 *>(k_tok + ir * pro.sk_r)[lane];
+                const float k_ss  = gdn_w64_reduce_sum<true>(k2.x * k2.x + k2.y * k2.y);
+                const float k_inv = rsqrtf(k_ss * (1.0f / 128.0f) + pro.eps);
+                k2.x = (k2.x * k_inv) * pro.qk_scale;
+                k2.y = (k2.y * k_inv) * pro.qk_scale;
+
+                const float v_col    = v_tok[ir * pro.sv_r];
+                const float g_log    = (ir == 0) ? g0 : 0.0f;
+                const float beta_val = 1.0f / (1.0f + expf(-b_tok[ir * H]));
+
+                if constexpr (replay) {
+                    if (rep.st[0] != nullptr) {
+                        const bool first = (blockIdx.z == 0 && warp == 0);
+                        if (first) {
+                            float2 * dk2 = reinterpret_cast<float2 *>(rep.st[0] + sequence * rep.st3[0] + t * rep.st2[0] + h_idx * 128);
+                            dk2[lane] = k2;
+                        }
+                        if (lane == 0) {
+                            rep.st[1][sequence * rep.st3[1] + t * rep.st2[1] + h_idx * S_v_cols + col] = v_col;
+                        }
+                        if (first && lane == 0) {
+                            rep.st[2][sequence * rep.st3[2] + t * rep.st2[2] + h_idx] = g_log;
+                            rep.st[3][sequence * rep.st3[3] + t * rep.st2[3] + h_idx] = beta_val;
+                        }
+                    }
+                }
+
+                const float kv_col = gdn_w64_reduce_sum<true>(s.x * k2.x + s.y * k2.y);
+                if (ir == 0) {
+                    const float g_val     = expf(g_log);
+                    const float delta_col = (v_col - g_val * kv_col) * beta_val;
+                    s.x = g_val * s.x + k2.x * delta_col;
+                    s.y = g_val * s.y + k2.y * delta_col;
+                } else {
+                    const float delta_col = (v_col - kv_col) * beta_val;
+                    s.x += k2.x * delta_col;
+                    s.y += k2.y * delta_col;
+                }
+
+                if (ir == r - 1) {
+                    float2 q2 = reinterpret_cast<const float2 *>(pro.q_raw + tok_idx * pro.sq_tok + (int64_t) h_idx * 128)[lane];
+                    const float q_ss  = gdn_w64_reduce_sum<true>(q2.x * q2.x + q2.y * q2.y);
+                    const float q_inv = rsqrtf(q_ss * (1.0f / 128.0f) + pro.eps);
+                    q2.x = (q2.x * q_inv) * pro.qk_scale;
+                    q2.y = (q2.y * q_inv) * pro.qk_scale;
+                    const float attn_col = gdn_w64_reduce_sum<false>(s.x * q2.x + s.y * q2.y);
+                    if (lane == 63) {
+                        attn_data[0] = attn_col * scale;
+                    }
+                } else if (lane == 63) {
+                    attn_data[0] = 0.0f;
+                }
+                attn_data += attn_stride;
+            }
         }
     }
 
-    if constexpr (replay) {
-        if (!rep.keep) {
+    if (col_ok) {
+        if constexpr (replay) {
+            if (!rep.keep) {
+                s_out2[lane] = s;
+            }
+        } else {
             s_out2[lane] = s;
         }
-    } else {
-        s_out2[lane] = s;
     }
 }
 
@@ -823,6 +915,7 @@ static ggml_cuda_gdn_mma_args<T> ggml_cuda_gdn_mma_args_from_tensor(const ggml_t
         (int64_t) (beta->nb[3] / sizeof(float)),
         1.0f / sqrtf((float) q->ne[0]),
         g->ne[0] == 1 && ggml_get_op_params_i32(dst, 0) < v->ne[2] && (S_v == 128 || S_v == 64) && q->ne[0] == 128,
+        ggml_get_op_params_i32(dst, 3),
     };
 }
 
@@ -1105,7 +1198,7 @@ void ggml_cuda_op_gated_delta_net_r3_prologue(
         }
     }
 
-    const int num_warps = (H * n_seqs * S_v >= 512) ? 4 : 2;
+    const int num_warps = (H * n_seqs * S_v >= 512) ? 8 : 4;
     const dim3 grid_dims(H, n_seqs, (S_v + num_warps - 1) / num_warps);
     const dim3 block_dims(64, num_warps, 1);
     const ggml_cuda_kernel_launch_params lp(grid_dims, block_dims, 0, ctx.stream());

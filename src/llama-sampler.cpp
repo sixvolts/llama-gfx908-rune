@@ -638,11 +638,16 @@ static uint32_t llama_sampler_backend_probe_n_nodes(const llama_sampler_backend_
 // check if all ggml ops used by the sampler are supported by the backend
 static bool llama_sampler_backend_support(
         llama_sampler              * smpl,
-        ggml_backend_buffer_type_t   buft) {
+        ggml_backend_buffer_type_t   buft,
+        bool                         allow_meta = false) {
     auto * device = ggml_backend_buft_get_device(buft);
     if (!device) {
         // CPU backend always supported
         return true;
+    }
+
+    if (!allow_meta && ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_META) {
+        return false;
     }
 
     auto probe = llama_sampler_backend_probe_graph(smpl, 128*1024, GGML_DEFAULT_GRAPH_SIZE, true);
@@ -741,8 +746,12 @@ static bool llama_sampler_chain_backend_init(
 
     chain->is_init = true;
 
+    auto * device = ggml_backend_buft_get_device(buft);
+    const bool is_meta = device != nullptr && ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_META;
+
     bool res = true;
     bool backend_prefix = true;
+    bool has_meta_sharded = false;
 
     for (auto & smpl : chain->samplers) {
         bool cur_prefix = backend_prefix;
@@ -762,7 +771,21 @@ static bool llama_sampler_chain_backend_init(
         smpl.is_backend = cur_prefix;
         backend_prefix = cur_prefix;
 
+        // On Meta TP backends, stop the backend prefix right after the first active sharded reducer
+        // (top-k or greedy); remaining samplers run cheaply on CPU over the merged candidates.
+        if (is_meta && cur_prefix && smpl.ptr->iface != &llama_sampler_empty_i) {
+            has_meta_sharded = true;
+            backend_prefix = false;
+        }
+
         res = res && cur_prefix;
+    }
+
+    if (is_meta && !has_meta_sharded) {
+        for (auto & entry : chain->samplers) {
+            entry.is_backend = false;
+        }
+        res = false;
     }
 
     auto probe = llama_sampler_backend_probe_graph(smpl, 128*1024, GGML_DEFAULT_GRAPH_SIZE, false);
@@ -893,6 +916,25 @@ uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler) {
     return chain->n_nodes;
 }
 
+bool llama_sampler_backend_has_active(const llama_sampler * sampler) {
+    if (sampler == nullptr || sampler->iface != &llama_sampler_chain_i) {
+        return false;
+    }
+    const auto * chain = (const llama_sampler_chain *) sampler->ctx;
+    if (!chain->is_init) {
+        return false;
+    }
+    for (const auto & entry : chain->samplers) {
+        if (!entry.is_backend) {
+            break;
+        }
+        if (entry.ptr->iface != &llama_sampler_empty_i) {
+            return true;
+        }
+    }
+    return false;
+}
+
 llama_token llama_sampler_sample(struct llama_sampler * smpl, struct llama_context * ctx, int32_t idx) {
     const llama_token   sampled_token  = llama_get_sampled_token_ith     (ctx, idx);
     const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
@@ -1020,6 +1062,7 @@ int32_t llama_sampler_chain_n(const struct llama_sampler * chain) {
 // greedy
 
 struct llama_sampler_greedy : public llama_sampler_backend {
+    int32_t n_shards = 1;
 };
 
 static const char * llama_sampler_greedy_name(const struct llama_sampler * smpl) {
@@ -1067,7 +1110,23 @@ static bool llama_sampler_greedy_backend_init(
     auto * sctx = (llama_sampler_greedy *) smpl->ctx;
     GGML_UNUSED(n_outputs_max_per_seq);
 
-    const bool res = llama_sampler_backend_support(smpl, buft);
+    auto * device = ggml_backend_buft_get_device(buft);
+    const bool is_meta = device != nullptr && ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_META;
+    if (is_meta) {
+        const size_t n_devs = ggml_backend_meta_dev_n_devs(device);
+        if (n_devs <= 1) {
+            sctx->init(false);
+            return false;
+        }
+        sctx->n_shards = (int32_t) n_devs;
+    } else {
+        sctx->n_shards = 1;
+    }
+
+    const bool res = llama_sampler_backend_support(smpl, buft, /*allow_meta =*/ is_meta);
+    if (!res) {
+        sctx->n_shards = 1;
+    }
 
     sctx->init(res);
 
@@ -1080,9 +1139,29 @@ static void llama_sampler_greedy_backend_apply(
         struct ggml_cgraph        * gf,
         struct llama_sampler_data * data) {
     GGML_UNUSED(gf);
-    GGML_UNUSED(smpl);
+    auto * sctx = (llama_sampler_greedy *) smpl->ctx;
 
     struct ggml_tensor * logits = ggml_reshape_1d(ctx, data->logits, ggml_nelements(data->logits));
+
+    if (sctx->n_shards > 1) {
+        // Distributed Meta greedy: each shard selects its local top-1 (id, logit); host merges n_shards pairs.
+        struct ggml_tensor * top_k = ggml_top_k(ctx, logits, sctx->n_shards);
+        ggml_set_name(top_k, "greedy_sharded_top_k");
+
+        if (data->candidates) {
+            struct ggml_tensor * candidates_rows = ggml_reshape_2d(ctx, data->candidates, 1, data->candidates->ne[0]);
+            data->candidates = ggml_get_rows(ctx, candidates_rows, top_k);
+            ggml_set_name(data->candidates, "greedy_sharded_candidates");
+        } else {
+            data->candidates = top_k;
+        }
+
+        struct ggml_tensor * logits_rows = ggml_reshape_2d(ctx, logits, 1, logits->ne[0]);
+        data->logits = ggml_get_rows(ctx, logits_rows, top_k);
+        ggml_set_name(data->logits, "greedy_sharded_rows");
+        data->sampled = nullptr;
+        return;
+    }
 
     struct ggml_tensor * curl = ggml_argmax(ctx, logits);
     ggml_set_name(curl, "greedy_argmax");
@@ -1446,6 +1525,7 @@ void llama_sampler_backend_begin(llama_sampler * sampler) {
 
 struct llama_sampler_top_k : public llama_sampler_backend {
     const int32_t k;
+    int32_t       n_shards = 1;
 };
 
 static const char * llama_sampler_top_k_name(const struct llama_sampler * smpl) {
@@ -1474,7 +1554,23 @@ static bool llama_sampler_top_k_backend_init(
     auto * sctx = (llama_sampler_top_k *) smpl->ctx;
     GGML_UNUSED(n_outputs_max_per_seq);
 
-    const bool res = llama_sampler_backend_support(smpl, buft);
+    auto * device = ggml_backend_buft_get_device(buft);
+    const bool is_meta = device != nullptr && ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_META;
+    if (is_meta) {
+        const size_t n_devs = ggml_backend_meta_dev_n_devs(device);
+        if (n_devs <= 1 || sctx->k <= 0 || sctx->k > 1024 || (int64_t) sctx->k * (int64_t) n_devs > 128*1024) {
+            sctx->init(false);
+            return false;
+        }
+        sctx->n_shards = (int32_t) n_devs;
+    } else {
+        sctx->n_shards = 1;
+    }
+
+    const bool res = llama_sampler_backend_support(smpl, buft, /*allow_meta =*/ is_meta);
+    if (!res) {
+        sctx->n_shards = 1;
+    }
 
     sctx->init(res);
 
@@ -1490,7 +1586,11 @@ static void llama_sampler_top_k_backend_apply(
 
     struct ggml_tensor * logits = ggml_reshape_1d(ctx, data->logits, ggml_nelements(data->logits));
 
-    struct ggml_tensor * top_k = ggml_top_k(ctx, logits, sctx->k);
+    const int32_t k_eff = sctx->n_shards > 1
+        ? (int32_t) std::min<int64_t>((int64_t) sctx->k * sctx->n_shards, logits->ne[0])
+        : sctx->k;
+
+    struct ggml_tensor * top_k = ggml_top_k(ctx, logits, k_eff);
     ggml_set_name(top_k, "top_k");
 
     if (data->candidates) {
@@ -4007,16 +4107,22 @@ static bool llama_sampler_logit_bias_backend_init(
         struct llama_sampler       * smpl,
         ggml_backend_buffer_type_t   buft,
         uint32_t                     n_outputs_max_per_seq) {
-    GGML_UNUSED(buft);
     GGML_UNUSED(n_outputs_max_per_seq);
 
     auto * sctx = (llama_sampler_logit_bias *) smpl->ctx;
 
-    sctx->init(true);
-
     if (sctx->logit_bias.empty()) {
+        sctx->init(true);
         return true;
     }
+
+    auto * device = ggml_backend_buft_get_device(buft);
+    if (device != nullptr && ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_META) {
+        sctx->init(false);
+        return false;
+    }
+
+    sctx->init(true);
 
     return true;
 }

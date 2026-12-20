@@ -34,6 +34,7 @@ struct ggml_cuda_gdn_mma_args {
     int64_t sb3;
     float   scale;
     bool    eligible;
+    int     r_sparse;
 };
 
 // true when ggml_cuda_gdn_mma_launch would run the chunked kernel for these args

@@ -459,6 +459,10 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
             value,
             ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
             ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il, r);
+    if (r == 3 && out->view_src && out->view_src->op == GGML_OP_GATED_DELTA_NET) {
+        // q is left-padded by r-1=2 zeros per token; only step ir=2 has non-zero q and used output
+        out->view_src->op_params[3] = (int32_t) r;
+    }
     if (is_meta) {
         out = ggml_reshape_4d(ctx0, out, v, h, r, n_tokens);
         out = ggml_view_4d(ctx0, out, v, h, 1, n_tokens, out->nb[1], out->nb[2], n_tokens == 1 ? out->nb[2] : out->nb[3], (r - 1)*out->nb[2]);

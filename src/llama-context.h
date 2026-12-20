@@ -304,6 +304,9 @@ public:
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
 private:
+    bool init_meta_sampling_info();
+    void meta_sampling_merge();
+
     llm_graph_result * get_gf_res_prev();
 
     llm_graph_params graph_params(
@@ -413,6 +416,15 @@ private:
         std::vector<uint32_t> logits_count;
         std::vector<uint32_t> probs_count;
         std::vector<uint32_t> candidates_count;
+
+        // distributed Meta TP sharded sampling (top-k / greedy per vocab shard, merged on host)
+        uint32_t                 meta_n_shards = 1;
+        std::vector<llama_token> meta_shard_offsets;
+        struct meta_pending_row {
+            uint32_t row;
+            uint8_t  mode; // 1 = top_k, 2 = greedy
+        };
+        std::vector<meta_pending_row> meta_pending_rows;
 
         // optimization
         std::vector<llama_token> token_ids_full_vocab;

@@ -260,8 +260,10 @@ static bool ggml_backend_dev_is_meta(ggml_backend_dev_t dev) {
     return dev != nullptr && dev->iface.get_name == ggml_backend_meta_device_iface.get_name;
 }
 
-static size_t ggml_backend_meta_dev_n_devs(ggml_backend_dev_t meta_dev) {
-    GGML_ASSERT(ggml_backend_dev_is_meta(meta_dev));
+size_t ggml_backend_meta_dev_n_devs(ggml_backend_dev_t meta_dev) {
+    if (!ggml_backend_dev_is_meta(meta_dev)) {
+        return meta_dev ? 1 : 0;
+    }
     const ggml_backend_meta_device_context * meta_dev_ctx = (const ggml_backend_meta_device_context *) meta_dev->context;
     return meta_dev_ctx->simple_devs.size();
 }
@@ -955,6 +957,12 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_0 && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
             return src_ss[0];
         }
+        // Sharded local row gather (e.g. distributed Meta TOP_K):
+        // src0 is [1, vocab] split on axis 1, src1 is [n_devs*k] split on axis 0 with per-device local row indices.
+        if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_1 && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_0 &&
+                tensor->src[0]->ne[0] == 1 && src_ss[0].n_segments == 1 && src_ss[1].n_segments == 1) {
+            return {GGML_BACKEND_SPLIT_AXIS_1, {0}, {1}, 1};
+        }
         return handle_generic(src_ss, /*scalar_only =*/ true);
     };
 
@@ -1049,7 +1057,8 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
     };
 
     auto calculate_split_state = [&]() -> ggml_backend_meta_split_state {
-        if (ggml_nelements(tensor) == 0) {
+        if (ggml_nelements(tensor) == 0 &&
+                ggml_backend_buffer_get_usage(tensor->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
             return {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
         }
         if (ggml_backend_buffer_get_usage(tensor->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE && tensor->view_src == nullptr) {
@@ -1284,9 +1293,17 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             case GGML_OP_TIMESTEP_EMBEDDING: {
                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
             } break;
-            case GGML_OP_ARGSORT:
-            case GGML_OP_TOP_K: {
+            case GGML_OP_ARGSORT: {
                 split_state = handle_per_row(src_ss);
+            } break;
+            case GGML_OP_TOP_K: {
+                if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_0 &&
+                        src_ss[0].n_segments == 1 && src_ss[0].nr[0] == 1 &&
+                        tensor->ne[0] % (int64_t) n_bufs == 0) {
+                    split_state = {GGML_BACKEND_SPLIT_AXIS_0, {0}, {1}, 1};
+                } else {
+                    split_state = handle_per_row(src_ss);
+                }
             } break;
             case GGML_OP_LEAKY_RELU: {
                 split_state = handle_generic(src_ss, /*scalar_only =*/ false);
@@ -1512,7 +1529,7 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
                 ne[split_dim] += split_state.ne[s*n_simple_bufs + j] * split_state.nr[s];
             }
             for (int i = 0; i < GGML_MAX_DIMS; i++) {
-                if (tensor->nb[i] > tensor->nb[split_dim]) {
+                if (tensor->nb[i] > tensor->nb[split_dim] && tensor->ne[split_dim] != 0) {
                     nb[i] = tensor->nb[i] * ne[split_dim]/tensor->ne[split_dim];
                 }
             }
@@ -3586,4 +3603,12 @@ bool ggml_backend_meta_is_tensor_mirrored(const struct ggml_tensor * tensor) {
         return false;
     }
     return ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+}
+
+bool ggml_backend_meta_tensor_split_state(const struct ggml_tensor * tensor, struct ggml_backend_meta_split_state * out_ss) {
+    if (tensor == nullptr || out_ss == nullptr || tensor->buffer == nullptr || !ggml_backend_buffer_is_meta(tensor->buffer)) {
+        return false;
+    }
+    *out_ss = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ true);
+    return true;
 }
