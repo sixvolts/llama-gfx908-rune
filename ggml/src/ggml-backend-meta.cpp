@@ -2189,9 +2189,16 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer(ggml_bac
     std::vector<ggml_backend_buffer_t> bufs;
     bufs.reserve(n_simple_bufts);
     for (size_t i = 0; i < n_simple_bufts; i++) {
-        bufs.push_back(ggml_backend_buft_alloc_buffer(ggml_backend_meta_buft_simple_buft(buft, i), size));
-        GGML_ASSERT(bufs.back() != nullptr);
-        max_size = std::max(max_size, ggml_backend_buffer_get_size(bufs.back()));
+        ggml_backend_buffer_t b = ggml_backend_buft_alloc_buffer(ggml_backend_meta_buft_simple_buft(buft, i), size);
+        if (b == nullptr) {
+            GGML_LOG_ERROR("%s: failed to allocate %zu bytes on simple buffer %zu/%zu\n", __func__, size, i, n_simple_bufts);
+            for (ggml_backend_buffer_t prev : bufs) {
+                ggml_backend_buffer_free(prev);
+            }
+            return nullptr;
+        }
+        bufs.push_back(b);
+        max_size = std::max(max_size, ggml_backend_buffer_get_size(b));
     }
     ggml_backend_meta_buffer_context * buf_ctx = new ggml_backend_meta_buffer_context(stc_static, stc_compute_arr, bufs);
 
@@ -2252,7 +2259,15 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer_n(ggml_b
                 t->buffer = meta_buf_ctx->bufs[i].get();
             }
         }
-        GGML_ASSERT(meta_buf_ctx->bufs[i]);
+        if (!meta_buf_ctx->bufs[i]) {
+            GGML_LOG_ERROR("%s: failed to allocate simple buffer %zu/%zu for %d tensors\n", __func__, i, n_simple_bufts, n_tensors);
+            for (int j = 0; j < n_tensors; j++) {
+                tensors[j]->buffer = nullptr;
+                tensors[j]->data   = nullptr;
+            }
+            ggml_backend_buffer_free(meta_buf);
+            return nullptr;
+        }
         meta_buf->size = std::max(meta_buf->size, ggml_backend_buffer_get_size(meta_buf_ctx->bufs[i].get()));
     }
     return meta_buf;
@@ -3305,7 +3320,7 @@ struct ggml_meta_stage_slot {
 struct ggml_meta_stage_ring {
     static constexpr size_t N_SMALL       = 24;
     static constexpr size_t N_LARGE       = 5;
-    static constexpr size_t SMALL_THRESH  = 256 << 10; // 256 KiB
+    static constexpr size_t SMALL_THRESH  = 512 << 10; // 512 KiB (covers 4-row 3-stream decode crossings = 270 KiB)
     std::mutex           mtx;
     ggml_meta_stage_slot small_slots[N_SMALL];
     ggml_meta_stage_slot large_slots[N_LARGE];

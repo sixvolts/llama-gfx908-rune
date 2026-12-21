@@ -321,6 +321,7 @@ struct server_slot {
 
     // used to determine the slot that has been used the longest
     int64_t t_last_used = -1;
+    int64_t t_task_arrival_us = 0; // arrival timestamp for LLAMA_PROMPT_SJF ordering
 
     // generation props
     int32_t n_ctx   = 0;  // context size per slot
@@ -2389,6 +2390,7 @@ private:
     }
 
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
+        slot.t_task_arrival_us = ggml_time_us();
         auto task_loras = get_task_lora(task);
 
         // the state can come from the prompt cache, so it is compared with its own lora config, not with the one of the last task
@@ -4514,13 +4516,58 @@ private:
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
 
-        // next, batch any pending prompts without exceeding n_batch
+        // While other slots are generating (their tokens are already in the batch), cap the prompt tokens added in
+        // this iteration so an 8192-token prefill does not stall running decode streams for seconds.
+        static const int32_t busy_prompt_cap = getenv("LLAMA_SERVER_BUSY_PROMPT_CAP") ? atoi(getenv("LLAMA_SERVER_BUSY_PROMPT_CAP")) : 0;
+        const int32_t n_batch_prompt = (busy_prompt_cap > 0 && batch.size() > 0)
+            ? std::min<int32_t>(n_batch, batch.size() + busy_prompt_cap)
+            : n_batch;
+
+        // next, batch any pending prompts without exceeding n_batch_prompt
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
-            iterate(slots, [&](server_slot & slot) {
-                if (!add_ok || batch.size() >= n_batch) {
+            // LLAMA_PROMPT_SJF=<tok/s> (0/unset = off): fill prompt batches in order of estimated finish time
+            // (arrival + remaining prompt tokens / rate) so short turns are not queued behind long prefills.
+            static const double prompt_sjf = getenv("LLAMA_PROMPT_SJF") ? atof(getenv("LLAMA_PROMPT_SJF")) : 0.0;
+            std::vector<server_slot *> fill_order;
+            fill_order.reserve(slots.size());
+            for (int pass = 0; pass < 2; ++pass) {
+                for (auto & s : slots) {
+                    const bool is_child = s.is_processing() && s.task->is_child();
+                    if (is_child == (pass == 1)) {
+                        fill_order.push_back(&s);
+                    }
+                }
+            }
+            if (prompt_sjf > 0.0) {
+                std::vector<double> key(slots.size(), 0.0);
+                for (auto & s : slots) {
+                    if (!s.is_processing() || !s.task ||
+                            (s.state != SLOT_STATE_PROCESSING_PROMPT && s.state != SLOT_STATE_STARTED)) {
+                        key[s.id] = -1e300;
+                        continue;
+                    }
+                    const size_t done = s.state == SLOT_STATE_STARTED
+                        ? (size_t) s.prompt.tokens.get_common_prefix(s.task->tokens)
+                        : (size_t) s.prompt.n_tokens();
+                    const double remaining = (double) s.task->n_tokens() - (double) done;
+                    // Keep child slots ordered after parents when shared-prefix splitting is active
+                    const double child_bias = s.task->is_child() ? 1e12 : 0.0;
+                    key[s.id] = child_bias + s.t_task_arrival_us / 1e6 + remaining / prompt_sjf;
+                }
+                std::stable_sort(fill_order.begin(), fill_order.end(),
+                        [&](const server_slot * a, const server_slot * b) { return key[a->id] < key[b->id]; });
+            }
+
+            bool prompt_done_in_batch = false;
+
+            iterate(fill_order, [&](server_slot & slot) {
+                if (!add_ok || batch.size() >= n_batch_prompt) {
                     return; // batch is full, skip remaining slots
+                }
+                if (prompt_sjf > 0.0 && prompt_done_in_batch) {
+                    return;
                 }
 
                 if (!slot.is_processing() || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
@@ -5006,7 +5053,7 @@ private:
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch_prompt) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -5089,6 +5136,7 @@ private:
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
                         slot.state = SLOT_STATE_DONE_PROMPT;
+                        prompt_done_in_batch = true;
 
                         GGML_ASSERT(batch.size() > 0);
 

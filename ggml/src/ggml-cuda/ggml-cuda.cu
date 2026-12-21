@@ -583,7 +583,7 @@ const ggml_cuda_device_info & ggml_cuda_info() {
 // #define DEBUG_CUDA_MALLOC
 
 #ifdef USE_CUDA_GRAPH
-static std::atomic<uint64_t> g_cuda_pool_inval_epoch{0};
+static std::atomic<uint64_t> g_cuda_pool_inval_epoch[GGML_CUDA_MAX_DEVICES];
 #endif
 
 // buffer pool for cuda (legacy)
@@ -626,7 +626,9 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     // captured CUDA graphs can still use freed buffers, so they must be captured again
     void invalidate_cuda_graphs() {
 #ifdef USE_CUDA_GRAPH
-        g_cuda_pool_inval_epoch.fetch_add(1, std::memory_order_relaxed);
+        if (device >= 0 && device < GGML_CUDA_MAX_DEVICES) {
+            g_cuda_pool_inval_epoch[device].fetch_add(1, std::memory_order_relaxed);
+        }
         int n_captured = 0;
         for (const auto & [key, graph] : ctx.cuda_graphs) {
             n_captured += graph->instances.size();
@@ -1263,11 +1265,16 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
+static bool ggml_cuda_d2h_kernel_copy(int device, cudaStream_t stream, void * host, const void * dev, size_t nbytes);
+static bool ggml_cuda_h2d_kernel_copy(int device, cudaStream_t stream, void * dev, const void * host, size_t nbytes);
+
 static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
-    CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cudaStreamPerThread));
+    if (!ggml_cuda_d2h_kernel_copy(ctx->device, cudaStreamPerThread, data, (const char *) tensor->data + offset, size)) {
+        CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cudaStreamPerThread));
+    }
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
@@ -2516,7 +2523,9 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
-    CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+    if (!ggml_cuda_h2d_kernel_copy(cuda_ctx->device, cuda_ctx->stream(), (char *) tensor->data + offset, data, size)) {
+        CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+    }
 }
 
 static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
@@ -2525,7 +2534,9 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
-    CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
+    if (!ggml_cuda_d2h_kernel_copy(cuda_ctx->device, cuda_ctx->stream(), data, (const char *) tensor->data + offset, size)) {
+        CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
+    }
 }
 
 static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct ggml_tensor * tensor, const void * data,
@@ -2561,7 +2572,7 @@ struct ggml_cuda_stage_slot {
 struct ggml_cuda_stage_ring {
     static constexpr int    N_SMALL      = 24;
     static constexpr int    N_LARGE      = 5;
-    static constexpr size_t SMALL_THRESH = 256 << 10; // 256 KiB
+    static constexpr size_t SMALL_THRESH = 512 << 10; // 512 KiB (covers 4-row 3-stream decode crossings = 270 KiB)
     std::mutex           mtx;
     ggml_cuda_stage_slot small_slots[N_SMALL];
     ggml_cuda_stage_slot large_slots[N_LARGE];
@@ -2569,12 +2580,182 @@ struct ggml_cuda_stage_ring {
     int next_large = 0;
 };
 
+// Host-memory transfers by kernels instead of SDMA (ported from GLM-5.3 rune builds 12 & 20):
+// On multi-switch MI100 topologies (second-switch GPUs), SDMA host<->device transfers can signal completion
+// before data is visible to the reader. Compute copy kernels with system-scope fences eliminate the race.
+// Disable via GGML_CUDA_D2H_KERNEL=0 / GGML_CUDA_H2D_KERNEL=0 / GGML_CUDA_STAGE_RING_PULL=0.
+static __global__ void ggml_cuda_d2h_copy_words(const uint32_t * __restrict__ src, uint32_t * __restrict__ dst, size_t nwords) {
+    for (size_t k = blockIdx.x * (size_t) blockDim.x + threadIdx.x; k < nwords; k += (size_t) gridDim.x * blockDim.x) {
+        dst[k] = src[k];
+    }
+    __threadfence_system();
+}
+static __global__ void ggml_cuda_d2h_copy_bytes(const uint8_t * __restrict__ src, uint8_t * __restrict__ dst, size_t n) {
+    for (size_t k = blockIdx.x * (size_t) blockDim.x + threadIdx.x; k < n; k += (size_t) gridDim.x * blockDim.x) {
+        dst[k] = src[k];
+    }
+    __threadfence_system();
+}
+static bool ggml_cuda_h2d_kernel_copy(int device, cudaStream_t stream, void * dev, const void * host, size_t nbytes) {
+#if defined(GGML_USE_HIP)
+    static const bool on = !(getenv("GGML_CUDA_H2D_KERNEL") && atoi(getenv("GGML_CUDA_H2D_KERNEL")) == 0);
+#else
+    static const bool on = getenv("GGML_CUDA_H2D_KERNEL") && atoi(getenv("GGML_CUDA_H2D_KERNEL")) != 0;
+#endif
+    if (!on || nbytes == 0) {
+        return false;
+    }
+    void * hd = nullptr;
+    if (cudaHostGetDevicePointer(&hd, const_cast<void *>(host), 0) != cudaSuccess || hd == nullptr) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    ggml_cuda_set_device(device);
+    if ((nbytes % 4) == 0 && ((uintptr_t) dev % 4) == 0 && ((uintptr_t) hd % 4) == 0) {
+        const size_t nwords = nbytes / 4;
+        const int nblk = (int) std::min<size_t>(1024, (nwords + 2047) / 2048);
+        ggml_cuda_d2h_copy_words<<<nblk, 256, 0, stream>>>((const uint32_t *) hd, (uint32_t *) dev, nwords);
+    } else {
+        const int nblk = (int) std::min<size_t>(1024, (nbytes + 2047) / 2048);
+        ggml_cuda_d2h_copy_bytes<<<nblk, 256, 0, stream>>>((const uint8_t *) hd, (uint8_t *) dev, nbytes);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+static bool ggml_cuda_d2h_kernel_copy(int device, cudaStream_t stream, void * host, const void * dev, size_t nbytes) {
+#if defined(GGML_USE_HIP)
+    static const bool on = !(getenv("GGML_CUDA_D2H_KERNEL") && atoi(getenv("GGML_CUDA_D2H_KERNEL")) == 0);
+#else
+    static const bool on = getenv("GGML_CUDA_D2H_KERNEL") && atoi(getenv("GGML_CUDA_D2H_KERNEL")) != 0;
+#endif
+    if (!on || nbytes == 0) {
+        return false;
+    }
+    void * hd = nullptr;
+    if (cudaHostGetDevicePointer(&hd, host, 0) != cudaSuccess || hd == nullptr) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    ggml_cuda_set_device(device);
+    if ((nbytes % 4) == 0 && ((uintptr_t) dev % 4) == 0 && ((uintptr_t) hd % 4) == 0) {
+        const size_t nwords = nbytes / 4;
+        const int nblk = (int) std::min<size_t>(1024, (nwords + 2047) / 2048);
+        ggml_cuda_d2h_copy_words<<<nblk, 256, 0, stream>>>((const uint32_t *) dev, (uint32_t *) hd, nwords);
+    } else {
+        const int nblk = (int) std::min<size_t>(1024, (nbytes + 2047) / 2048);
+        ggml_cuda_d2h_copy_bytes<<<nblk, 256, 0, stream>>>((const uint8_t *) dev, (uint8_t *) hd, nbytes);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+#define GGML_CUDA_RING_TRAILER 64
+static __device__ __forceinline__ uint64_t ggml_cuda_ring_mix(uint32_t w, uint64_t k) {
+    uint64_t x = (uint64_t) w * 0x9E3779B97F4A7C15ull + k * 0xC2B2AE3D27D4EB4Full;
+    x ^= x >> 31; x *= 0xBF58476D1CE4E5B9ull; x ^= x >> 29;
+    return x;
+}
+static __device__ __forceinline__ uint64_t ggml_cuda_ring_block_sum(uint64_t h) {
+    __shared__ uint64_t sh[256];
+    sh[threadIdx.x] = h;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if ((int) threadIdx.x < s) { sh[threadIdx.x] += sh[threadIdx.x + s]; }
+        __syncthreads();
+    }
+    return sh[0];
+}
+static __global__ void ggml_cuda_ring_copy_kernel(const uint32_t * __restrict__ src, uint32_t * __restrict__ dst, size_t nwords, uint64_t * partial) {
+    uint64_t h = 0;
+    for (size_t k = blockIdx.x * (size_t) blockDim.x + threadIdx.x; k < nwords; k += (size_t) gridDim.x * blockDim.x) {
+        const uint32_t w = src[k];
+        dst[k] = w;
+        h += ggml_cuda_ring_mix(w, k);
+    }
+    h = ggml_cuda_ring_block_sum(h);
+    if (threadIdx.x == 0) { partial[blockIdx.x] = h; }
+}
+static __global__ void ggml_cuda_ring_push_fin(const uint64_t * partial, int nblk, uint64_t seq, volatile uint64_t * trailer) {
+    uint64_t h = 0;
+    for (int b = threadIdx.x; b < nblk; b += blockDim.x) { h += partial[b]; }
+    h = ggml_cuda_ring_block_sum(h);
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        trailer[1] = h;
+        __threadfence_system();
+        trailer[0] = seq;
+        __threadfence_system();
+    }
+}
+static __global__ void ggml_cuda_ring_pull_fin(const uint64_t * partial, int nblk, uint64_t seq, const volatile uint64_t * trailer,
+        const volatile uint32_t * slot, uint32_t * dst, size_t nwords, unsigned long long * stats) {
+    uint64_t h = 0;
+    for (int b = threadIdx.x; b < nblk; b += blockDim.x) { h += partial[b]; }
+    h = ggml_cuda_ring_block_sum(h);
+    __shared__ int ok;
+    if (threadIdx.x == 0) { ok = (trailer[0] == seq && trailer[1] == h); }
+    __syncthreads();
+    if (ok) { return; }
+    unsigned long long tries = 0;
+    for (;;) {
+        __syncthreads();
+        if (threadIdx.x == 0) { ok = (trailer[0] == seq); }
+        __syncthreads();
+        if (ok) {
+            uint64_t hh = 0;
+            for (size_t k = threadIdx.x; k < nwords; k += blockDim.x) {
+                const uint32_t w = slot[k];
+                dst[k] = w;
+                hh += ggml_cuda_ring_mix(w, k);
+            }
+            hh = ggml_cuda_ring_block_sum(hh);
+            if (threadIdx.x == 0) { ok = (hh == trailer[1] && trailer[0] == seq); }
+            __syncthreads();
+            if (ok) { break; }
+        }
+        if (++tries > 2000000ull) { if (threadIdx.x == 0) { atomicAdd(stats + 2, 1ull); } break; }
+    }
+    if (threadIdx.x == 0) { atomicAdd(stats + 0, 1ull); atomicAdd(stats + 1, tries); }
+}
+
+struct ggml_cuda_ring_pull_state {
+    std::mutex           mtx;
+    uint64_t *           partial_src[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_DEVICES] = {};
+    uint64_t *           partial_dst[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_DEVICES] = {};
+    unsigned long long * stats[GGML_CUDA_MAX_DEVICES] = {};
+    uint64_t             seq[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_DEVICES] = {};
+    bool                 registered = false;
+};
+static ggml_cuda_ring_pull_state g_ring_pull;
+
+static void ggml_cuda_ring_pull_report() {
+    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
+        if (!g_ring_pull.stats[d]) { continue; }
+        unsigned long long st[3] = {};
+        ggml_cuda_set_device(d);
+        (void) cudaDeviceSynchronize();
+        (void) cudaMemcpy(st, g_ring_pull.stats[d], sizeof(st), cudaMemcpyDeviceToHost);
+        if (st[0] > 0 || st[2] > 0) {
+            GGML_LOG_WARN("staged copy pull dev%d: %llu late slots re-read, %llu spins, %llu give-ups\n", d, st[0], st[1], st[2]);
+        }
+    }
+}
+
 static bool ggml_cuda_cpy_host_staged(
         ggml_backend_cuda_context * ctx_src, ggml_backend_cuda_context * ctx_dst,
         void * dst, const void * src, const size_t nbytes) {
     if (nbytes == 0) {
         return true;
     }
+#if defined(GGML_USE_HIP)
+    static const bool pull_on = !(getenv("GGML_CUDA_STAGE_RING_PULL") && atoi(getenv("GGML_CUDA_STAGE_RING_PULL")) == 0);
+#else
+    static const bool pull_on = getenv("GGML_CUDA_STAGE_RING_PULL") && atoi(getenv("GGML_CUDA_STAGE_RING_PULL")) != 0;
+#endif
+    const bool pull = pull_on && (nbytes % 4) == 0 && ((uintptr_t) src % 4) == 0 && ((uintptr_t) dst % 4) == 0;
+    const size_t tr_off     = (nbytes + 15) & ~(size_t) 15;
+    const size_t slot_bytes = pull ? (tr_off + GGML_CUDA_RING_TRAILER) : nbytes;
+
     static ggml_cuda_stage_ring rings[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_DEVICES];
     ggml_cuda_stage_ring & r = rings[ctx_src->device][ctx_dst->device];
     std::lock_guard<std::mutex> lock(r.mtx);
@@ -2594,13 +2775,13 @@ static bool ggml_cuda_cpy_host_staged(
         ggml_cuda_set_device(ctx_dst->device);
         CUDA_CHECK(cudaEventCreateWithFlags(&s.h2d_done, cudaEventDisableTiming));
     }
-    if (s.size < nbytes) {
+    if (s.size < slot_bytes) {
         static const size_t min_large_bytes = [] {
             const char * e = getenv("GGML_CUDA_STAGE_RING_MIN_MB");
             return e ? (size_t) std::max(1, atoi(e)) << 20 : (size_t) 128 << 20;
         }();
-        const size_t min_cap = is_small ? ggml_cuda_stage_ring::SMALL_THRESH : min_large_bytes;
-        const size_t new_cap = std::max(min_cap, std::max(nbytes, s.size + s.size / 2));
+        const size_t min_cap = is_small ? (ggml_cuda_stage_ring::SMALL_THRESH + GGML_CUDA_RING_TRAILER) : min_large_bytes;
+        const size_t new_cap = std::max(min_cap, std::max(slot_bytes, s.size + s.size / 2));
         if (s.buf != nullptr) {
             CUDA_CHECK(cudaFreeHost(s.buf));
             s.buf  = nullptr;
@@ -2608,7 +2789,50 @@ static bool ggml_cuda_cpy_host_staged(
         }
         ggml_cuda_set_device(ctx_src->device);
         CUDA_CHECK(cudaMallocHost(&s.buf, new_cap));
+        memset(s.buf, 0, new_cap);
         s.size = new_cap;
+    }
+
+    if (pull) {
+        const int sd = ctx_src->device, dd = ctx_dst->device;
+        const size_t nwords = nbytes / 4;
+        const int nblk = (int) std::min<size_t>(1024, (nwords + 2047) / 2048);
+        uint64_t seq = 0;
+        {
+            std::lock_guard<std::mutex> plk(g_ring_pull.mtx);
+            if (!g_ring_pull.partial_src[sd][dd]) {
+                ggml_cuda_set_device(sd);
+                CUDA_CHECK(cudaMalloc(&g_ring_pull.partial_src[sd][dd], 1024 * sizeof(uint64_t)));
+                ggml_cuda_set_device(dd);
+                CUDA_CHECK(cudaMalloc(&g_ring_pull.partial_dst[sd][dd], 1024 * sizeof(uint64_t)));
+                if (!g_ring_pull.stats[dd]) {
+                    CUDA_CHECK(cudaMalloc(&g_ring_pull.stats[dd], 3 * sizeof(unsigned long long)));
+                    CUDA_CHECK(cudaMemset(g_ring_pull.stats[dd], 0, 3 * sizeof(unsigned long long)));
+                }
+                if (!g_ring_pull.registered) {
+                    g_ring_pull.registered = true;
+                    atexit(ggml_cuda_ring_pull_report);
+                }
+            }
+            seq = ++g_ring_pull.seq[sd][dd];
+        }
+        ggml_cuda_set_device(sd);
+        void * slot_src = nullptr;
+        CUDA_CHECK(cudaHostGetDevicePointer(&slot_src, s.buf, 0));
+        ggml_cuda_ring_copy_kernel<<<nblk, 256, 0, ctx_src->stream()>>>((const uint32_t *) src, (uint32_t *) slot_src, nwords, g_ring_pull.partial_src[sd][dd]);
+        ggml_cuda_ring_push_fin<<<1, 256, 0, ctx_src->stream()>>>(g_ring_pull.partial_src[sd][dd], nblk, seq, (volatile uint64_t *) ((char *) slot_src + tr_off));
+        CUDA_CHECK(cudaEventRecord(s.d2h_done, ctx_src->stream()));
+
+        ggml_cuda_set_device(dd);
+        void * slot_dst = nullptr;
+        CUDA_CHECK(cudaHostGetDevicePointer(&slot_dst, s.buf, 0));
+        CUDA_CHECK(cudaStreamWaitEvent(ctx_dst->stream(), s.d2h_done, 0));
+        ggml_cuda_ring_copy_kernel<<<nblk, 256, 0, ctx_dst->stream()>>>((const uint32_t *) slot_dst, (uint32_t *) dst, nwords, g_ring_pull.partial_dst[sd][dd]);
+        ggml_cuda_ring_pull_fin<<<1, 256, 0, ctx_dst->stream()>>>(g_ring_pull.partial_dst[sd][dd], nblk, seq, (const volatile uint64_t *) ((char *) slot_dst + tr_off),
+            (const volatile uint32_t *) slot_dst, (uint32_t *) dst, nwords, g_ring_pull.stats[dd]);
+        CUDA_CHECK(cudaEventRecord(s.h2d_done, ctx_dst->stream()));
+        s.used = true;
+        return true;
     }
 
     ggml_cuda_set_device(ctx_src->device);
@@ -2663,7 +2887,9 @@ static bool ggml_cuda_host_to_dev_staged(
 
     memcpy(s.buf, src, nbytes);
     ggml_cuda_set_device(ctx_dst->device);
-    CUDA_CHECK(cudaMemcpyAsync(dst, s.buf, nbytes, cudaMemcpyHostToDevice, ctx_dst->stream()));
+    if (!ggml_cuda_h2d_kernel_copy(ctx_dst->device, ctx_dst->stream(), dst, s.buf, nbytes)) {
+        CUDA_CHECK(cudaMemcpyAsync(dst, s.buf, nbytes, cudaMemcpyHostToDevice, ctx_dst->stream()));
+    }
     CUDA_CHECK(cudaEventRecord(s.h2d_done, ctx_dst->stream()));
     s.used = true;
     return true;
@@ -3415,7 +3641,16 @@ static bool ggml_backend_cuda_comm_p2p_whole_graph_prepare(
         }
     }
 
-    const uint64_t cur_epoch = g_cuda_pool_inval_epoch.load(std::memory_order_relaxed);
+    auto comm_pool_epoch = [](const ggml_backend_cuda_comm_context * ctx) -> uint64_t {
+        uint64_t sum = 0;
+        for (int dev : ctx->dev_ids) {
+            if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+                sum += g_cuda_pool_inval_epoch[dev].load(std::memory_order_relaxed);
+            }
+        }
+        return sum;
+    };
+    const uint64_t cur_epoch = comm_pool_epoch(comm_ctx);
     // Fast O(1) UID hit (zero hashing!)
     for (int s = 0; s < ggml_backend_cuda_comm_context::MAX_WHOLE_GRAPHS; ++s) {
         auto & e = comm_ctx->whole_graphs[s];
@@ -3650,7 +3885,7 @@ static bool ggml_backend_cuda_comm_p2p_whole_graph_prepare(
     entry.fp_lo       = h1;
     entry.fp_hi       = h2;
     entry.n_sub       = n_subgraphs;
-    entry.inval_epoch = g_cuda_pool_inval_epoch.load(std::memory_order_relaxed);
+    entry.inval_epoch = comm_pool_epoch(comm_ctx);
     entry.lru_tick    = ++comm_ctx->whole_graph_lru_clock;
     comm_ctx->whole_graph_active = slot;
     return true;
@@ -3673,7 +3908,16 @@ static bool ggml_backend_cuda_comm_p2p_whole_graph_try_uid(void * comm_ctx_v, ui
     if (!ggml_cuda_ar_is_p2p(comm_ctx->ar_pipeline)) {
         return false;
     }
-    const uint64_t cur_epoch = g_cuda_pool_inval_epoch.load(std::memory_order_relaxed);
+    auto comm_pool_epoch = [](const ggml_backend_cuda_comm_context * ctx) -> uint64_t {
+        uint64_t sum = 0;
+        for (int dev : ctx->dev_ids) {
+            if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+                sum += g_cuda_pool_inval_epoch[dev].load(std::memory_order_relaxed);
+            }
+        }
+        return sum;
+    };
+    const uint64_t cur_epoch = comm_pool_epoch(comm_ctx);
     for (int s = 0; s < ggml_backend_cuda_comm_context::MAX_WHOLE_GRAPHS; ++s) {
         auto & e = comm_ctx->whole_graphs[s];
         if (e.exec[0] != nullptr && e.last_uid == graph_uid && e.inval_epoch == cur_epoch) {

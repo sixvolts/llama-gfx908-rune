@@ -443,7 +443,7 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
                 case GGML_TYPE_Q5_1:
                     return ne11 <= 7;
                 case GGML_TYPE_Q8_0:
-                    return ne11 <= 6;
+                    return ne11 <= 8;
                 case GGML_TYPE_Q2_K:
                     return ne11 <= 4;
                 case GGML_TYPE_Q3_K:
