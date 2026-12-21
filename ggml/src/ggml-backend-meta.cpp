@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -21,6 +22,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #if defined(__x86_64__) || defined(_M_X64)
@@ -484,7 +486,7 @@ struct ggml_backend_meta_buffer_context {
     // Current solution: rotating set of 2 "compute" containers to hold external views, works correctly for llama.cpp.
     // Long-term: tie the lifetime of external views to the meta backend executing the graph instead,
     //     currently not possible due to graph-external operations in the backend scheduler.
-    static constexpr int N_STC_COMPUTE = 4;
+    static constexpr int N_STC_COMPUTE = 8;
     ggml_backend_meta_simple_tensor_container stc_static;
     ggml_backend_meta_simple_tensor_container stc_compute[N_STC_COMPUTE];
     int stc_compute_index      = 0;
@@ -503,9 +505,10 @@ struct ggml_backend_meta_buffer_context {
             ggml_backend_meta_simple_tensor_container & stc_static,
             std::array<ggml_backend_meta_simple_tensor_container, N_STC_COMPUTE> & stc_compute_arr,
             const std::vector<ggml_backend_buffer_t> & bufs)
-            : stc_static(std::move(stc_static)),
-              stc_compute{std::move(stc_compute_arr[0]), std::move(stc_compute_arr[1]),
-                          std::move(stc_compute_arr[2]), std::move(stc_compute_arr[3])} {
+            : stc_static(std::move(stc_static)) {
+        for (int k = 0; k < N_STC_COMPUTE; ++k) {
+            stc_compute[k] = std::move(stc_compute_arr[k]);
+        }
         this->bufs.reserve(bufs.size());
         for (ggml_backend_buffer_t buf : bufs) {
             this->bufs.emplace_back(buf);
@@ -2178,12 +2181,10 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer(ggml_bac
         /*.no_alloc   =*/ true,
     };
     ggml_backend_meta_simple_tensor_container stc_static;
-    std::array<ggml_backend_meta_simple_tensor_container, ggml_backend_meta_buffer_context::N_STC_COMPUTE> stc_compute_arr = {
-        ggml_backend_meta_simple_tensor_container(params, n_simple_bufts),
-        ggml_backend_meta_simple_tensor_container(params, n_simple_bufts),
-        ggml_backend_meta_simple_tensor_container(params, n_simple_bufts),
-        ggml_backend_meta_simple_tensor_container(params, n_simple_bufts),
-    };
+    std::array<ggml_backend_meta_simple_tensor_container, ggml_backend_meta_buffer_context::N_STC_COMPUTE> stc_compute_arr;
+    for (int k = 0; k < ggml_backend_meta_buffer_context::N_STC_COMPUTE; ++k) {
+        stc_compute_arr[k] = ggml_backend_meta_simple_tensor_container(params, n_simple_bufts);
+    }
 
     size_t max_size = 0;
     std::vector<ggml_backend_buffer_t> bufs;
@@ -2221,12 +2222,10 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer_n(ggml_b
         /*.no_alloc   =*/ true,
     };
     ggml_backend_meta_simple_tensor_container stc_static   (params_static,  n_simple_bufts);
-    std::array<ggml_backend_meta_simple_tensor_container, ggml_backend_meta_buffer_context::N_STC_COMPUTE> stc_compute_arr = {
-        ggml_backend_meta_simple_tensor_container(params_compute, n_simple_bufts),
-        ggml_backend_meta_simple_tensor_container(params_compute, n_simple_bufts),
-        ggml_backend_meta_simple_tensor_container(params_compute, n_simple_bufts),
-        ggml_backend_meta_simple_tensor_container(params_compute, n_simple_bufts),
-    };
+    std::array<ggml_backend_meta_simple_tensor_container, ggml_backend_meta_buffer_context::N_STC_COMPUTE> stc_compute_arr;
+    for (int k = 0; k < ggml_backend_meta_buffer_context::N_STC_COMPUTE; ++k) {
+        stc_compute_arr[k] = ggml_backend_meta_simple_tensor_container(params_compute, n_simple_bufts);
+    }
 
     std::vector<ggml_backend_buffer_t> bufs(n_simple_bufts, nullptr);
     ggml_backend_meta_buffer_context * meta_buf_ctx = new ggml_backend_meta_buffer_context(stc_static, stc_compute_arr, bufs);
@@ -2328,6 +2327,7 @@ struct ggml_backend_meta_context {
     ggml_backend_comm_p2p_whole_graph_launch_rank_t comm_p2p_whole_graph_launch_rank = nullptr;
     std::vector<ggml_tensor *>                      ar_tensors_flat;
     std::vector<ggml_cgraph *>                      whole_graph_subgraphs;
+    std::unordered_map<uint64_t, size_t>            uid_run_counts;
 
     // Persistent parallel dispatch workers (j = 1..n_devs-1; main thread runs j = 0)
     // Eliminates serial host-CPU launch skew across GPUs before each AllReduce barrier.
@@ -2736,6 +2736,46 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             }
         }
         for (ggml_backend_buffer_t buf : used_buffers) {
+            ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buf->context;
+            buf_ctx->stc_compute_index_next = (buf_ctx->stc_compute_index + 1) % ggml_backend_meta_buffer_context::N_STC_COMPUTE;
+            ggml_backend_meta_simple_tensor_container & stc = buf_ctx->stc_compute[buf_ctx->stc_compute_index_next];
+            for (ggml_context_ptr & ctx : stc.ctxs) {
+                ggml_reset(ctx.get());
+            }
+            stc.simple_tensors.clear();
+        }
+        // If a reused graph's external views were evicted from a shared buffer's stc_compute ring
+        // (e.g., multiple decode lanes or alternating graphs sharing a KV buffer), lazily recreate
+        // their simple tensor views in the freshly-cleared ring slot before building subgraphs.
+        std::set<ggml_backend_buffer_t> revived_buffers;
+        std::function<void(ggml_tensor *)> ensure_simple = [&](ggml_tensor * t) {
+            if (t == nullptr || t->buffer == nullptr || !ggml_backend_buffer_is_meta(t->buffer)) {
+                return;
+            }
+            if (ggml_backend_meta_buffer_simple_tensor(t, 0) != nullptr) {
+                return;
+            }
+            if (t->view_src != nullptr) {
+                ensure_simple(t->view_src);
+            }
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                if (t->src[s] != nullptr) {
+                    ensure_simple(t->src[s]);
+                }
+            }
+            ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) t->buffer->context;
+            if (revived_buffers.insert(t->buffer).second) {
+                buf_ctx->stc_compute_index = buf_ctx->stc_compute_index_next;
+            }
+            ggml_backend_meta_buffer_init_tensor_impl(buf_ctx->stc_compute[buf_ctx->stc_compute_index], t);
+        };
+        for (int i = 0; i < cgraph->n_leafs; i++) {
+            ensure_simple(cgraph->leafs[i]);
+        }
+        for (int i = 0; i < cgraph->n_nodes; i++) {
+            ensure_simple(cgraph->nodes[i]);
+        }
+        for (ggml_backend_buffer_t buf : revived_buffers) {
             ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buf->context;
             buf_ctx->stc_compute_index_next = (buf_ctx->stc_compute_index + 1) % ggml_backend_meta_buffer_context::N_STC_COMPUTE;
             ggml_backend_meta_simple_tensor_container & stc = buf_ctx->stc_compute[buf_ctx->stc_compute_index_next];
@@ -3212,7 +3252,12 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             const char * e = getenv("GGML_META_WHOLE_GRAPH_MIN_RUNS");
             return e ? (size_t) std::max(1, atoi(e)) : (size_t) 3;
         }();
-        const bool allow_capture = (!needs_rebuild && backend_ctx->whole_graph_stable_runs >= wg_min_runs);
+        if (backend_ctx->uid_run_counts.size() > 64) {
+            backend_ctx->uid_run_counts.clear();
+        }
+        const size_t uid_runs = ++backend_ctx->uid_run_counts[cgraph->uid];
+        const bool allow_capture = ((!needs_rebuild && backend_ctx->whole_graph_stable_runs >= wg_min_runs) ||
+                                    uid_runs > wg_min_runs);
         if (all_small && backend_ctx->comm_p2p_whole_graph_prepare(
                 backend_ctx->comm_ctx, cgraph->uid, backend_ctx->whole_graph_subgraphs.data(), n_sub, allow_capture)) {
             return backend_ctx->dispatch_whole_graph_exec_parallel();

@@ -218,6 +218,16 @@ public:
     // TODO: extend to support multiple _full_ sequences in the ubatch
     llama_ubatch split_seq(uint32_t n_ubatch);
 
+    // rune: cut a decode-sized batch of N sequences into ubatches for pipeline-parallel decode (0/1 = off), see split_equal
+    void set_decode_groups(uint32_t n) { n_decode_groups = n; }
+    // number of ubatches the current batch was cut into by decode groups (0 = not cut); valid after the splits
+    uint32_t get_decode_groups_active() const {
+        if (!decode_group_caps.empty()) {
+            return (uint32_t) decode_group_caps.size();
+        }
+        return decode_seq_cap > 0 ? n_decode_groups : 0;
+    }
+
     // a helper method for creating a well-defined ubatch of tokens
     // TODO: support embeddings if needed in the future
     llama_ubatch ubatch_reserve(uint32_t n_seq_tokens, uint32_t n_seqs);
@@ -247,6 +257,16 @@ private:
     uint32_t n_embd_state;
     uint32_t n_seq_max;
     uint32_t n_outputs;
+
+    uint32_t n_decode_groups = 0;
+    uint32_t decode_seq_cap  = 0; // sequences per ubatch of the current batch (0 = no cap)
+
+    // LLAMA_DECODE_GROUPS_BY_SEQ=1: sequences of each ubatch of the current batch, in order (empty = not cut)
+    std::vector<uint32_t> decode_group_caps;
+    uint32_t              decode_group_i = 0; // ubatches of the plan emitted so far
+
+    // plan decode_group_caps for the current batch (by-seq mode); leaves it empty if the batch cannot be cut
+    void plan_decode_groups_by_seq(uint32_t n_ubatch, uint32_t n_min, bool sequential);
 
     std::vector<llama_token>    token_vec;    // owned token IDs built from llama_batch_ext
     std::vector<float>          embd_vec;     // owned embeddings built from llama_batch_ext

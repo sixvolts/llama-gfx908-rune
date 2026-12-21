@@ -1011,6 +1011,8 @@ void llama_context::sched_reserve() {
     if (sched_no_out) {
         ggml_backend_sched_reset(sched_no_out.get());
     }
+    decode_lanes.clear(); // synchronized above; lanes are rebuilt on first use
+    decode_lane_nodes = max_nodes;
 
     gf_res_reserve->set_max_nodes(max_nodes);
     gf_res_reserve->reset();
@@ -1187,6 +1189,11 @@ void llama_context::synchronize() {
     if (sched_no_out) {
         ggml_backend_sched_synchronize(sched_no_out.get());
     }
+    for (auto & l : decode_lanes) {
+        if (l.sched) {
+            ggml_backend_sched_synchronize(l.sched.get());
+        }
+    }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -1294,6 +1301,7 @@ bool llama_context::memory_update(bool optimize) {
         if (sched_no_out) {
             ggml_backend_sched_reset(sched_no_out.get());
         }
+        decode_lanes_reset_graphs();
 
         // the memory update graphs use the compute buffer without the MoE cache banks
         if (moe_cache) {
@@ -2270,6 +2278,50 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+bool llama_context::decode_lane_swap(uint32_t lane) {
+    if (lane >= decode_lanes.size()) {
+        decode_lanes.resize(lane + 1);
+    }
+    auto & l = decode_lanes[lane];
+    if (!l.sched) {
+        // same construction as the main scheduler; its compute buffers are sized by the small decode graphs it runs
+        for (auto & r : l.res) {
+            r.reset(new llm_graph_result(decode_lane_nodes));
+        }
+        l.res_active = nullptr;
+        l.sched.reset(ggml_backend_sched_new(
+            backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+            decode_lane_nodes, cparams.pipeline_parallel, cparams.op_offload));
+        if (!l.sched) {
+            for (auto & r : l.res) {
+                r.reset();
+            }
+            return false;
+        }
+        ggml_backend_sched_set_copy_callback(l.sched.get(), sched_copy_experts, this);
+        ggml_backend_sched_set_realloc_callback(l.sched.get(), sched_graph_realloc, this);
+        LLAMA_LOG_WARN("%s: decode lane %u created (n_copies = %d)\n", __func__, lane, ggml_backend_sched_get_n_copies(l.sched.get()));
+    }
+    std::swap(sched,              l.sched);
+    std::swap(gf_res_prev,        l.res);
+    std::swap(gf_res_prev_active, l.res_active);
+    return true;
+}
+
+void llama_context::decode_lanes_reset_graphs() {
+    for (auto & l : decode_lanes) {
+        for (auto & r : l.res) {
+            if (r) {
+                r->reset();
+            }
+        }
+        l.res_active = nullptr;
+        if (l.sched) {
+            ggml_backend_sched_reset(l.sched.get());
+        }
+    }
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
@@ -2832,6 +2884,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // handle any pending shifts/copies
     memory_update(false);
 
+    // rune: LLAMA_DECODE_GROUPS=n cuts a decode step of N streams into pipeline-parallel ubatches
+    // (llama_batch_allocr::split_equal); with LLAMA_DECODE_GROUPS_BY_SEQ=1 into min(N, n) ubatches of one stream each
+    // up to n streams. Pipeline-parallel non-child contexts only.
+    {
+        static const int decode_groups = getenv("LLAMA_DECODE_GROUPS") ? atoi(getenv("LLAMA_DECODE_GROUPS")) : 0;
+        // LLAMA_DECODE_GROUPS_FORCE=1: also without pipeline parallelism (tests of the split / lane logic on one device)
+        static const bool decode_groups_force = getenv("LLAMA_DECODE_GROUPS_FORCE") && atoi(getenv("LLAMA_DECODE_GROUPS_FORCE")) == 1;
+        balloc->set_decode_groups((cparams.pipeline_parallel || decode_groups_force) && !sched_child && decode_groups > 1 ? (uint32_t) decode_groups : 0);
+    }
+
     llama_memory_context_ptr mctx;
 
     while (true) {
@@ -2931,8 +2993,25 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         nextn_batch_idxs[nextn_cur % nextn_ring].clear();
     }
 
+    // decode groups: ubatch g of a cut step uses lane g - 1 (ubatch 0 stays on the main scheduler); lanes are created
+    // on first use, so n groups cost n - 1 extra schedulers (compute buffers sized by the decode graphs they ran)
+    static const bool decode_lanes_on = !(getenv("LLAMA_DECODE_LANES") && atoi(getenv("LLAMA_DECODE_LANES")) == 0);
+    const uint32_t n_groups_active = decode_lanes_on ? balloc->get_decode_groups_active() : 0;
+    uint32_t i_ubatch = 0;
+
     do {
         const auto & ubatch = mctx->get_ubatch();
+
+        // swap the lane in for this ubatch (graph, compute, output copies) and back at the end of the iteration
+        struct lane_guard {
+            llama_context * ctx; uint32_t lane; bool on = false;
+            ~lane_guard() { if (on) { ctx->decode_lane_swap(lane); } }
+        } lane_g = { this, 0 };
+        if (n_groups_active > 1 && i_ubatch > 0 && i_ubatch < n_groups_active) {
+            lane_g.lane = i_ubatch - 1;
+            lane_g.on   = decode_lane_swap(lane_g.lane);
+        }
+        i_ubatch++;
 
         // count the outputs in this ubatch
         {
@@ -3689,6 +3768,7 @@ ggml_cgraph * llama_context::graph_reserve(
         res->reset();
     }
     gf_res_prev_active = nullptr;
+    decode_lanes_reset_graphs();
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this

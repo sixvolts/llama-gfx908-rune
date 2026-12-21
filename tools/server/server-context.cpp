@@ -3172,8 +3172,9 @@ private:
 
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     // final: this batch completes the prompt (keep synchronous flush so draft catch-up overlaps the last ubatches)
-    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, bool final = false) {
-        const bool use_marker = spec_ckpt_marker_on() && !final && ctx_dft && spec && spec_defer_depth() >= 1 && spec_busy();
+    // is_gen: periodic checkpoint saved during token generation (keep latest 2 per task; thin gen checkpoints first)
+    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, bool final = false, bool is_gen = false) {
+        const bool use_marker = spec_ckpt_marker_on() && !final && !is_gen && ctx_dft && spec && spec_defer_depth() >= 1 && spec_busy();
         if (spec_busy() && !use_marker) {
             spec_flush();
         }
@@ -3207,6 +3208,28 @@ private:
             }
         }
 
+        // For periodic generation checkpoints of the current task, keep at most the newest 1 existing
+        // (so after appending this one, at most 2 generation checkpoints exist for this task — bounding
+        // repeated-prompt replay to <= LLAMA_CKPT_GEN_STEP without crowding out prompt checkpoints).
+        if (is_gen) {
+            int n_task_gen = 0;
+            for (const auto & c : slot.prompt.checkpoints) {
+                if (c->id_task == id_task && c->is_gen) {
+                    n_task_gen++;
+                }
+            }
+            for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end() && n_task_gen >= 2; ) {
+                if ((*it)->id_task == id_task && (*it)->is_gen) {
+                    SLT_TRC(slot, "thinning older generation checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                            (*it)->pos_min, (*it)->pos_max, (*it)->n_tokens, (float) (*it)->size() / 1024 / 1024);
+                    it = slot.prompt.checkpoints.erase(it);
+                    n_task_gen--;
+                } else {
+                    ++it;
+                }
+            }
+        }
+
         // replace an existing checkpoint at the same n_tokens before enforcing the max checkpoint cap
         {
             const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
@@ -3221,19 +3244,27 @@ private:
         }
 
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
-            // make room for the new checkpoint, if needed
-            const auto & cur = *slot.prompt.checkpoints.front();
+            // make room for the new checkpoint, thinning oldest generation checkpoints first
+            auto victim = slot.prompt.checkpoints.begin();
+            for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ++it) {
+                if ((*it)->is_gen) {
+                    victim = it;
+                    break;
+                }
+            }
+            const auto & cur = **victim;
 
-            SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
-                    cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+            SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB%s)\n",
+                    cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024, cur.is_gen ? ", gen" : "");
 
-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
+            slot.prompt.checkpoints.erase(victim);
         }
 
         auto ckpt = std::make_shared<common_prompt_checkpoint>();
         auto & cur = *ckpt;
 
         cur.id_task = id_task;
+        cur.is_gen  = is_gen;
 
         // [TAG_CHECKPOINTS_FIX_POS_MIN]
         // TODO: here we incorrectly deterimne that the saved checkpoint data covers the [pos_min, pos_max] range
@@ -4384,6 +4415,33 @@ private:
             }
 
             generating.push_back(&slot);
+
+            // Periodic generation checkpoints (LLAMA_CKPT_GEN_STEP, default 512, =0 disables):
+            // save a checkpoint every ~512 generated tokens so repeated identical prompts don't replay the entire answer.
+            {
+                static const int32_t ckpt_gen_step = [] {
+                    const char * e = getenv("LLAMA_CKPT_GEN_STEP");
+                    return e ? atoi(e) : 512;
+                }();
+                if (ckpt_gen_step > 0 &&
+                        params_base.n_ctx_checkpoints > 0 &&
+                        slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                        !slot.audio_stream &&
+                        slot.spec_draft.empty() &&
+                        !slot.spec_is_replay &&
+                        (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                         ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
+                         n_swa > 0)) {
+                    const int64_t last_ckpt_tok = slot.prompt.checkpoints.empty() ? 0 : slot.prompt.checkpoints.back()->n_tokens;
+                    if (slot.prompt.n_tokens() >= last_ckpt_tok + ckpt_gen_step) {
+                        const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+                        const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+                        if (pos_min >= 0 && pos_max >= pos_min) {
+                            create_checkpoint(slot, /*n_tokens_cur=*/ 0, pos_min, pos_max, /*final=*/ true, /*is_gen=*/ true);
+                        }
+                    }
+                }
+            }
 
             if (spec) {
                 if (spec_busy()) {

@@ -3038,9 +3038,11 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 
 #ifdef GGML_USE_HIP
         if (max_graph_tokens > 0) {
+            // Require ne[0] >= 512 on 2D MUL_MAT so small head-packed projections (e.g. [64, n_head*n_tok])
+            // during decode do not false-positive as prefill batches and disable HIP whole-graph capture.
             if ((node->op == GGML_OP_MUL_MAT_ID && node->ne[2] > max_graph_tokens) ||
                 (node->op == GGML_OP_ROPE && node->src[1] != nullptr && node->src[1]->ne[0] > max_graph_tokens) ||
-                (node->op == GGML_OP_MUL_MAT && node->ne[2] == 1 && node->ne[3] == 1 && node->ne[1] > max_graph_tokens) ||
+                (node->op == GGML_OP_MUL_MAT && node->ne[0] >= 512 && node->ne[2] == 1 && node->ne[3] == 1 && node->ne[1] > max_graph_tokens) ||
                 (node->op == GGML_OP_SSM_SCAN && node->src[1] != nullptr && node->src[1]->ne[2] > max_graph_tokens)) {
                 use_cuda_graph = false;
                 break;

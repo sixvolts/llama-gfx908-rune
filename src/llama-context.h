@@ -459,6 +459,20 @@ private:
     // never clobber each other's graph allocation or CUDA/HIP whole-graph reuse.
     ggml_backend_sched_ptr sched_no_out;
 
+    // rune decode groups: ubatch g > 0 of a cut decode step runs on its own scheduler and graph results (lane g - 1),
+    // swapped into sched / gf_res_prev / gf_res_prev_active for that ubatch. Each group reuses its graph and has its
+    // own compute buffers, so groups in flight across pipeline stages do not alias.
+    struct decode_lane {
+        ggml_backend_sched_ptr              sched;
+        std::array<llm_graph_result_ptr, 2> res;
+        llm_graph_result *                  res_active = nullptr;
+    };
+    std::vector<decode_lane> decode_lanes;
+    size_t                   decode_lane_nodes = 0;
+
+    bool decode_lane_swap(uint32_t lane); // swap lane <-> sched/gf_res_prev; creates the lane on first use
+    void decode_lanes_reset_graphs();     // no lane may reuse its graph (memory module changed)
+
     // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context
     llama_context * ctx_parent = nullptr;
 

@@ -1396,6 +1396,9 @@ struct common_prompt_checkpoint {
     // (optional) id of the task that created the checkpoint
     int id_task = -1;
 
+    // true when created periodically during token generation (thinned before prompt checkpoints)
+    bool is_gen = false;
+
     llama_pos pos_min;
     llama_pos pos_max;
 
