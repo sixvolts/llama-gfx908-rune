@@ -1599,14 +1599,14 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
         }
     }
     // the kernel takes d_conv 4 and one thread per channel
-    if (n_conv != 3 || w->ne[0] != n_conv + 1 || w->ne[1] != C || n_t < 1 || n_t > 32 || cat->ne[3] != 1 ||
+    if (n_conv != 3 || w->ne[0] != n_conv + 1 || w->ne[1] != C || n_t < 1 || cat->ne[3] != 1 ||
         hist->ne[0] != C || hist->ne[2] != S || cols->ne[0] != n_conv || cols->ne[1] != S || cols->nb[0] != sizeof(int32_t) ||
         x->ne[0] != C || x->ne[2] != S || !ggml_is_contiguous(cat) || !ggml_is_contiguous(silu) ||
         silu->ne[0] != C || silu->ne[1] != n_t || silu->ne[2] != S) {
         return 0;
     }
-    // the store keeps the last n_dst columns
-    if (n_dst < 1 || n_dst > n_conv + n_t || tail->ne[0] != C || tail->ne[2] != S || tail->nb[1] != cat->nb[1] ||
+    // the store keeps the last n_dst columns; past 64 tokens tile 0 writes the store, so n_dst must not need window columns
+    if (n_dst < 1 || n_dst > n_conv + n_t || (n_t > 64 && n_dst > n_t) || tail->ne[0] != C || tail->ne[2] != S || tail->nb[1] != cat->nb[1] ||
         tail->nb[2] != cat->nb[2] || tail->view_offs != (size_t) (n_conv + n_t - n_dst)*cat->nb[1] || !ggml_are_same_shape(tail, store)) {
         return 0;
     }
@@ -1624,7 +1624,7 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
     if (hist->data != store->data || hist->nb[1] != store->nb[1] || hist->nb[2] != store->nb[2]) {
         return 0;
     }
-    const bool x_in_place = x->data == silu->data && x->nb[1] == silu->nb[1] && x->nb[2] == silu->nb[2];
+    const bool x_in_place = n_t <= 64 && x->data == silu->data && x->nb[1] == silu->nb[1] && x->nb[2] == silu->nb[2];
     for (const ggml_tensor * src : { hist, cols, x, w }) {
         if ((!(src == x && x_in_place) && ggml_cuda_tensors_overlap(silu, src)) ||
                 (src != hist && ggml_cuda_tensors_overlap(store, src))) {
@@ -1700,7 +1700,7 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
         }
     }
     // the kernel takes d_conv 4 and one thread per channel
-    if (n_conv != 3 || w->ne[0] != n_conv + 1 || w->ne[1] != C || n_t < 1 || n_t > 32 || cat->ne[3] != 1 ||
+    if (n_conv != 3 || w->ne[0] != n_conv + 1 || w->ne[1] != C || n_t < 1 || cat->ne[3] != 1 ||
         state->ne[1] != C || state->ne[2] != S || x->ne[0] != C || x->ne[2] != S || !ggml_is_contiguous(cat) ||
         !ggml_is_contiguous(silu) || silu->ne[0] != C || silu->ne[1] != n_t || silu->ne[2] != S) {
         return 0;
@@ -1724,7 +1724,7 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
     if (state->data != store->data || state->nb[1] != n_conv*sizeof(float) || state->nb[2] != store->nb[1]) {
         return 0;
     }
-    const bool x_in_place = x->data == silu->data && x->nb[1] == silu->nb[1] && x->nb[2] == silu->nb[2];
+    const bool x_in_place = n_t <= 64 && x->data == silu->data && x->nb[1] == silu->nb[1] && x->nb[2] == silu->nb[2];
     for (const ggml_tensor * src : { state, x, w }) {
         if ((!(src == x && x_in_place) && ggml_cuda_tensors_overlap(silu, src)) ||
                 (src != state && ggml_cuda_tensors_overlap(store, src))) {
@@ -3668,7 +3668,12 @@ static int ggml_cuda_convert_chain_end(const ggml_cgraph * cgraph, int j) {
 void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     static const bool enabled = [] {
         const char * env = getenv("GGML_CUDA_CONVERT_SCRATCH");
+#if defined(GGML_USE_HIP)
+        // Disabled by default on HIP (diverges/loops on gfx908 Meta TP4 with both GLM and NemoChonk); opt in via =1.
+        return env != nullptr && atoi(env) != 0;
+#else
         return env == nullptr || atoi(env) != 0;
+#endif
     }();
 
     // producers: the MUL of a fused RMS_NORM -> MUL, it writes q8_1 rows for MMVQ

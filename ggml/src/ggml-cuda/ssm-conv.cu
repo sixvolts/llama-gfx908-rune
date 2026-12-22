@@ -135,6 +135,8 @@ static __global__ void ssm_conv_long_token(const T * __restrict__ src0, const fl
 }
 
 // the arithmetic of ssm_conv<float, true, ...>, column k of [window | x] is read from where it is stored
+static constexpr int64_t conv_state_seg = 64;
+
 template <size_t split_d_inner, size_t d_conv>
 static __global__ void ssm_conv_state_f32(const ggml_cuda_ssm_conv_state args, const float * w_ptr, const int src1_nb1,
                                           float * dst, const int dst_nb1, const int dst_nb2, const int64_t nr, const int64_t n_t) {
@@ -142,6 +144,12 @@ static __global__ void ssm_conv_state_f32(const ggml_cuda_ssm_conv_state args, c
     const int tid  = threadIdx.x;
     const int bidx = blockIdx.x;
     const int bidy = blockIdx.y;
+
+    const int64_t t_begin = (int64_t) blockIdx.z * conv_state_seg;
+    const int64_t t_end   = min(n_t, t_begin + conv_state_seg);
+    if (t_begin >= n_t) {
+        return;
+    }
 
     const int64_t c = (int64_t) bidy * split_d_inner + tid;
 
@@ -165,45 +173,77 @@ static __global__ void ssm_conv_state_f32(const ggml_cuda_ssm_conv_state args, c
         w[j] = w_block[tid * stride_w + j];
     }
 
-    // the store can write the columns of the window, read them first
+    // only tile 0 reads window columns, and reads them before writing the state store
     float win[d_conv - 1];
+    if (t_begin == 0) {
 #pragma unroll
-    for (size_t j = 0; j < d_conv - 1; j++) {
-        const int64_t jc = args.cols ? args.cols[bidx * args.cols_ss + j] : j;
-        win[j] = s_seq[jc * args.state_sj];
+        for (size_t j = 0; j < d_conv - 1; j++) {
+            const int64_t jc = args.cols ? args.cols[bidx * args.cols_ss + j] : j;
+            win[j] = s_seq[jc * args.state_sj];
+        }
     }
+
+    const auto col = [&](const int64_t k) -> float {
+        return k < (int64_t) d_conv - 1 ? win[k] : x_seq[(k - ((int64_t) d_conv - 1)) * args.x_st];
+    };
 
     float *       store = args.store + bidx * args.store_ss + c * args.store_sc;
     const int64_t first = (int64_t) d_conv - 1 + n_t - args.n_dst;
 
-    // store any kept window columns before overwriting y_block (which may alias x_seq in-place)
-    for (int64_t k = 0; k < args.n_dst; k++) {
-        const int64_t src_k = first + k;
-        if (src_k < (int64_t) d_conv - 1) {
-            store[k * args.store_sj] = win[src_k];
+    if (n_t <= conv_state_seg) {
+        // Single-tile path: in-place safe when y_block aliases x_seq (stores kept window & x[i] before writing y[i]).
+        for (int64_t k = 0; k < args.n_dst; k++) {
+            const int64_t src_k = first + k;
+            if (src_k < (int64_t) d_conv - 1) {
+                store[k * args.store_sj] = win[src_k];
+            }
         }
-    }
-
 #pragma unroll
-    for (size_t j = 0; j < d_conv - 1; j++) {
-        x[j] = win[j];
+        for (size_t j = 0; j < d_conv - 1; j++) {
+            x[j] = win[j];
+        }
+        for (int64_t i = 0; i < n_t; i++) {
+            const float xi = x_seq[i * args.x_st];
+            x[(i + d_conv - 1) % d_conv] = xi;
+
+            const int64_t store_k = (int64_t) d_conv - 1 + i - first;
+            if (store_k >= 0 && store_k < args.n_dst) {
+                store[store_k * args.store_sj] = xi;
+            }
+
+            float sumf = 0.0f;
+#pragma unroll
+            for (size_t j = 0; j < d_conv; j++) {
+                sumf += x[(i + j) % d_conv] * w[j];
+            }
+            y_block[i * stride_y + tid] = ggml_cuda_op_silu_single(sumf);
+        }
+        return;
     }
 
-    for (int64_t i = 0; i < n_t; i++) {
-        const float xi = x_seq[i * args.x_st];
-        x[(i + d_conv - 1) % d_conv] = xi;
-
-        const int64_t store_k = (int64_t) d_conv - 1 + i - first;
-        if (store_k >= 0 && store_k < args.n_dst) {
-            store[store_k * args.store_sj] = xi;
-        }
-
+    // Multi-tile path (n_t > conv_state_seg): fusion.cu guarantees y_block does not alias x_seq and n_dst <= n_t.
+    // Only tile 0 reads win and writes store (after reading win), preventing cross-block races.
+    for (int64_t i = t_begin; i < t_end; i++) {
         float sumf = 0.0f;
+        if (i == t_begin) {
+#pragma unroll
+            for (size_t j = 0; j < d_conv; j++) {
+                x[(i + j) % d_conv] = col(i + j);
+            }
+        } else {
+            x[(i - 1) % d_conv] = col(i + d_conv - 1);
+        }
 #pragma unroll
         for (size_t j = 0; j < d_conv; j++) {
             sumf += x[(i + j) % d_conv] * w[j];
         }
         y_block[i * stride_y + tid] = ggml_cuda_op_silu_single(sumf);
+    }
+
+    if (t_begin == 0) {
+        for (int64_t k = 0; k < args.n_dst; k++) {
+            store[k * args.store_sj] = col(first + k);
+        }
     }
 }
 
@@ -215,12 +255,13 @@ void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cud
 
     const int threads = 128;
 
-    GGML_ASSERT(nc == 4 && n_t <= 32);
+    GGML_ASSERT(nc == 4);
     GGML_ASSERT(args.n_dst >= 1 && args.n_dst <= nc - 1 + n_t);
+    GGML_ASSERT(n_t <= conv_state_seg || args.n_dst <= n_t);
     GGML_ASSERT(conv_w->type == GGML_TYPE_F32 && conv_w->nb[0] == sizeof(float));
     GGML_ASSERT(silu_dst->type == GGML_TYPE_F32 && silu_dst->nb[0] == sizeof(float));
 
-    const dim3 blocks(n_s, (nr + threads - 1) / threads, 1);
+    const dim3 blocks(n_s, (nr + threads - 1) / threads, (n_t + conv_state_seg - 1) / conv_state_seg);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, ctx.stream());
     ggml_cuda_kernel_launch(ssm_conv_state_f32<threads, 4>, launch_params, args, (const float *) conv_w->data, (int) conv_w->nb[1],
                             (float *) silu_dst->data, (int) silu_dst->nb[1], (int) silu_dst->nb[2], nr, n_t);

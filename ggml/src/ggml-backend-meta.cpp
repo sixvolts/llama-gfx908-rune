@@ -1108,6 +1108,15 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             return ret;
         }
 
+        if (tensor->op == GGML_OP_NONE) {
+            if (tensor->view_src != nullptr) {
+                // full-tensor view created with ggml_view_tensor (including scheduler alloc_dep nodes),
+                // transparent for the split state regardless of any dummy src[] entries
+                return ggml_backend_meta_get_split_state(stc, tensor->view_src, assume_sync);
+            }
+            return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+        }
+
         std::vector<ggml_backend_meta_split_state> src_ss(GGML_MAX_SRC, {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1});
         for (size_t i = 0; i < GGML_MAX_SRC; i++) {
             if (tensor->src[i] == nullptr || tensor->src[i] == tensor) {
@@ -1158,14 +1167,6 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
 
         ggml_backend_meta_split_state split_state;
         switch (tensor->op) {
-            case GGML_OP_NONE: {
-                if (tensor->view_src != nullptr) {
-                    // full-tensor view created with ggml_view_tensor, transparent for the split state
-                    split_state = ggml_backend_meta_get_split_state(stc, tensor->view_src, assume_sync);
-                } else {
-                    split_state = {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
-                }
-            } break;
             case GGML_OP_DUP: {
                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
             } break;
@@ -1686,6 +1687,25 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
             }
             if (ne_sum == 0) {
                 simple_tensors[j]->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+            }
+        }
+    }
+
+    if (tensor->extra != nullptr) {
+        // - ggml_tensor::extra can hold arbitrary data
+        // - the CUDA backend stores a pointer to a scratch tensor
+        // - this is NOT the case in general so casting ggml_tensor::extra is also not valid in general
+        // - however, because stc.simple_tensors only uses valid pointers as keys this is safe to do here
+        auto it = stc.simple_tensors.find((const ggml_tensor *) tensor->extra);
+        if (it != stc.simple_tensors.end()) {
+            const ggml_tensor * extra_meta = (const ggml_tensor *) tensor->extra;
+            for (size_t j = 0; j < n_simple_bufs; j++) {
+                if (simple_tensors[j]->extra == nullptr) {
+                    simple_tensors[j]->extra = it->second[j];
+                    if (extra_meta->extra == tensor && it->second[j]->extra == nullptr) {
+                        it->second[j]->extra = simple_tensors[j];
+                    }
+                }
             }
         }
     }
@@ -2731,8 +2751,17 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             }
         }
         for (int i = 0; i < cgraph->n_nodes; i++) {
-            if (ggml_backend_buffer_is_meta(cgraph->nodes[i]->buffer)) {
-                used_buffers.emplace(cgraph->nodes[i]->buffer);
+            const ggml_tensor * node = cgraph->nodes[i];
+            if (ggml_backend_buffer_is_meta(node->buffer)) {
+                used_buffers.emplace(node->buffer);
+            }
+            // The sources also need to be considered: the scheduler can allocate views of them that are not nodes of this graph,
+            //     e.g. the alloc_dep nodes for the weights, which would otherwise never be freed.
+            for (int j = 0; j < GGML_MAX_SRC; j++) {
+                const ggml_tensor * src = node->src[j];
+                if (src != nullptr && ggml_backend_buffer_is_meta(src->buffer)) {
+                    used_buffers.emplace(src->buffer);
+                }
             }
         }
         for (ggml_backend_buffer_t buf : used_buffers) {
@@ -2989,13 +3018,30 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 // If we can delay the AllReduce we need to consider the interaction with zero-sized tensor slices.
                 // A backend with such a slice would normally have valid data after participating in the AllReduce with a node that has
                 //     its compute flag disabled and thus gets its data zeroed out.
-                // If the AllReduce is delayed then the nodes until that point also need to have their compute flag disabled.
+                // If the AllReduce is delayed then the dependent nodes until that point also need to have their compute flag disabled,
+                //     while unrelated nodes skipped over by get_i_delayed must keep their compute flag intact.
                 if (i_delayed > i) {
                     for (size_t j = 0; j < n_backends; j++) {
                         auto & bcj = backend_ctx->backend_configs[j];
                         if ((bcj.nodes[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                            std::set<const ggml_tensor *> disabled;
+                            disabled.insert(bcj.nodes[i]);
                             for (int ii = i + 1; ii <= i_delayed; ii++) {
-                                bcj.nodes[ii]->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+                                ggml_tensor * node_ii = bcj.nodes[ii];
+                                if ((node_ii->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                                    disabled.insert(node_ii);
+                                    continue;
+                                }
+                                bool depends = node_ii->view_src != nullptr && disabled.count(node_ii->view_src);
+                                for (int s = 0; !depends && s < GGML_MAX_SRC; s++) {
+                                    if (node_ii->src[s] != nullptr && disabled.count(node_ii->src[s])) {
+                                        depends = true;
+                                    }
+                                }
+                                if (depends) {
+                                    node_ii->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+                                    disabled.insert(node_ii);
+                                }
                             }
                         }
                     }
@@ -3564,63 +3610,27 @@ static bool ggml_backend_meta_cpy_tensor_async(
     return true;
 }
 
-static void ggml_backend_meta_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params) {
-    GGML_UNUSED(backend);
-    if (!params || !params->add_alloc_dep) {
+static void ggml_backend_meta_graph_optimize(
+        ggml_backend_t backend, struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params) {
+    GGML_ASSERT(ggml_backend_is_meta(backend));
+    const size_t n_backends = ggml_backend_meta_n_backends(backend);
+    if (n_backends == 0) {
         return;
     }
-    // Alloc-deps only (no node reordering, no extra scratch): prevent compute-buffer aliasing that blocks
-    // per-GPU fusion of MoE weighted reduction and DSV4_HC_POST + DSV4_HC_PRE + RMS_NORM + MUL on Meta TP.
-    for (int i = 0; i < cgraph->n_nodes; ++i) {
-        ggml_tensor * n0 = cgraph->nodes[i];
-        if (n0->op == GGML_OP_MUL && n0->ne[1] >= 2 && n0->ne[1] <= 16 && n0->ne[0] > 1 && n0->src[0] && n0->src[1]) {
-            ggml_tensor * experts = nullptr;
-            ggml_tensor * weights = nullptr;
-            if (ggml_are_same_shape(n0->src[0], n0) && n0->src[1]->ne[0] == 1 && n0->src[1]->ne[1] == n0->ne[1]) {
-                experts = n0->src[0];
-                weights = n0->src[1];
-            } else if (ggml_are_same_shape(n0->src[1], n0) && n0->src[0]->ne[0] == 1 && n0->src[0]->ne[1] == n0->ne[1]) {
-                experts = n0->src[1];
-                weights = n0->src[0];
-            }
-            if (experts && weights) {
-                const int n_exp = (int) n0->ne[1];
-                int mul_count = 1;
-                ggml_tensor * expert_scale = nullptr;
-                if (i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_MUL &&
-                        ggml_are_same_shape(cgraph->nodes[i + 1], n0) &&
-                        (cgraph->nodes[i + 1]->src[0] == n0 || cgraph->nodes[i + 1]->src[1] == n0)) {
-                    ggml_tensor * w2 = cgraph->nodes[i + 1]->src[0] == n0 ? cgraph->nodes[i + 1]->src[1] : cgraph->nodes[i + 1]->src[0];
-                    if (w2 && w2->ne[0] == 1 && w2->ne[1] == n_exp) {
-                        expert_scale = weights;
-                        weights      = w2;
-                        mul_count    = 2;
-                    }
-                }
-                const int last_idx = i + 2 * n_exp + mul_count - 2;
-                if (last_idx < cgraph->n_nodes && cgraph->nodes[last_idx]->op == GGML_OP_ADD &&
-                        cgraph->nodes[last_idx]->ne[0] == experts->ne[0]) {
-                    ggml_tensor * dst = cgraph->nodes[last_idx];
-                    params->add_alloc_dep(params->user_data, experts, dst);
-                    params->add_alloc_dep(params->user_data, weights, dst);
-                    if (expert_scale) {
-                        params->add_alloc_dep(params->user_data, expert_scale, dst);
-                    }
-                    i = last_idx;
-                    continue;
-                }
-            }
-        }
-        if (i + 3 < cgraph->n_nodes &&
-                n0->op == GGML_OP_DSV4_HC_POST &&
-                cgraph->nodes[i + 1]->op == GGML_OP_DSV4_HC_PRE &&
-                cgraph->nodes[i + 2]->op == GGML_OP_RMS_NORM &&
-                cgraph->nodes[i + 3]->op == GGML_OP_MUL &&
-                cgraph->nodes[i + 1]->src[0] == n0 &&
-                cgraph->nodes[i + 2]->src[0] == cgraph->nodes[i + 1]) {
-            params->add_alloc_dep(params->user_data, n0->src[1], cgraph->nodes[i + 3]);
+
+    ggml_backend_t simple_0 = ggml_backend_meta_simple_backend(backend, 0);
+    auto graph_optimize_0 = simple_0->iface.graph_optimize;
+    if (graph_optimize_0 == nullptr) {
+        return;
+    }
+
+    for (size_t j = 1; j < n_backends; j++) {
+        if (ggml_backend_meta_simple_backend(backend, j)->iface.graph_optimize != graph_optimize_0) {
+            return;
         }
     }
+
+    graph_optimize_0(simple_0, cgraph, params);
 }
 
 static const ggml_backend_i ggml_backend_meta_i = {
