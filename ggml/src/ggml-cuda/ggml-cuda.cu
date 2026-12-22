@@ -28,6 +28,7 @@
 #include "ggml-cuda/cross-entropy-loss.cuh"
 #include "ggml-cuda/cumsum.cuh"
 #include "ggml-cuda/diag.cuh"
+#include "ggml-cuda/draft-head.cuh"
 #include "ggml-cuda/fattn.cuh"
 #include "ggml-cuda/fusion.cuh"
 #include "ggml-cuda/fwht.cuh"
@@ -3079,6 +3080,13 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
             }
         }
 #endif
+
+        // Ensure MTP draft sign-shortlist table is built eagerly before HIP graph capture.
+        if (node->op == GGML_OP_MUL_MAT &&
+            ggml_cuda_should_use_mtp_draft_head(node->src[0], node->src[1], node, ggml_cuda_get_device()) &&
+            !ggml_cuda_mtp_draft_head_is_ready(ggml_cuda_get_device(), node->src[0])) {
+            use_cuda_graph = false;
+        }
 
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
         if (node->op == GGML_OP_MUL_MAT_ID) {

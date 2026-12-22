@@ -10,6 +10,7 @@
 #include "mmvf.cuh"
 #include "mmvq.cuh"
 #include "mm-small-k.cuh"
+#include "draft-head.cuh"
 
 #include <cctype>
 #include <cstring>
@@ -464,6 +465,11 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     // tiny inner dimension (e.g. NemoChonk's 3-stream hyper-connection mixing): BLAS GEMV/GEMM handle K <= 8 badly
     if (ggml_cuda_should_use_mm_small_k(src0, src1, dst)) {
         ggml_cuda_mul_mat_small_k(ctx, src0, src1, dst);
+        return false;
+    }
+
+    // MTP draft head 1-bit sign shortlist + exact Stage-2 rerank (gated strictly to GGML_HINT_DRAFT_HEAD + env)
+    if (ggml_cuda_mul_mat_mtp_draft_head(ctx, src0, src1, dst)) {
         return false;
     }
 

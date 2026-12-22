@@ -213,6 +213,9 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     cb(x, "result_norm", -1);
     res->t_embd = x;
     res->t_logits = build_lora_mm(model.output, x);
+    if (draft && res->t_logits->op == GGML_OP_MUL_MAT) {
+        ggml_mul_mat_set_hint(res->t_logits, GGML_HINT_DRAFT_HEAD);
+    }
     cb(res->t_logits, "result_output", -1);
 }
 
