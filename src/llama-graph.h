@@ -813,6 +813,10 @@ struct llm_graph_params {
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
+    ggml_tensor * mtp_sign_table = nullptr;
+    ggml_tensor * mtp_output_w   = nullptr;
+    int64_t       n_vocab        = 0;
+
     static bool samplers_equal(
           const std::map<llama_seq_id, llama_sampler *> & lhs,
           const std::map<llama_seq_id, llama_sampler *> & rhs) {
@@ -884,6 +888,7 @@ struct llm_graph_params {
             // check that the outputs are the same for all samplers
             for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
                 if (ubatch.output[i]    != other.ubatch.output[i] ||
+                    ubatch.n_seq_id[i]  != other.ubatch.n_seq_id[i] ||
                     ubatch.seq_id[i][0] != other.ubatch.seq_id[i][0]) {
                     return false;
                 }
@@ -1052,6 +1057,10 @@ struct llm_graph_context {
     const llama_cross            * cross;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
+
+    ggml_tensor * mtp_sign_table = nullptr;
+    ggml_tensor * mtp_output_w   = nullptr;
+    int64_t       n_vocab        = 0;
 
     const llm_graph_cb & cb_func;
 
@@ -1461,6 +1470,13 @@ struct llm_graph_context {
     //
 
     void build_sampling() const;
+    int32_t mtp_shortlist_top_k() const;
+    std::pair<ggml_tensor *, ggml_tensor *> build_shortlist_topk(
+            ggml_tensor * w,
+            ggml_tensor * x,
+            int32_t       k_top,
+            int64_t       n_vocab_limit) const;
+    void build_sampling_mtp_shortlist(int32_t k_top) const;
 
     //
     // dense (out)

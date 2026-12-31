@@ -1959,6 +1959,7 @@ private:
         // find the slot that has at least n% prompt similarity
         if (slot_prompt_similarity != 0.0f) {
             float f_sim_best = 0;
+            int32_t n_keep = 0;
 
             for (server_slot & slot : slots) {
                 if (task.id_slot != -1 && slot.id != task.id_slot) {
@@ -2001,21 +2002,27 @@ private:
                 // select the current slot if the criteria match
                 if (f_sim_cur > f_sim_best && f_sim_cur > slot_prompt_similarity) {
                     f_sim_best = f_sim_cur;
+                    n_keep = (int32_t) lcp_len;
 
                     ret = &slot;
                 }
             }
 
             if (ret != nullptr) {
-                const float f_keep = (f_sim_best*task.tokens.size()) / ret->prompt.tokens.size();
+                const int32_t n_tokens = ret->prompt.n_tokens();
+                const float f_keep = n_tokens > 0 ? float(n_keep) / n_tokens : 0.0f;
 
                 if (task.id_slot == -1) {
                     SLT_INF(*ret, "selected slot by LCP similarity, f_sim_best = %.3f (> %.3f thold), f_keep = %.3f\n",
                             f_sim_best, slot_prompt_similarity, f_keep);
                 }
 
-                // if we are about to lose a large portion of the existing context - save it in the prompt cache
-                if (f_keep < 0.5f) {
+                // without the last user message of the slot, the task belongs to another conversation
+                constexpr int32_t n_save_min = 256;
+                const bool is_other = n_keep < ret->prompt.last_user_end && n_tokens - n_keep >= n_save_min;
+
+                // if we are about to lose another conversation or a large portion of the existing context - save it in the prompt cache
+                if (is_other || f_keep < 0.5f) {
                     update_cache = true;
                 }
             }
@@ -2380,6 +2387,8 @@ private:
         } else {
             slot.smpl.reset();
         }
+
+        slot.prompt.last_user_end = task.params.message_spans.last_user_message_end();
 
         // the per-request limit takes priority over the global one
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;

@@ -116,6 +116,9 @@ public:
     // a second conv history that must stay replicated across devices, so it cannot share the r row
     std::vector<ggml_tensor *> p_l;
 
+    // true if no layers - can happen if the layer filter removes all layers
+    bool is_empty() const;
+
 private:
     //const llama_model & model;
     const llama_hparams & hparams;

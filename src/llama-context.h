@@ -407,6 +407,14 @@ private:
     std::vector<ggml_backend_buffer_type_t> backend_buft;
     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
 
+    // MTP 1-bit sign shortlist table [V_pad, K/32 + 1] built once on output device
+    ggml_context_ptr        ctx_mtp_sign;
+    ggml_backend_buffer_ptr buf_mtp_sign;
+    ggml_tensor *           mtp_sign_table = nullptr;
+    ggml_tensor *           mtp_output_w   = nullptr;
+
+    void mtp_sign_table_init();
+
     llm_graph_result_ptr gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
 

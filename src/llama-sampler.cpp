@@ -518,6 +518,7 @@ static struct llama_sampler_i llama_sampler_empty_i = {
     /* .copy_state        = */ nullptr,
 };
 
+// the name must start with '?': common_sampler_init uses this to find the samplers that do nothing
 struct llama_sampler * llama_sampler_init_empty(const char * name) {
     return llama_sampler_init(
         /* .iface = */ &llama_sampler_empty_i,
@@ -1531,6 +1532,23 @@ struct llama_sampler * llama_sampler_init_top_k(int32_t k) {
             /* .k = */ k,
         }
     );
+}
+
+int32_t llama_sampler_get_pure_top_k(const llama_sampler * sampler) {
+    if (sampler == nullptr) {
+        return 0;
+    }
+    if (sampler->iface == &llama_sampler_top_k_i) {
+        const auto * sctx = (const llama_sampler_top_k *) sampler->ctx;
+        return sctx->k;
+    }
+    if (sampler->iface == &llama_sampler_chain_i) {
+        const auto * chain = (const llama_sampler_chain *) sampler->ctx;
+        if (chain->samplers.size() == 1 && chain->samplers[0].is_backend) {
+            return llama_sampler_get_pure_top_k(chain->samplers[0].ptr);
+        }
+    }
+    return 0;
 }
 
 // top-p

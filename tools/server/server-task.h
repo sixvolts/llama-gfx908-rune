@@ -568,9 +568,12 @@ struct server_prompt {
 
     std::list<common_prompt_checkpoint> checkpoints;
 
+    int32_t last_user_end = -1;
+
     void clear() {
         tokens.clear();
         checkpoints.clear();
+        last_user_end = -1;
     }
 
     int n_tokens() const {
@@ -581,6 +584,7 @@ struct server_prompt {
         return server_prompt {
             tokens.clone(),
             checkpoints,
+            last_user_end,
         };
     }
 };
