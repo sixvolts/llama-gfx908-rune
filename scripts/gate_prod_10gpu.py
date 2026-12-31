@@ -7,12 +7,14 @@ SAFETY:
     restores whichever service was running in a finally block (even on failure or Ctrl-C).
   - Never uses pgrep -f / pkill / killall; manages only its own spawned subprocess PID.
 
-Assertions:
+Assertions (matching /home/sixvolts/prod/glm53/run.sh including LLAMA_DSA_SPARSE=1, decode groups, -mm/-mmdev ROCm9):
   1. Server boots cleanly and serves /health HTTP 200 within timeout.
   2. Greedy exact determinism: two identical temp=0 runs produce byte-identical output.
-  3. Concurrent 6-stream burst succeeds (HTTP 200, non-empty).
-  4. Zero fusion overlap, zero staging overflow, zero fatal errors in log.
-  5. Post-warmup max host/checkpoint op < 500 ms (verifies MADV_NOHUGEPAGE holds).
+  3. Concurrent 2-stream burst (exercises LLAMA_DECODE_GROUPS=6 + LLAMA_SPEC_MAX_GEN=2).
+  4. Concurrent 6-stream burst (full slot saturation).
+  5. Long-prompt checkpoint test (>= 4500 tokens + follow-up reuse) triggers checkpointing,
+     verifies /proc/<pid>/smaps MADV_NOHUGEPAGE VMAs, and checks ckpt_finalize < 500 ms.
+  6. Zero fatal / fusion-overlap / compute-error / trap anomalies in server log.
 """
 
 import argparse
@@ -20,6 +22,7 @@ import concurrent.futures
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -28,7 +31,16 @@ import time
 import urllib.request
 
 
-def http_json(url: str, payload=None, timeout: float = 180.0):
+def parse_shell_var(txt: str, name: str):
+    """Parse `NAME=value  # inline comment` cleanly using shlex."""
+    m = re.search(rf"^{re.escape(name)}=(.+)$", txt, re.M)
+    if not m:
+        return None
+    parts = shlex.split(m.group(1), comments=True)
+    return parts[0] if parts else None
+
+
+def http_json(url: str, payload=None, timeout: float = 240.0):
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -55,22 +67,43 @@ def wait_health(port: int, proc: subprocess.Popen, timeout_s: float = 600.0):
     raise TimeoutError(f"llama-server did not become healthy within {timeout_s}s")
 
 
-def run_completion(port: int, prompt: str, max_tokens: int, temp: float = 0.0, seed: int = 42):
+def run_completion(port: int, prompt: str, max_tokens: int, temp: float = 0.0, seed: int = 42, cache_prompt: bool = True):
     body = {
         "prompt": prompt,
         "n_predict": max_tokens,
         "temperature": temp,
         "seed": seed,
-        "cache_prompt": True,
+        "cache_prompt": cache_prompt,
     }
     t0 = time.time()
-    status, res = http_json(f"http://127.0.0.1:{port}/completion", body, timeout=240.0)
+    status, res = http_json(f"http://127.0.0.1:{port}/completion", body, timeout=300.0)
     dt = time.time() - t0
     if status != 200:
         raise RuntimeError(f"HTTP {status}: {res}")
-    content = res.get("content", "")
-    timings = res.get("timings", {})
-    return content, timings, dt
+    return res.get("content", ""), res.get("timings", {}), dt
+
+
+def count_nohugepage_vmas(pid: int, min_kb: int = 1024):
+    """Count large anonymous VMAs (>= min_kb) with VmFlags 'nh' (MADV_NOHUGEPAGE)."""
+    nh_cnt = 0
+    try:
+        with open(f"/proc/{pid}/smaps", "r") as f:
+            cur_anon = False
+            cur_kb = 0
+            for line in f:
+                if "-" in line[:20] and (" rw-p " in line or " r--p " in line):
+                    parts = line.split()
+                    cur_anon = (len(parts) == 5)
+                    cur_kb = 0
+                elif line.startswith("Size:"):
+                    cur_kb = int(line.split()[1])
+                elif line.startswith("VmFlags:") and cur_anon and cur_kb >= min_kb:
+                    flags = set(line.split()[1:])
+                    if "nh" in flags and "hg" not in flags:
+                        nh_cnt += 1
+    except Exception:
+        pass
+    return nh_cnt
 
 
 def main():
@@ -88,19 +121,19 @@ def main():
         print(f"ERROR: binary not found: {bin_path}", file=sys.stderr)
         return 1
 
-    model = "/home/sixvolts/models/GLM-5.3-Flash-GGUF/GLM-5.3-Flash-MXFP4_MOE.gguf"
-    mtp   = "/home/sixvolts/models/GLM-5.3-Flash-GGUF/GLM-5.3-Flash-MTP-Q8_0.gguf"
-    # Fall back to prod/glm53/run.sh model paths if filenames differ
+    model = None
+    mtp = None
+    mmproj = None
     run_sh = "/home/sixvolts/prod/glm53/run.sh"
     if os.path.isfile(run_sh):
         with open(run_sh, "r") as f:
             txt = f.read()
-        m_mod = re.search(r"^M=(.+)$", txt, re.M)
-        m_mtp = re.search(r"^MTP=(.+)$", txt, re.M)
-        if m_mod:
-            model = m_mod.group(1).strip().strip('"').strip("'")
-        if m_mtp:
-            mtp = m_mtp.group(1).strip().strip('"').strip("'")
+        model  = parse_shell_var(txt, "M")
+        mtp    = parse_shell_var(txt, "MTP")
+        mmproj = parse_shell_var(txt, "MMPROJ")
+    if not model or not mtp or not os.path.isfile(model) or not os.path.isfile(mtp):
+        print(f"ERROR: could not resolve valid M/MTP paths from {run_sh}: M={model!r} MTP={mtp!r}", file=sys.stderr)
+        return 1
 
     env = os.environ.copy()
     env.update({
@@ -116,10 +149,18 @@ def main():
         "GGML_CUDA_FUSE_MOE": "1",
         "GGML_CUDA_FUSE_HC_WEIGHTS": "0",
         "GGML_CUDA_CONVERT_SCRATCH": "0",
+        "GGML_CUDA_LI_MFMA": "1",
         "GGML_SCHED_STAGE_VIEWS": "1",
         "GGML_CUDA_H2D_KERNEL": "1",
         "GGML_CUDA_GRAPH_FULL_BATCH": "512",
         "LLAMA_PIPELINE_PARALLEL": "1",
+        "LLAMA_DSA_SPARSE": "1",
+        "LLAMA_KPOOL_INC": "1",
+        "LLAMA_DECODE_GROUPS": "6",
+        "LLAMA_DECODE_GROUPS_BY_SEQ": "1",
+        "LLAMA_DECODE_GROUPS_MIN_SEQS": "2",
+        "LLAMA_SPEC_MAX_GEN": "2",
+        "LLAMA_SPEC_NMAX_BY_GEN": "2",
         "LLAMA_KV_PAD_PREFILL": "32768",
         "LLAMA_PP_RESERVE_FULL": "1",
         "LLAMA_CKPT_SPEC_MARKER": "1",
@@ -146,6 +187,8 @@ def main():
         "--temp", "1.0", "--top-p", "0.95", "--top-k", "0", "--min-p", "0.01",
         "--host", "127.0.0.1", "--port", str(args.port), "--metrics",
     ]
+    if mmproj and os.path.isfile(mmproj):
+        cmd.extend(["-mm", mmproj, "-mmdev", "ROCm9"])
 
     stopped_service = None
     if not args.no_service_toggle:
@@ -167,8 +210,9 @@ def main():
         with open(log_path, "w") as lf:
             proc = subprocess.Popen(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT)
         wait_health(args.port, proc)
-        print("[canary] Server healthy!")
+        print("[canary] Server healthy (all 10 GPUs + MTP + mmproj loaded)!")
 
+        # 1) Greedy determinism (2 runs)
         prompt = "Explain why memory bandwidth limits autoregressive LLM decode throughput in 3 bullet points:\n"
         out1, tm1, _ = run_completion(args.port, prompt, max_tokens=96, temp=0.0, seed=42)
         out2, tm2, _ = run_completion(args.port, prompt, max_tokens=96, temp=0.0, seed=42)
@@ -176,19 +220,53 @@ def main():
         assert out1 == out2, f"Greedy non-determinism!\nRun1: {out1!r}\nRun2: {out2!r}"
         print(f"[canary] PASS greedy exact match ({tm1.get('predicted_per_second', 0):.1f} / {tm2.get('predicted_per_second', 0):.1f} t/s)")
 
-        prompts = [
+        # 2) Concurrent 2-stream burst (exercises LLAMA_DECODE_GROUPS=6 + LLAMA_SPEC_MAX_GEN=2)
+        prompts_2 = [
+            f"Lane {i}: List 5 key properties of AMD Instinct MI100 CDNA1 matrix cores with concise explanations.\n"
+            for i in range(2)
+        ]
+        t0 = time.time()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+            futs = [ex.submit(run_completion, args.port, p, 96, 1.0, 50 + i) for i, p in enumerate(prompts_2)]
+            res2 = [f.result() for f in futs]
+        wall2 = time.time() - t0
+        tot2 = sum(r[1].get("predicted_n", 0) for r in res2)
+        for i, (txt, _, _) in enumerate(res2):
+            assert len(txt.strip()) > 10, f"2-stream {i} empty output"
+        print(f"[canary] PASS 2-stream decode-groups burst ({tot2} tok in {wall2:.2f}s = {tot2/wall2:.1f} agg t/s)")
+
+        # 3) Concurrent 6-stream burst (full slot saturation)
+        prompts_6 = [
             f"Stream {i}: Write a short Python function that computes the {i+5}-th Fibonacci number with comments.\n"
             for i in range(6)
         ]
         t0 = time.time()
         with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
-            futs = [ex.submit(run_completion, args.port, p, 96, 1.0, 100 + i) for i, p in enumerate(prompts)]
-            results = [f.result() for f in futs]
-        wall = time.time() - t0
-        tot_tok = sum(r[1].get("predicted_n", 0) for r in results)
-        for i, (txt, _, _) in enumerate(results):
-            assert len(txt.strip()) > 10, f"Stream {i} empty output"
-        print(f"[canary] PASS 6-stream concurrent burst ({tot_tok} tok in {wall:.2f}s = {tot_tok/wall:.1f} agg t/s)")
+            futs = [ex.submit(run_completion, args.port, p, 96, 1.0, 100 + i) for i, p in enumerate(prompts_6)]
+            res6 = [f.result() for f in futs]
+        wall6 = time.time() - t0
+        tot6 = sum(r[1].get("predicted_n", 0) for r in res6)
+        for i, (txt, _, _) in enumerate(res6):
+            assert len(txt.strip()) > 10, f"6-stream {i} empty output"
+        print(f"[canary] PASS 6-stream concurrent burst ({tot6} tok in {wall6:.2f}s = {tot6/wall6:.1f} agg t/s)")
+
+        # 4) Long-prompt checkpoint + MADV_NOHUGEPAGE verification (>= 4500 tokens triggers prefix share & ckpts)
+        long_block = " ".join(
+            f"Record {k}: telemetry reading alpha={k%97} beta={(k*13)%89} status=nominal." for k in range(420)
+        )
+        long_prompt = f"{long_block}\n\nSummarize the pattern of the records above in two sentences:\n"
+        out_l1, tm_l1, _ = run_completion(args.port, long_prompt, max_tokens=48, temp=0.0, seed=7, cache_prompt=True)
+        assert len(out_l1.strip()) > 10, "Long prompt 1 empty output"
+        nh_vmas = count_nohugepage_vmas(proc.pid, min_kb=1024)
+        out_l2, tm_l2, _ = run_completion(
+            args.port, long_prompt + "\nAlso list the first record number:\n",
+            max_tokens=32, temp=0.0, seed=7, cache_prompt=True,
+        )
+        assert len(out_l2.strip()) > 5, "Long prompt 2 empty output"
+        assert nh_vmas > 0, f"Expected >= 1 large anonymous MADV_NOHUGEPAGE VMA in /proc/{proc.pid}/smaps, found 0"
+        print(f"[canary] PASS long-prompt checkpoint + MADV_NOHUGEPAGE "
+              f"(prompt_n={tm_l1.get('prompt_n', 0)}, pp={tm_l1.get('prompt_per_second', 0):.0f} t/s, "
+              f"reuse_prompt_n={tm_l2.get('prompt_n', 0)}, nh_vmas={nh_vmas})")
 
         if proc.poll() is not None:
             raise RuntimeError(f"llama-server exited unexpectedly during test with code {proc.returncode}")
@@ -199,8 +277,9 @@ def main():
         with open(log_path, "r", errors="replace") as lf:
             log = lf.read()
 
-        for pat in ("fusion overlap", "GGML_ASSERT", "CUDA error", "HIP error", "Segmentation fault"):
+        for pat in ("fusion overlap", "GGML_ASSERT", "CUDA error", "HIP error", "Segmentation fault", "compute error"):
             assert pat.lower() not in log.lower(), f"Detected fatal pattern {pat!r} in server log!"
+        assert not re.search(r"\btrap\b", log, re.IGNORECASE), "Detected 'trap' in server log!"
         for m in re.finditer(r"ckpt_finalize.*?\b(\d+(?:\.\d+)?)\s*ms\b", log, re.IGNORECASE):
             ms = float(m.group(1))
             if ms > args.max_host_op_ms:

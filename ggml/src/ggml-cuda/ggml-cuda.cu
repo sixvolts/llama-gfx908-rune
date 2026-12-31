@@ -1054,27 +1054,33 @@ static const half * ggml_cuda_f16_weight_cache_lookup_or_populate(
     convert_func(src0->data, f16_ptr, ne, main_stream);
     CUDA_CHECK(cudaStreamSynchronize(main_stream));
 
+    half * free_after_unlock = nullptr;
+    const half * ret_ptr = f16_ptr;
     {
         std::lock_guard<std::mutex> lock(dev.mutex);
         if (dev.invalidate_gen != gen0) {
             // A concurrent eviction occurred while populating; discard potentially stale/torn F16 data.
-            (void) cudaFree(f16_ptr);
-            return nullptr;
+            free_after_unlock = f16_ptr;
+            ret_ptr = nullptr;
+        } else {
+            auto it = dev.entries.find(key);
+            if (it != dev.entries.end()) {
+                free_after_unlock = f16_ptr;
+                ret_ptr = it->second.ptr;
+            } else if (dev.used_bytes + f16_bytes > max_dev_bytes) {
+                free_after_unlock = f16_ptr;
+                ret_ptr = nullptr;
+            } else {
+                dev.entries.emplace(key, ggml_cuda_f16_weight_entry{ f16_ptr, f16_bytes, ggml_nbytes(src0) });
+                dev.used_bytes += f16_bytes;
+                dev.has_entries.store(true, std::memory_order_release);
+            }
         }
-        auto it = dev.entries.find(key);
-        if (it != dev.entries.end()) {
-            (void) cudaFree(f16_ptr);
-            return it->second.ptr;
-        }
-        if (dev.used_bytes + f16_bytes > max_dev_bytes) {
-            (void) cudaFree(f16_ptr);
-            return nullptr;
-        }
-        dev.entries.emplace(key, ggml_cuda_f16_weight_entry{ f16_ptr, f16_bytes, ggml_nbytes(src0) });
-        dev.used_bytes += f16_bytes;
-        dev.has_entries.store(true, std::memory_order_release);
     }
-    return f16_ptr;
+    if (free_after_unlock != nullptr) {
+        (void) cudaFree(free_after_unlock);
+    }
+    return ret_ptr;
 }
 
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
@@ -6509,8 +6515,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             // pool memory unmapped DURING the capture (a full pool evicting a buffer): a recorded kernel may hold
             // that address, so the capture is discarded and the graph runs eagerly this time; growth alone is fine
             static const int harden = getenv("GGML_CUDA_GRAPH_HARDEN") ? atoi(getenv("GGML_CUDA_GRAPH_HARDEN")) : 15;
-            if ((harden & 2) && cuda_ctx->pool_free_epoch_all() != graph->pool_free_epoch) {
-                GGML_LOG_WARN("cuda graph dev%d: pool memory freed during capture, running eagerly\n", cuda_ctx->device);
+            const uint64_t f16_evict_now = ggml_cuda_f16_weight_cache_evict_epoch(cuda_ctx->device);
+            if ((harden & 2) && (cuda_ctx->pool_free_epoch_all() != graph->pool_free_epoch ||
+                                 f16_evict_now != graph->f16_cache_evict_epoch)) {
+                GGML_LOG_WARN("cuda graph dev%d: pool or F16 weight-cache memory freed during capture, running eagerly\n", cuda_ctx->device);
                 CUDA_CHECK(cudaGraphDestroy(graph->graph));
                 graph->graph = nullptr;
                 graph->warmup_complete = false;
@@ -6523,7 +6531,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 cuda_ctx->convert_scratch_clear();
             } else if (harden & 1) {
                 graph->pool_epoch            = (harden & 4) ? cuda_ctx->pool_epoch_all() : cuda_ctx->pool().epoch; // growth during the capture is already recorded in it
-                graph->f16_cache_evict_epoch = ggml_cuda_f16_weight_cache_evict_epoch(cuda_ctx->device);
+                graph->f16_cache_evict_epoch = f16_evict_now;
             }
         } else {
             graph_evaluated_or_captured = true; // ggml graph has been directly evaluated
