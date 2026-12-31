@@ -19,11 +19,15 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <cstdint>
 #include <cstdio>
 #include <new>
 
 #if defined(__APPLE__)
 #include <sys/mman.h>
+#elif defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 #if defined(_WIN32) && !defined(_WIN32_WINNT)
@@ -1384,6 +1388,56 @@ struct common_no_init_allocator : std::allocator<T> {
 
     void deallocate(T * p, size_t n) {
         munmap(p, n * sizeof(T));
+    }
+#elif defined(__linux__)
+    // Large state buffers (>= 1 MiB): allocate directly via anonymous mmap + MADV_NOHUGEPAGE so
+    // GLIBC_TUNABLES=glibc.malloc.hugetlb=1 does not apply MADV_HUGEPAGE and trigger multi-second
+    // direct THP compaction stalls against fragmented file page cache.
+    static constexpr size_t k_mmap_threshold = 1024 * 1024;
+
+    static size_t page_size() noexcept {
+        static const size_t ps = [] {
+            const long v = sysconf(_SC_PAGESIZE);
+            return v > 0 ? (size_t) v : (size_t) 4096;
+        }();
+        return ps;
+    }
+
+    T * allocate(size_t n) {
+        if (n > SIZE_MAX / sizeof(T)) {
+            throw std::bad_alloc();
+        }
+        const size_t bytes = n * sizeof(T);
+        if (bytes >= k_mmap_threshold) {
+            const size_t ps = page_size();
+            if (bytes > SIZE_MAX - ps) {
+                throw std::bad_alloc();
+            }
+            const size_t cap = (bytes + ps - 1) & ~(ps - 1);
+            void * p = mmap(nullptr, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p == MAP_FAILED) {
+                throw std::bad_alloc();
+            }
+#ifdef MADV_NOHUGEPAGE
+            (void) madvise(p, cap, MADV_NOHUGEPAGE);
+#endif
+            return (T *) p;
+        }
+        return std::allocator<T>::allocate(n);
+    }
+
+    void deallocate(T * p, size_t n) noexcept {
+        if (p == nullptr) {
+            return;
+        }
+        const size_t bytes = n * sizeof(T);
+        if (bytes >= k_mmap_threshold) {
+            const size_t ps  = page_size();
+            const size_t cap = (bytes + ps - 1) & ~(ps - 1);
+            munmap(p, cap);
+            return;
+        }
+        std::allocator<T>::deallocate(p, n);
     }
 #endif
 };
