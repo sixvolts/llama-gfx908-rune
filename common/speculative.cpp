@@ -3411,6 +3411,10 @@ common_speculative_init_result::common_speculative_init_result(
 
     if (spec_mtp) {
         cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+        if (cparams.n_seq_max > 1) {
+            // MTP draft contexts are pure-attention: unified KV enables single-ubatch unequal catch-up across sequences.
+            cparams.kv_unified = true;
+        }
     }
 
     // the draft context holds as many tokens per sequence as the target context

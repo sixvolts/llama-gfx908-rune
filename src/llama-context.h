@@ -282,6 +282,9 @@ private:
     // (re)allocate the device buffer for cparams.embeddings_nextn_dev, false if it does not fit
     bool h_nextn_dev_alloc();
 
+    // build the 1-bit sign shortlist table for MTP/DFlash/DSpark draft LM head
+    void mtp_sign_table_init();
+
     ggml_backend_t backend_from_dev(ggml_backend_dev_t dev) const;
 
     //
@@ -565,6 +568,16 @@ private:
     ggml_backend_event_ptr  ev_h_nextn_read;
     bool ev_h_nextn_written_recorded = false;
     bool ev_h_nextn_read_recorded    = false;
+
+    // MTP/DFlash/DSpark 1-bit sign shortlist table on model.dev_output(): I32 [V_pad, K/32 + 1]
+    ggml_context_ptr        ctx_mtp_sign;
+    ggml_backend_buffer_ptr buf_mtp_sign;
+    ggml_tensor *           mtp_sign_table = nullptr;
+
+    // DSpark 2-bit {-3,-1,+1,+3} markov_w2 shortlist table on same device: I32 [V_pad, 2*(R/32) + 3]
+    ggml_context_ptr        ctx_dspark_markov;
+    ggml_backend_buffer_ptr buf_dspark_markov;
+    ggml_tensor *           dspark_markov_sign_table = nullptr;
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;

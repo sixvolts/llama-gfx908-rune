@@ -1,6 +1,7 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "internal-ops.cuh"
+#include "mtp-shortlist.cuh"
 #include "top-k-mask.cuh"
 
 #include <algorithm>
@@ -1101,6 +1102,14 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_host_call",    ggml_cuda_internal_host_call_supported,    ggml_cuda_internal_host_call    },
     { "ggml_internal_host_add",     ggml_cuda_internal_host_add_supported,     ggml_cuda_internal_host_add     },
 #endif
+    { "ggml_internal_mtp_sign_build",         ggml_cuda_internal_mtp_sign_build_supported,         ggml_cuda_internal_mtp_sign_build         },
+    { "ggml_internal_mtp_sign_shortlist",     ggml_cuda_internal_mtp_sign_shortlist_supported,     ggml_cuda_internal_mtp_sign_shortlist     },
+    { "ggml_internal_mtp_gather_gemv",        ggml_cuda_internal_mtp_gather_gemv_supported,        ggml_cuda_internal_mtp_gather_gemv        },
+    { "ggml_internal_mtp_shortlist_topk",     ggml_cuda_internal_mtp_shortlist_topk_supported,     ggml_cuda_internal_mtp_shortlist_topk     },
+    { "ggml_internal_mtp_unpack_topk_ids",    ggml_cuda_internal_mtp_unpack_topk_ids_supported,    ggml_cuda_internal_mtp_unpack_topk_ids    },
+    { "ggml_internal_dspark_markov_build",    ggml_cuda_internal_dspark_markov_build_supported,    ggml_cuda_internal_dspark_markov_build    },
+    { "ggml_internal_mtp_sign_scores",        ggml_cuda_internal_mtp_sign_scores_supported,        ggml_cuda_internal_mtp_sign_scores        },
+    { "ggml_internal_dspark_joint_shortlist", ggml_cuda_internal_dspark_joint_shortlist_supported, ggml_cuda_internal_dspark_joint_shortlist },
 };
 
 static const ggml_cuda_internal_op * ggml_cuda_internal_op_find(const ggml_tensor * op) {
