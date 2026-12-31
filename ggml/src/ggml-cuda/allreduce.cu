@@ -952,6 +952,7 @@ struct ggml_cuda_ar_pipeline {
     };
     struct p2p_batch_op {
         bool    is_small;
+        bool    use_bf16;
         int64_t ne;
         size_t  chunk_start;
         size_t  n_chunks;
@@ -1514,17 +1515,41 @@ static bool ggml_cuda_ar_allreduce_copy_outer(
     return ok;
 }
 
+static bool ggml_cuda_ar_p2p_validate_row(ggml_tensor * const * row, int n, int64_t & out_ne) {
+    if (row == nullptr || n <= 0 || row[0] == nullptr || row[0]->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int64_t ne = ggml_nelements(row[0]);
+    out_ne = ne;
+    if (ne < 0) {
+        return false;
+    }
+    for (int r = 0; r < n; ++r) {
+        const ggml_tensor * t = row[r];
+        if (t == nullptr || t->type != GGML_TYPE_F32 || ggml_nelements(t) != ne) {
+            return false;
+        }
+        if (ne > 0) {
+            if (t->data == nullptr || !ggml_is_contiguously_allocated(t)) {
+                return false;
+            }
+            if (((uintptr_t) t->data & 0xF) != 0 || (ggml_nbytes(t) & 0xF) != 0) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static bool ggml_cuda_ar_allreduce_p2p(
         ggml_cuda_ar_pipeline * p,
         ggml_backend_t        * backends,
         ggml_tensor           ** tensors) {
     const int n = p->n_devices;
-    const ggml_type input_type = tensors[0]->type;
-    if (input_type != GGML_TYPE_F32) {
+    int64_t ne = 0;
+    if (!ggml_cuda_ar_p2p_validate_row(tensors, n, ne)) {
         return false;
     }
-
-    const int64_t ne = ggml_nelements(tensors[0]);
     if (ne <= 0) {
         return true;
     }
@@ -1658,24 +1683,9 @@ bool ggml_cuda_ar_p2p_prepare_batch(
     // Validate all AR boundaries up-front before advancing any tokens.
     for (size_t a = 0; a < n_ar; ++a) {
         ggml_tensor ** row = tensors_flat + a * (size_t) n;
-        if (row[0] == nullptr || row[0]->type != GGML_TYPE_F32) {
+        int64_t ne = 0;
+        if (!ggml_cuda_ar_p2p_validate_row(row, n, ne)) {
             return false;
-        }
-        const int64_t ne = ggml_nelements(row[0]);
-        if (ne == 0) {
-            continue;
-        }
-        for (int r = 0; r < n; ++r) {
-            ggml_tensor * t = row[r];
-            if (t == nullptr || t->type != GGML_TYPE_F32 || ggml_nelements(t) != ne) {
-                return false;
-            }
-            if (!ggml_is_contiguously_allocated(t)) {
-                return false;
-            }
-            if (((uintptr_t) t->data & 0xF) != 0 || (ggml_nbytes(t) & 0xF) != 0) {
-                return false;
-            }
         }
     }
 
@@ -1687,7 +1697,7 @@ bool ggml_cuda_ar_p2p_prepare_batch(
         ggml_tensor * t0 = tensors_flat[a * (size_t) n];
         const int64_t ne = ggml_nelements(t0);
         if (ne <= 0) {
-            p->p2p_batch_ops.push_back({ true, 0, 0, 0 });
+            p->p2p_batch_ops.push_back({ true, false, 0, 0, 0 });
             continue;
         }
         const size_t chunk_start = p->p2p_batch_chunks.size();
@@ -1703,11 +1713,13 @@ bool ggml_cuda_ar_p2p_prepare_batch(
                 ptrs.flag1[r]    = p->p2p_small_flag[r] + (size_t) slot * GGML_CUDA_P2P_MED_BLOCKS * GGML_CUDA_P2P_FLAG_STRIDE;
             }
             p->p2p_batch_chunks.push_back({ 0, ne, token, ptrs });
-            p->p2p_batch_ops.push_back({ true, ne, chunk_start, 1 });
+            p->p2p_batch_ops.push_back({ true, false, ne, chunk_start, 1 });
         } else {
+            const bool use_bf16 = p->bf16_threshold > 0 && (size_t) ne * sizeof(float) >= p->bf16_threshold;
+            const size_t chunk_cap = use_bf16 ? GGML_CUDA_P2P_LARGE_ELEMS : (GGML_CUDA_P2P_LARGE_ELEMS / 2);
             size_t n_chunks = 0;
-            for (int64_t off = 0; off < ne; off += (int64_t) GGML_CUDA_P2P_LARGE_ELEMS) {
-                const int64_t chunk_ne = std::min<int64_t>(GGML_CUDA_P2P_LARGE_ELEMS, ne - off);
+            for (int64_t off = 0; off < ne; off += (int64_t) chunk_cap) {
+                const int64_t chunk_ne = std::min<int64_t>(chunk_cap, ne - off);
                 uint32_t token = ++p->p2p_large_token;
                 if (token == 0) {
                     token = ++p->p2p_large_token;
@@ -1723,7 +1735,7 @@ bool ggml_cuda_ar_p2p_prepare_batch(
                 p->p2p_batch_chunks.push_back({ off, chunk_ne, token, ptrs });
                 n_chunks++;
             }
-            p->p2p_batch_ops.push_back({ false, ne, chunk_start, n_chunks });
+            p->p2p_batch_ops.push_back({ false, use_bf16, ne, chunk_start, n_chunks });
         }
     }
     return true;
@@ -1788,18 +1800,34 @@ bool ggml_cuda_ar_p2p_launch_rank(
     for (size_t c = 0; c < op.n_chunks; ++c) {
         const auto & ch = p->p2p_batch_chunks[op.chunk_start + c];
         float * data = base_data + ch.off;
-        switch (n) {
-            case 2:
-                ggml_cuda_p2p_ar_large_rsag_bf16_kernel<2><<<GGML_CUDA_P2P_LARGE_BLOCKS, 256, 0, stream>>>(data, ch.ptrs, rank, (int) ch.chunk_ne, my_active, ch.token);
-                break;
-            case 4:
-                ggml_cuda_p2p_ar_large_rsag_bf16_kernel<4><<<GGML_CUDA_P2P_LARGE_BLOCKS, 256, 0, stream>>>(data, ch.ptrs, rank, (int) ch.chunk_ne, my_active, ch.token);
-                break;
-            case 8:
-                ggml_cuda_p2p_ar_large_rsag_bf16_kernel<8><<<GGML_CUDA_P2P_LARGE_BLOCKS, 256, 0, stream>>>(data, ch.ptrs, rank, (int) ch.chunk_ne, my_active, ch.token);
-                break;
-            default:
-                return false;
+        if (op.use_bf16) {
+            switch (n) {
+                case 2:
+                    ggml_cuda_p2p_ar_large_rsag_bf16_kernel<2><<<GGML_CUDA_P2P_LARGE_BLOCKS, 256, 0, stream>>>(data, ch.ptrs, rank, (int) ch.chunk_ne, my_active, ch.token);
+                    break;
+                case 4:
+                    ggml_cuda_p2p_ar_large_rsag_bf16_kernel<4><<<GGML_CUDA_P2P_LARGE_BLOCKS, 256, 0, stream>>>(data, ch.ptrs, rank, (int) ch.chunk_ne, my_active, ch.token);
+                    break;
+                case 8:
+                    ggml_cuda_p2p_ar_large_rsag_bf16_kernel<8><<<GGML_CUDA_P2P_LARGE_BLOCKS, 256, 0, stream>>>(data, ch.ptrs, rank, (int) ch.chunk_ne, my_active, ch.token);
+                    break;
+                default:
+                    return false;
+            }
+        } else {
+            switch (n) {
+                case 2:
+                    ggml_cuda_p2p_ar_large_rsag_f32_kernel<2><<<GGML_CUDA_P2P_LARGE_BLOCKS, 256, 0, stream>>>(data, ch.ptrs, rank, (int) ch.chunk_ne, my_active, ch.token);
+                    break;
+                case 4:
+                    ggml_cuda_p2p_ar_large_rsag_f32_kernel<4><<<GGML_CUDA_P2P_LARGE_BLOCKS, 256, 0, stream>>>(data, ch.ptrs, rank, (int) ch.chunk_ne, my_active, ch.token);
+                    break;
+                case 8:
+                    ggml_cuda_p2p_ar_large_rsag_f32_kernel<8><<<GGML_CUDA_P2P_LARGE_BLOCKS, 256, 0, stream>>>(data, ch.ptrs, rank, (int) ch.chunk_ne, my_active, ch.token);
+                    break;
+                default:
+                    return false;
+            }
         }
         CUDA_CHECK(cudaGetLastError());
     }
@@ -1824,6 +1852,10 @@ bool ggml_cuda_ar_p2p_launch_graph_node(
         return true;
     }
     if ((size_t) ne > GGML_CUDA_P2P_SMALL_ELEMS) {
+        return false;
+    }
+    if (!ggml_is_contiguously_allocated(tensor) ||
+            (((uintptr_t) tensor->data & 0xF) != 0) || ((ggml_nbytes(tensor) & 0xF) != 0)) {
         return false;
     }
     (void) ar_idx;

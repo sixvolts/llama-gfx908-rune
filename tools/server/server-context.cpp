@@ -4358,6 +4358,9 @@ private:
                 slot.prompt.checkpoints = std::move(slot.preempt_checkpoints);
 
                 if (slot.state == SLOT_STATE_GENERATING && slot.can_speculate()) {
+                    if (spec_busy()) {
+                        spec_flush();
+                    }
                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
                 }
 
@@ -5422,7 +5425,17 @@ private:
         const int32_t n_removed = n_removed_before(batch.size());
         batch.remove_slot(victim->id, off);
 
-        victim->prompt.tokens.keep_first(victim->prompt.n_tokens() - n_removed);
+        int32_t n_keep_preempt = victim->prompt.n_tokens() - n_removed;
+        if (victim->state == SLOT_STATE_DONE_PROMPT && n_removed == 0 && n_keep_preempt > 0) {
+            // The final prompt token was already decoded in [0, off) with output=true, whose logits are lost on
+            // preemption; drop it so resuming re-evaluates the final prompt token with output=true instead of
+            // asserting batch.size() > 0 or stealing another slot's logits.
+            n_keep_preempt--;
+            victim->prompt.checkpoints.remove_if([&](const auto & ckpt) {
+                return ckpt && ckpt->n_tokens > n_keep_preempt;
+            });
+        }
+        victim->prompt.tokens.keep_first(n_keep_preempt);
 
         // the drafts were in the entries removed above, they are made again after resuming
         if (victim->can_speculate()) {
@@ -5517,6 +5530,10 @@ private:
             // a request is paused at the first failure
             // TODO: should a request be paused before n_batch is halved down to 1?
             if (ret == 1 && params_base.kv_unified_preempt && params_base.kv_unified && (n_batch == 1 || spec)) {
+                // Flush deferred spec_thread work before try_clear_idle_slots()/preempt_slot() mutate ctx_dft.
+                if (spec_busy()) {
+                    spec_flush();
+                }
                 // idle slots keep their cells until the next task, free them before pausing a running request
                 if (try_clear_idle_slots() || preempt_slot(off)) {
                     return false; // retry, cells were freed
@@ -5545,6 +5562,10 @@ private:
 
                 if (!err.empty()) {
                     SRV_ERR("%s off = %d, n_batch = %d, ret = %d\n", err.c_str(), off, n_batch, ret);
+
+                    if (spec) {
+                        spec_clear();
+                    }
 
                     for (auto & slot : slots) {
                         if (slot.is_processing()) {

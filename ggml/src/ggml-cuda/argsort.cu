@@ -229,6 +229,7 @@ static __global__ void k_argsort_f32_i32(const float * x, int * dst, const int n
 }
 
 static int next_power_of_2(int x) {
+    GGML_ASSERT(x > 0 && x <= (1 << 30));
     int n = 1;
     while (n < x) {
         n *= 2;
@@ -284,7 +285,7 @@ static __device__ __forceinline__ int bitonic_pair_col(const int p, const int j)
 
 template<ggml_sort_order order>
 static __global__ void k_argsort_bitonic_chunk(const float * x, argsort_kv * kv, int * dst, const int ncols,
-        const int ncols_pad, const int chunk, const int k0, const int k1, const bool init) {
+        const int ncols_pad, const int chunk, const uint32_t k0, const uint32_t k1, const bool init) {
     extern __shared__ int s_data[];
     argsort_kv * s_kv = (argsort_kv *) s_data;
 
@@ -303,18 +304,21 @@ static __global__ void k_argsort_bitonic_chunk(const float * x, argsort_kv * kv,
     }
     __syncthreads();
 
-    for (int k = k0; k <= k1; k *= 2) {
-        for (int j = min(k, chunk) / 2; j > 0; j /= 2) {
+    for (uint32_t k = k0; k <= k1; k <<= 1) {
+        for (int j = (int) min(k, (uint32_t) chunk) / 2; j > 0; j /= 2) {
             for (int p = threadIdx.x; p < chunk / 2; p += blockDim.x) {
                 const int        c = bitonic_pair_col(p, j);
                 const argsort_kv a = s_kv[c];
                 const argsort_kv b = s_kv[c + j];
-                if (bitonic_kv_swap<order>(ncols, a, b, ((col0 + c) & k) == 0)) {
+                if (bitonic_kv_swap<order>(ncols, a, b, (((uint32_t) (col0 + c)) & k) == 0)) {
                     s_kv[c]     = b;
                     s_kv[c + j] = a;
                 }
             }
             __syncthreads();
+        }
+        if (k == k1) {
+            break;
         }
     }
 
@@ -365,13 +369,13 @@ static void argsort_f32_i32_cuda_bitonic_global_impl(ggml_cuda_pool & pool, cons
     const dim3   step_nums((ncols_pad / 2 + step_block - 1) / step_block, nrows, 1);
     const size_t shared_mem = chunk * sizeof(argsort_kv);
 
-    k_argsort_bitonic_chunk<order><<<chunk_nums, chunk_dims, shared_mem, stream>>>(x, kv, nullptr, ncols, ncols_pad, chunk, 2, chunk, true);
-    for (int k = 2 * chunk; k <= ncols_pad; k *= 2) {
-        for (int j = k / 2; j >= chunk; j /= 2) {
-            k_argsort_bitonic_global_step<order><<<step_nums, step_block, 0, stream>>>(kv, ncols, ncols_pad, k, j);
+    k_argsort_bitonic_chunk<order><<<chunk_nums, chunk_dims, shared_mem, stream>>>(x, kv, nullptr, ncols, ncols_pad, chunk, 2u, (uint32_t) chunk, true);
+    for (int64_t k = (int64_t) 2 * chunk; k <= (int64_t) ncols_pad; k *= 2) {
+        for (int64_t j = k / 2; j >= chunk; j /= 2) {
+            k_argsort_bitonic_global_step<order><<<step_nums, step_block, 0, stream>>>(kv, ncols, ncols_pad, (int) k, (int) j);
         }
-        int * out = k == ncols_pad ? dst : nullptr;
-        k_argsort_bitonic_chunk<order><<<chunk_nums, chunk_dims, shared_mem, stream>>>(x, kv, out, ncols, ncols_pad, chunk, k, k, false);
+        int * out = k == (int64_t) ncols_pad ? dst : nullptr;
+        k_argsort_bitonic_chunk<order><<<chunk_nums, chunk_dims, shared_mem, stream>>>(x, kv, out, ncols, ncols_pad, chunk, (uint32_t) k, (uint32_t) k, false);
     }
 }
 

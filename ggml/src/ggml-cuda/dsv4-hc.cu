@@ -1043,7 +1043,7 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
     {
         constexpr int V = hc_vec<T>::n;
         const int64_t sx0 = nbx0 / sizeof(T), sx1 = nbx1 / sizeof(T), sx2 = nbx2 / sizeof(T);
-        const int64_t sw0 = nbw0 / sizeof(T), sw1 = nbw1 / sizeof(T), sw2 = nbw2 / sizeof(T);
+        const int64_t sw0 = nbw0 / sizeof(T), sw2 = nbw2 / sizeof(T);
         const int64_t sd0 = nbd0 / sizeof(T), sd1 = nbd1 / sizeof(T);
         const bool w_ok = gated ? (sw0 == 1 && sw1 % V == 0 && sw2 % V == 0 && (uintptr_t) weights->data % 16 == 0) : true;
         // small token counts are latency bound: the scalar kernel spreads them over more blocks
@@ -1176,7 +1176,7 @@ static void dsv4_hc_post_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(grid_v, dim3(bs, 1, 1), 0, ctx.stream());
             auto kv = gated ? dsv4_hc_post_vec<true, T> : dsv4_hc_post_vec<false, T>;
             ggml_cuda_kernel_launch(kv, lp, (const T *) x->data, (const T *) residual->data, (const T *) post->data, (T *) dst->data,
-                    (int) n_embd, (int) hc, sx1, sr1, sr2, nbp0 / sizeof(T), nbp1 / sizeof(T), sd1, sd2, gate_in, gate_out);
+                    (int) n_embd, (int) hc, sx1, sr1, sr2, nbp0 / sizeof(T), sp1, sd1, sd2, gate_in, gate_out);
             return;
         }
     }

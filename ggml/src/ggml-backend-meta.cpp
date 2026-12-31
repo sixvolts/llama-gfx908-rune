@@ -3289,7 +3289,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             for (size_t i = 0; i < n_sub; i++) {
                 ggml_cgraph * cg = bcj.cgraphs[i].cgraph_main;
                 backend_ctx->whole_graph_subgraphs[j * n_sub + i] = cg;
-                if (i + 1 < n_sub && ggml_nelements(cg->nodes[cg->n_nodes - 1]) > 163840) {
+                if (cg == nullptr || cg->n_nodes <= 0) {
+                    all_small = false;
+                } else if (i + 1 < n_sub && ggml_nelements(cg->nodes[cg->n_nodes - 1]) > 163840) {
                     all_small = false;
                 }
             }
@@ -3322,6 +3324,10 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         for (size_t i = 0; i < n_ar; i++) {
             for (size_t j = 0; j < n_backends; j++) {
                 ggml_cgraph * cgraph_ij = backend_ctx->backend_configs[j].cgraphs[i].cgraph_main;
+                if (cgraph_ij == nullptr || cgraph_ij->n_nodes <= 0) {
+                    all_small = false;
+                    continue;
+                }
                 ggml_tensor * node_ij = cgraph_ij->nodes[cgraph_ij->n_nodes - 1];
                 backend_ctx->ar_tensors_flat[i * n_backends + j] = node_ij;
                 if (ggml_nelements(node_ij) > 163840) {
@@ -3345,12 +3351,19 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             if (backend_ctx->comm_ctx) {
                 std::vector<ggml_tensor *> nodes;
                 nodes.reserve(n_backends);
+                bool valid_nodes = true;
                 for (size_t j = 0; j < n_backends; j++) {
                     auto & bcj = backend_ctx->backend_configs[j];
                     ggml_cgraph * cgraph_ij = bcj.cgraphs[i].cgraph_main;
+                    if (cgraph_ij == nullptr || cgraph_ij->n_nodes <= 0) {
+                        valid_nodes = false;
+                        break;
+                    }
                     nodes.push_back(cgraph_ij->nodes[cgraph_ij->n_nodes-1]);
                 }
-                backend_allreduce_success = backend_ctx->comm_allreduce(backend_ctx->comm_ctx, nodes.data());
+                if (valid_nodes) {
+                    backend_allreduce_success = backend_ctx->comm_allreduce(backend_ctx->comm_ctx, nodes.data());
+                }
             }
 
             if (!backend_allreduce_success) {
@@ -3527,6 +3540,11 @@ static bool ggml_backend_meta_cpy_tensor_async(
         for (size_t j = 0; j < n_dst; j++) {
             slot.h2d_done[j] = ggml_backend_event_new(ggml_backend_get_device(dst_bes[j]));
             if (slot.h2d_done[j] == nullptr) {
+                for (size_t k = 0; k < j; k++) {
+                    ggml_backend_event_free(slot.h2d_done[k]);
+                }
+                slot.h2d_done.clear();
+                slot.h2d_recorded.clear();
                 return false;
             }
         }

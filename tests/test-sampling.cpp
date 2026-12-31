@@ -16,6 +16,14 @@
 #include <vector>
 
 extern struct llama_sampler * llama_sampler_init_dry_testing(float dry_multiplier, float dry_base, int32_t dry_allowed_length, int32_t dry_penalty_last_n, const std::vector<std::vector<llama_token>>& seq_breakers);
+extern void common_sampler_test_fast_path_nemochonk(
+        const common_params_sampling & params,
+        const float * logits,
+        int32_t n_vocab,
+        int32_t n_suppress,
+        std::vector<llama_token_data> & out_cur,
+        bool * out_used_fast_greedy,
+        bool * out_used_fast_topk);
 
 static void dump(const llama_token_data_array * cur_p) {
     for (size_t i = 0; i < cur_p->size; i++) {
@@ -440,6 +448,148 @@ static void test_perf() {
     BENCH(llama_sampler_init_xtc    (1.0f, 0.1f, 1, 1),       data, 32);
 }
 
+static void test_fast_greedy_and_topk_regression() {
+    std::mt19937 rng(12345);
+    std::normal_distribution<float> nd(0.0f, 3.0f);
+
+    // N-3 regression: temp=0 with non-monotone samplers AFTER top_p/top_k MUST NOT enable can_fast_greedy
+    {
+        std::vector<float> logits(257, 0.0f);
+        logits[42] = 5.0f;
+        logits[99] = 4.0f;
+
+        // 1) {TOP_P, PENALTIES, TEMPERATURE} with repeat_penalty > 1.0
+        {
+            common_params_sampling p;
+            p.temp           = 0.0f;
+            p.top_k          = 0;
+            p.penalty_repeat = 2.0f;
+            p.samplers       = { COMMON_SAMPLER_TYPE_TOP_P, COMMON_SAMPLER_TYPE_PENALTIES, COMMON_SAMPLER_TYPE_TEMPERATURE };
+            std::vector<llama_token_data> out;
+            bool fg = true, fk = true;
+            common_sampler_test_fast_path_nemochonk(p, logits.data(), (int32_t) logits.size(), 0, out, &fg, &fk);
+            GGML_ASSERT(!fg && !fk);
+            GGML_ASSERT(out.size() == logits.size());
+        }
+
+        // 2) {TOP_K(100), PENALTIES, TEMPERATURE} with frequency penalty != 0
+        {
+            common_params_sampling p;
+            p.temp         = 0.0f;
+            p.top_k        = 100;
+            p.penalty_freq = 1.5f;
+            p.samplers     = { COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_PENALTIES, COMMON_SAMPLER_TYPE_TEMPERATURE };
+            std::vector<llama_token_data> out;
+            bool fg = true, fk = true;
+            common_sampler_test_fast_path_nemochonk(p, logits.data(), (int32_t) logits.size(), 0, out, &fg, &fk);
+            GGML_ASSERT(!fg && !fk);
+        }
+
+        // 3) {TOP_P, DRY, TEMPERATURE} with dry_multiplier > 0
+        {
+            common_params_sampling p;
+            p.temp           = 0.0f;
+            p.dry_multiplier = 2.0f;
+            p.samplers       = { COMMON_SAMPLER_TYPE_TOP_P, COMMON_SAMPLER_TYPE_DRY, COMMON_SAMPLER_TYPE_TEMPERATURE };
+            std::vector<llama_token_data> out;
+            bool fg = true, fk = true;
+            common_sampler_test_fast_path_nemochonk(p, logits.data(), (int32_t) logits.size(), 0, out, &fg, &fk);
+            GGML_ASSERT(!fg && !fk);
+        }
+
+        // 4) {TOP_P, TOP_N_SIGMA, TEMPERATURE} with top_n_sigma > 0
+        {
+            common_params_sampling p;
+            p.temp        = 0.0f;
+            p.top_n_sigma = 1.0f;
+            p.samplers    = { COMMON_SAMPLER_TYPE_TOP_P, COMMON_SAMPLER_TYPE_TOP_N_SIGMA, COMMON_SAMPLER_TYPE_TEMPERATURE };
+            std::vector<llama_token_data> out;
+            bool fg = true, fk = true;
+            common_sampler_test_fast_path_nemochonk(p, logits.data(), (int32_t) logits.size(), 0, out, &fg, &fk);
+            GGML_ASSERT(!fg && !fk);
+        }
+
+        // 5) Clean greedy (default penalties/DRY/top_n_sigma off) SHOULD enable can_fast_greedy
+        {
+            common_params_sampling p;
+            p.temp     = 0.0f;
+            p.top_k    = 40;
+            p.samplers = { COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_TOP_P, COMMON_SAMPLER_TYPE_MIN_P, COMMON_SAMPLER_TYPE_TEMPERATURE };
+            std::vector<llama_token_data> out;
+            bool fg = false, fk = true;
+            common_sampler_test_fast_path_nemochonk(p, logits.data(), (int32_t) logits.size(), 0, out, &fg, &fk);
+            GGML_ASSERT(fg && !fk);
+            GGML_ASSERT(out.size() == 1 && out[0].id == 42);
+        }
+    }
+
+    // Verify fast_argmax_avx2 and fast_topk_avx2 parity against reference across non-%8 sizes, ties, -inf, and NaN
+    for (int32_t n : { 1, 7, 17, 259, 4099 }) {
+        std::vector<float> logits(n);
+        for (int rep = 0; rep < 8; ++rep) {
+            for (int32_t i = 0; i < n; ++i) {
+                float v = nd(rng);
+                if (rep % 2 == 1) {
+                    v = std::round(2.0f * v) / 2.0f; // ties
+                }
+                logits[i] = v;
+            }
+            if (rep == 2 && n > 10) {
+                logits[3] = std::numeric_limits<float>::quiet_NaN();
+                logits[n - 1] = -INFINITY;
+            }
+
+            // Reference argmax (ignoring NaN, lowest id wins ties)
+            llama_token ref_best = 0;
+            float ref_max = -INFINITY;
+            bool found = false;
+            for (int32_t i = 0; i < n; ++i) {
+                if (!std::isnan(logits[i]) && (!found || logits[i] > ref_max)) {
+                    ref_max = logits[i];
+                    ref_best = i;
+                    found = true;
+                }
+            }
+
+            common_params_sampling pg;
+            pg.temp     = 0.0f;
+            pg.samplers = { COMMON_SAMPLER_TYPE_TOP_P, COMMON_SAMPLER_TYPE_TEMPERATURE };
+            std::vector<llama_token_data> out_g;
+            bool fg = false, fk = false;
+            common_sampler_test_fast_path_nemochonk(pg, logits.data(), n, 0, out_g, &fg, &fk);
+            GGML_ASSERT(fg && out_g.size() == 1);
+            GGML_ASSERT(out_g[0].id == ref_best);
+
+            for (int32_t k : { 1, 5, 16, 40, 64 }) {
+                if (k >= n) {
+                    continue;
+                }
+                common_params_sampling pk;
+                pk.temp     = 0.7f;
+                pk.top_k    = k;
+                pk.samplers = { COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_TEMPERATURE };
+                std::vector<llama_token_data> out_k;
+                fg = false;
+                fk = false;
+                common_sampler_test_fast_path_nemochonk(pk, logits.data(), n, 0, out_k, &fg, &fk);
+                GGML_ASSERT(!fg && fk && (int32_t) out_k.size() == k);
+
+                std::vector<llama_token_data> ref_all(n);
+                for (int32_t i = 0; i < n; ++i) {
+                    const float v = std::isnan(logits[i]) ? -INFINITY : logits[i];
+                    ref_all[i] = { i, v, 0.0f };
+                }
+                std::sort(ref_all.begin(), ref_all.end(), [](const llama_token_data & a, const llama_token_data & b) {
+                    return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
+                });
+                ref_all.resize(k);
+                GGML_ASSERT(same_token_data(out_k, ref_all));
+            }
+        }
+    }
+    printf("test_fast_greedy_and_topk_regression OK\n");
+}
+
 int main(void) {
     ggml_time_init();
 
@@ -530,6 +680,7 @@ int main(void) {
     test_sampler_queue(10000, "mpk", 100, 0.8f, 0.1f);
 
     test_top_k_logits();
+    test_fast_greedy_and_topk_regression();
 
     printf("OK\n");
 

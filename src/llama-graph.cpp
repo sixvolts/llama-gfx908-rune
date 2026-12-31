@@ -4853,6 +4853,9 @@ int32_t llm_graph_context::mtp_shortlist_top_k() const {
         cparams.embeddings || samplers.empty() || res->t_logits == nullptr) {
         return 0;
     }
+    if ((loras != nullptr && !loras->empty()) || hdmd != nullptr) {
+        return 0;
+    }
     ggml_tensor * mm = unwrap_logits_mul_mat(res->t_logits, (int64_t) model.vocab.n_tokens());
     if (mm == nullptr) {
         return 0;

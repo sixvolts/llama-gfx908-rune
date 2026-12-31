@@ -1,0 +1,547 @@
+// Comprehensive HIP + CPU regression & parity test suite for diverged NemoChonk / rune kernels.
+// Runs on CPU + 1 GPU (HIP_VISIBLE_DEVICES=1 safe while prod is idle).
+#include "ggml.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+#include "llama.h"
+#include "sampling.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <numeric>
+#include <random>
+#include <vector>
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL at %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        return 1; \
+    } \
+} while (0)
+
+static ggml_backend_t init_gpu_backend() {
+    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!dev) {
+        return nullptr;
+    }
+    return ggml_backend_dev_init(dev, nullptr);
+}
+
+static void * cstr_tag(const char * s) {
+    void * p = nullptr;
+    std::memcpy(&p, &s, sizeof(p));
+    return p;
+}
+
+static std::vector<uint8_t> quantize_random(ggml_type type, int64_t K, int64_t V, uint32_t seed, std::vector<float> & out_f32) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+    out_f32.resize((size_t) K * V);
+    for (float & v : out_f32) {
+        v = nd(rng);
+    }
+    const size_t row_bytes = ggml_row_size(type, K);
+    std::vector<uint8_t> q(row_bytes * V);
+    ggml_quantize_chunk(type, out_f32.data(), q.data(), 0, V, K, nullptr);
+    return q;
+}
+
+// 1. MTP 3-bit shortlist + Joint DSpark 2-bit Markov shortlist + CPU rejection
+static int test_mtp_and_dspark_shortlist(ggml_backend_t gpu, ggml_backend_t cpu) {
+    printf("  [1] MTP 3-bit shortlist + Joint DSpark 2-bit Markov shortlist + CPU reject...\n");
+    ggml_backend_dev_t gpu_dev = ggml_backend_get_device(gpu);
+    ggml_backend_dev_t cpu_dev = ggml_backend_get_device(cpu);
+    ggml_backend_buffer_type_t gpu_buft = ggml_backend_dev_buffer_type(gpu_dev);
+
+    // 1a. 3-bit shortlist across Q8_0, Q6_K, Q4_K
+    const ggml_type types[] = { GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_Q4_K };
+    for (ggml_type wt : types) {
+        const int64_t K = (wt == GGML_TYPE_Q8_0) ? 4096 : 512;
+        const int64_t V = 32771;
+        const int64_t V_limit = 32768;
+        const int64_t n_waves = (V + 255) / 256;
+        const int64_t V_pad   = n_waves * 256;
+        const int64_t n_words = K / 32;
+
+        std::vector<float> w_f32;
+        auto w_q = quantize_random(wt, K, V, 100 + (uint32_t) wt, w_f32);
+
+        const size_t pool_sz = ggml_tensor_overhead() * 40 + ggml_graph_overhead() * 8;
+        ggml_init_params p = { pool_sz, nullptr, true };
+        ggml_context * ctx = ggml_init(p);
+
+        ggml_tensor * w   = ggml_new_tensor_2d(ctx, wt, K, V);
+        ggml_tensor * tbl = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, V_pad, n_words + 1);
+        ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, gpu_buft);
+        ggml_backend_tensor_set(w, w_q.data(), 0, w_q.size());
+
+        {
+            ggml_context * bctx = ggml_init(p);
+            ggml_tensor * args[1] = { w };
+            ggml_tensor * bop = ggml_custom_4d(bctx, GGML_TYPE_I32, V_pad, n_words + 1, 1, 1,
+                args, 1, nullptr, 1, cstr_tag("ggml_internal_mtp_sign_build"));
+            CHECK(ggml_backend_dev_supports_op(gpu_dev, bop));
+            CHECK(!ggml_backend_dev_supports_op(cpu_dev, bop));
+            bop->data = tbl->data; bop->buffer = tbl->buffer;
+            ggml_cgraph * gf = ggml_new_graph(bctx);
+            ggml_build_forward_expand(gf, bop);
+            CHECK(ggml_backend_graph_compute(gpu, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_synchronize(gpu);
+            ggml_free(bctx);
+        }
+
+        const int N = 4;
+        const int k_top = 10;
+        const int k_per_wave = 2;
+        const int64_t M = n_waves * k_per_wave;
+
+        ggml_context * rctx = ggml_init(p);
+        ggml_tensor * x = ggml_new_tensor_2d(rctx, GGML_TYPE_F32, K, N);
+        ggml_tensor * full = ggml_mul_mat(rctx, w, x);
+
+        ggml_tensor * s1_args[2] = { tbl, x };
+        ggml_tensor * ids = ggml_custom_4d(rctx, GGML_TYPE_I32, M, N, 1, 1,
+            s1_args, 2, nullptr, 1, cstr_tag("ggml_internal_mtp_sign_shortlist"));
+        ids->op_params[GGML_INTERNAL_OP_PARAMS + 0] = (int32_t) V_limit;
+        ids->op_params[GGML_INTERNAL_OP_PARAMS + 1] = k_per_wave;
+        ids->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 0;
+
+        ggml_tensor * s2_args[3] = { w, x, ids };
+        ggml_tensor * slog = ggml_custom_4d(rctx, GGML_TYPE_F32, M, N, 1, 1,
+            s2_args, 3, nullptr, 1, cstr_tag("ggml_internal_mtp_gather_gemv"));
+
+        ggml_tensor * s3_args[2] = { slog, ids };
+        ggml_tensor * ptk = ggml_custom_4d(rctx, GGML_TYPE_F32, 2 * k_top, N, 1, 1,
+            s3_args, 2, nullptr, 1, cstr_tag("ggml_internal_mtp_shortlist_topk"));
+        ptk->op_params[GGML_INTERNAL_OP_PARAMS + 0] = k_top;
+
+        ggml_tensor * s4_args[1] = { ptk };
+        ggml_tensor * itk = ggml_custom_4d(rctx, GGML_TYPE_I32, k_top, N, 1, 1,
+            s4_args, 1, nullptr, 1, cstr_tag("ggml_internal_mtp_unpack_topk_ids"));
+
+        ggml_backend_buffer_t rbuf = ggml_backend_alloc_ctx_tensors_from_buft(rctx, gpu_buft);
+
+        std::mt19937 rng(42 + (uint32_t) wt);
+        std::normal_distribution<float> nd(0.0f, 0.05f);
+        std::vector<float> x_h((size_t) K * N);
+        for (int r = 0; r < N; ++r) {
+            const int target_row = (r * 137 + 19) % (int) V_limit;
+            for (int c = 0; c < K; ++c) {
+                if (r == 2) x_h[(size_t) r * K + c] = 0.0f;
+                else if (r == 3 && c < 4) x_h[(size_t) r * K + c] = std::numeric_limits<float>::quiet_NaN();
+                else x_h[(size_t) r * K + c] = w_f32[(size_t) target_row * K + c] + nd(rng);
+            }
+        }
+        ggml_backend_tensor_set(x, x_h.data(), 0, x_h.size() * sizeof(float));
+
+        ggml_cgraph * gf_ref = ggml_new_graph(rctx);
+        ggml_build_forward_expand(gf_ref, full);
+        CHECK(ggml_backend_graph_compute(gpu, gf_ref) == GGML_STATUS_SUCCESS);
+
+        ggml_cgraph * gf_sl = ggml_new_graph(rctx);
+        ggml_build_forward_expand(gf_sl, ptk);
+        ggml_build_forward_expand(gf_sl, itk);
+        CHECK(ggml_backend_graph_compute(gpu, gf_sl) == GGML_STATUS_SUCCESS);
+        ggml_backend_synchronize(gpu);
+
+        std::vector<float> ref_l((size_t) V * N);
+        std::vector<float> got_l((size_t) 2 * k_top * N);
+        std::vector<int32_t> got_i((size_t) k_top * N);
+        ggml_backend_tensor_get(full, ref_l.data(), 0, ref_l.size() * sizeof(float));
+        ggml_backend_tensor_get(ptk, got_l.data(), 0, got_l.size() * sizeof(float));
+        ggml_backend_tensor_get(itk, got_i.data(), 0, got_i.size() * sizeof(int32_t));
+
+        for (int r = 0; r < N; ++r) {
+            for (int j = 0; j < k_top; ++j) {
+                CHECK(got_i[r * k_top + j] >= 0 && got_i[r * k_top + j] < V_limit);
+                if (r < 2) {
+                    const float diff = fabsf(got_l[r * (2 * k_top) + j] - ref_l[(size_t) r * V + got_i[r * k_top + j]]);
+                    CHECK(diff < (wt == GGML_TYPE_Q8_0 ? 0.15f : 0.35f));
+                }
+            }
+            if (r < 2) {
+                CHECK(got_i[r * k_top + 0] == (r * 137 + 19) % (int) V_limit);
+            }
+        }
+
+        // 1b. Joint DSpark 2-bit Markov test (on Q8_0 w + F16 markov_w2 + F32 bias, V_markov < V)
+        if (wt == GGML_TYPE_Q8_0) {
+            const int64_t R = 256;
+            const int64_t V_m = 32700;
+            const int64_t m_words = R / 32;
+            std::vector<float> m2_f32;
+            auto m2_q = quantize_random(GGML_TYPE_F16, R, V_m, 999, m2_f32);
+            std::vector<float> b2_h((size_t) V_m, 0.1f);
+            b2_h[19] = 3.0f;
+
+            ggml_context * dctx = ggml_init(p);
+            ggml_tensor * w_m2 = ggml_new_tensor_2d(dctx, GGML_TYPE_F16, R, V_m);
+            ggml_tensor * b_m2 = ggml_new_tensor_1d(dctx, GGML_TYPE_F32, V_m);
+            ggml_tensor * m_tbl = ggml_new_tensor_2d(dctx, GGML_TYPE_I32, V_pad, 2 * m_words + 3);
+            ggml_tensor * m_in  = ggml_new_tensor_2d(dctx, GGML_TYPE_F32, R, 2);
+            ggml_tensor * x2    = ggml_new_tensor_2d(dctx, GGML_TYPE_F32, K, 2);
+
+            ggml_tensor * sc_args[2] = { tbl, x2 };
+            ggml_tensor * approx_base = ggml_custom_4d(dctx, GGML_TYPE_F16, V_pad, 2, 1, 1,
+                sc_args, 2, nullptr, 1, cstr_tag("ggml_internal_mtp_sign_scores"));
+            approx_base->op_params[GGML_INTERNAL_OP_PARAMS + 0] = (int32_t) V_m;
+            approx_base->op_params[GGML_INTERNAL_OP_PARAMS + 1] = 0;
+            CHECK(ggml_backend_dev_supports_op(gpu_dev, approx_base));
+            CHECK(!ggml_backend_dev_supports_op(cpu_dev, approx_base));
+
+            ggml_tensor * j_args[3] = { m_tbl, m_in, approx_base };
+            ggml_tensor * j_ids = ggml_custom_4d(dctx, GGML_TYPE_I32, M, 2, 1, 1,
+                j_args, 3, nullptr, 1, cstr_tag("ggml_internal_dspark_joint_shortlist"));
+            j_ids->op_params[GGML_INTERNAL_OP_PARAMS + 0] = (int32_t) V_m;
+            j_ids->op_params[GGML_INTERNAL_OP_PARAMS + 1] = k_per_wave;
+            CHECK(ggml_backend_dev_supports_op(gpu_dev, j_ids));
+            CHECK(!ggml_backend_dev_supports_op(cpu_dev, j_ids));
+
+            ggml_backend_buffer_t dbuf = ggml_backend_alloc_ctx_tensors_from_buft(dctx, gpu_buft);
+            ggml_backend_tensor_set(w_m2, m2_q.data(), 0, m2_q.size());
+            ggml_backend_tensor_set(b_m2, b2_h.data(), 0, b2_h.size() * sizeof(float));
+            ggml_backend_tensor_set(x2, x_h.data(), 0, (size_t) K * 2 * sizeof(float));
+            std::vector<float> m_h((size_t) R * 2);
+            for (int c = 0; c < R; ++c) {
+                m_h[c]     = m2_f32[(size_t) 19 * R + c];
+                m_h[R + c] = m2_f32[(size_t) 156 * R + c];
+            }
+            ggml_backend_tensor_set(m_in, m_h.data(), 0, m_h.size() * sizeof(float));
+
+            // Build markov table
+            {
+                ggml_context * mbctx = ggml_init(p);
+                ggml_tensor * margs[2] = { w_m2, b_m2 };
+                ggml_tensor * mbop = ggml_custom_4d(mbctx, GGML_TYPE_I32, V_pad, 2 * m_words + 3, 1, 1,
+                    margs, 2, nullptr, 1, cstr_tag("ggml_internal_dspark_markov_build"));
+                CHECK(ggml_backend_dev_supports_op(gpu_dev, mbop));
+                mbop->data = m_tbl->data; mbop->buffer = m_tbl->buffer;
+                ggml_cgraph * gf = ggml_new_graph(mbctx);
+                ggml_build_forward_expand(gf, mbop);
+                CHECK(ggml_backend_graph_compute(gpu, gf) == GGML_STATUS_SUCCESS);
+                ggml_backend_synchronize(gpu);
+                ggml_free(mbctx);
+            }
+
+            ggml_cgraph * jgf = ggml_new_graph(dctx);
+            ggml_build_forward_expand(jgf, j_ids);
+            CHECK(ggml_backend_graph_compute(gpu, jgf) == GGML_STATUS_SUCCESS);
+            ggml_backend_synchronize(gpu);
+
+            std::vector<int32_t> jids_h((size_t) M * 2);
+            ggml_backend_tensor_get(j_ids, jids_h.data(), 0, jids_h.size() * sizeof(int32_t));
+            bool found19 = false, found156 = false;
+            for (int64_t i = 0; i < M; ++i) {
+                CHECK(jids_h[i] >= 0 && jids_h[i] < V_m);
+                CHECK(jids_h[M + i] >= 0 && jids_h[M + i] < V_m);
+                if (jids_h[i] == 19) found19 = true;
+                if (jids_h[M + i] == 156) found156 = true;
+            }
+            CHECK(found19 && found156);
+
+            ggml_backend_buffer_free(dbuf);
+            ggml_free(dctx);
+        }
+
+        ggml_backend_buffer_free(rbuf);
+        ggml_free(rctx);
+        ggml_backend_buffer_free(wbuf);
+        ggml_free(ctx);
+    }
+    return 0;
+}
+
+// 2. Guards CRITICAL N-2: broadcast dsv4_hc_pre/post (weights->ne[1]==1, post->ne[1]==1) F32 & BF16
+static int test_dsv4_hc_broadcast(ggml_backend_t gpu, ggml_backend_t cpu) {
+    printf("  [2] Broadcast dsv4_hc_pre & dsv4_hc_post (ne[1]==1, n_tokens=64, hc=3/4, F32 & BF16) (N-2)...\n");
+    ggml_backend_buffer_type_t gpu_buft = ggml_backend_dev_buffer_type(ggml_backend_get_device(gpu));
+    ggml_backend_buffer_type_t cpu_buft = ggml_backend_dev_buffer_type(ggml_backend_get_device(cpu));
+
+    const ggml_type dtypes[] = { GGML_TYPE_F32, GGML_TYPE_BF16 };
+    const int64_t hcs[] = { 3, 4 };
+    for (ggml_type dt : dtypes) {
+        for (int64_t hc : hcs) {
+            const int64_t n_embd = 256, n_tok = 64;
+            std::mt19937 rng(2200 + (uint32_t) dt * 10 + (uint32_t) hc);
+            std::normal_distribution<float> nd(0.0f, 0.5f);
+            std::vector<float> xf(n_embd * hc * n_tok), wf(hc), resf(n_embd * hc * n_tok), pf(hc);
+            for (float & v : xf) v = nd(rng);
+            for (float & v : wf) v = nd(rng);
+            for (float & v : resf) v = nd(rng);
+            for (float & v : pf) v = nd(rng);
+
+            auto pack = [&](const std::vector<float> & src) {
+                std::vector<uint8_t> out(src.size() * ggml_type_size(dt));
+                if (dt == GGML_TYPE_F32) {
+                    std::memcpy(out.data(), src.data(), out.size());
+                } else {
+                    auto * dst = (ggml_bf16_t *) out.data();
+                    for (size_t i = 0; i < src.size(); ++i) dst[i] = ggml_fp32_to_bf16(src[i]);
+                }
+                return out;
+            };
+            auto unpack = [&](const std::vector<uint8_t> & src) {
+                std::vector<float> out(src.size() / ggml_type_size(dt));
+                if (dt == GGML_TYPE_F32) {
+                    std::memcpy(out.data(), src.data(), src.size());
+                } else {
+                    const auto * s = (const ggml_bf16_t *) src.data();
+                    for (size_t i = 0; i < out.size(); ++i) out[i] = ggml_bf16_to_fp32(s[i]);
+                }
+                return out;
+            };
+
+            auto xb = pack(xf), wb = pack(wf), resb = pack(resf), pb = pack(pf);
+            ggml_init_params p = { ggml_tensor_overhead() * 16 + ggml_graph_overhead() * 2, nullptr, true };
+            auto run_hc = [&](ggml_backend_t be, ggml_backend_buffer_type_t buft) {
+                ggml_context * ctx = ggml_init(p);
+                ggml_tensor * x = ggml_new_tensor_3d(ctx, dt, n_embd, hc, n_tok);
+                ggml_tensor * w = ggml_new_tensor_2d(ctx, dt, hc, 1); // broadcast!
+                ggml_tensor * pre = ggml_dsv4_hc_pre(ctx, x, w);
+                ggml_tensor * res = ggml_new_tensor_3d(ctx, dt, n_embd, hc, n_tok);
+                ggml_tensor * pw  = ggml_new_tensor_2d(ctx, dt, hc, 1); // broadcast!
+                ggml_tensor * post = ggml_dsv4_hc_post(ctx, pre, res, pw, nullptr);
+                ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+                ggml_backend_tensor_set(x, xb.data(), 0, xb.size());
+                ggml_backend_tensor_set(w, wb.data(), 0, wb.size());
+                ggml_backend_tensor_set(res, resb.data(), 0, resb.size());
+                ggml_backend_tensor_set(pw, pb.data(), 0, pb.size());
+                ggml_cgraph * gf = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, post);
+                ggml_status st = ggml_backend_graph_compute(be, gf);
+                GGML_ASSERT(st == GGML_STATUS_SUCCESS);
+                ggml_backend_synchronize(be);
+                std::vector<uint8_t> raw(ggml_nbytes(post));
+                ggml_backend_tensor_get(post, raw.data(), 0, raw.size());
+                ggml_backend_buffer_free(buf);
+                ggml_free(ctx);
+                return unpack(raw);
+            };
+            auto og = run_hc(gpu, gpu_buft);
+            auto oc = run_hc(cpu, cpu_buft);
+            float max_err = 0.0f;
+            for (size_t i = 0; i < og.size(); ++i) max_err = std::max(max_err, fabsf(og[i] - oc[i]));
+            CHECK(max_err < (dt == GGML_TYPE_F32 ? 1e-4f : 0.05f));
+        }
+    }
+    return 0;
+}
+
+// 3. Wide HIP argsort
+static int test_argsort_wide(ggml_backend_t gpu) {
+    printf("  [3] Wide HIP argsort (ncols=1025/2048/4096/32768, nrows=4, ASC/DESC)...\n");
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(ggml_backend_get_device(gpu));
+    const int64_t ncols_list[] = { 1025, 2048, 4096, 32768, 32769 };
+    for (int64_t ncols : ncols_list) {
+        const int64_t nrows = 4;
+        std::mt19937 rng(314 + (uint32_t) ncols);
+        std::uniform_real_distribution<float> ud(-1000.0f, 1000.0f);
+        std::vector<float> x_h((size_t) ncols * nrows);
+        for (float & v : x_h) v = ud(rng);
+        for (ggml_sort_order ord : { GGML_SORT_ORDER_ASC, GGML_SORT_ORDER_DESC }) {
+            ggml_init_params p = { ggml_tensor_overhead() * 8 + ggml_graph_overhead(), nullptr, true };
+            ggml_context * ctx = ggml_init(p);
+            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ncols, nrows);
+            ggml_tensor * y = ggml_argsort(ctx, x, ord);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+            ggml_backend_tensor_set(x, x_h.data(), 0, x_h.size() * sizeof(float));
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, y);
+            CHECK(ggml_backend_graph_compute(gpu, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_synchronize(gpu);
+            std::vector<int32_t> idx((size_t) ncols * nrows);
+            ggml_backend_tensor_get(y, idx.data(), 0, idx.size() * sizeof(int32_t));
+            for (int64_t r = 0; r < nrows; ++r) {
+                const float * row = x_h.data() + (size_t) r * ncols;
+                const int32_t * ri = idx.data() + (size_t) r * ncols;
+                std::vector<uint8_t> seen((size_t) ncols, 0);
+                for (int64_t c = 0; c < ncols; ++c) {
+                    CHECK(ri[c] >= 0 && ri[c] < ncols);
+                    CHECK(!seen[ri[c]]);
+                    seen[ri[c]] = 1;
+                    if (c > 0) {
+                        if (ord == GGML_SORT_ORDER_ASC) CHECK(row[ri[c - 1]] <= row[ri[c]]);
+                        else CHECK(row[ri[c - 1]] >= row[ri[c]]);
+                    }
+                }
+            }
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+        }
+    }
+    return 0;
+}
+
+// 4. mmq-few MXFP4/Q8_0/Q6_K + GGML_HINT_DRAFT_HEAD CPU fallback safety
+static int test_mmq_few_and_cpu_hint(ggml_backend_t gpu, ggml_backend_t cpu) {
+    printf("  [4] mmq-few (MXFP4/Q8_0/Q6_K, n=3..16) + CPU GGML_HINT_DRAFT_HEAD fallback...\n");
+    ggml_backend_buffer_type_t gpu_buft = ggml_backend_dev_buffer_type(ggml_backend_get_device(gpu));
+    ggml_backend_buffer_type_t cpu_buft = ggml_backend_dev_buffer_type(ggml_backend_get_device(cpu));
+
+    for (ggml_type wt : { GGML_TYPE_MXFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K }) {
+        const int64_t K = 512, M = 256;
+        std::vector<float> w_f32;
+        auto w_q = quantize_random(wt, K, M, 400 + (uint32_t) wt, w_f32);
+        for (int64_t N : { 3, 5, 8, 16 }) {
+            std::mt19937 rng(450 + (uint32_t) N);
+            std::normal_distribution<float> nd(0.0f, 0.25f);
+            std::vector<float> x_h((size_t) K * N);
+            for (float & v : x_h) v = nd(rng);
+
+            ggml_init_params p = { ggml_tensor_overhead() * 16 + ggml_graph_overhead() * 2, nullptr, true };
+            auto run_mm = [&](ggml_backend_t be, ggml_backend_buffer_type_t buft, bool set_draft_hint) {
+                ggml_context * ctx = ggml_init(p);
+                ggml_tensor * w = ggml_new_tensor_2d(ctx, wt, K, M);
+                ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, N);
+                ggml_tensor * y = ggml_mul_mat(ctx, w, x);
+                if (set_draft_hint) {
+                    ggml_mul_mat_set_hint(y, GGML_HINT_DRAFT_HEAD);
+                }
+                ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+                ggml_backend_tensor_set(w, w_q.data(), 0, w_q.size());
+                ggml_backend_tensor_set(x, x_h.data(), 0, x_h.size() * sizeof(float));
+                ggml_cgraph * gf = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, y);
+                ggml_status st = ggml_backend_graph_compute(be, gf);
+                GGML_ASSERT(st == GGML_STATUS_SUCCESS);
+                ggml_backend_synchronize(be);
+                std::vector<float> out((size_t) M * N);
+                ggml_backend_tensor_get(y, out.data(), 0, out.size() * sizeof(float));
+                ggml_backend_buffer_free(buf);
+                ggml_free(ctx);
+                return out;
+            };
+            auto og = run_mm(gpu, gpu_buft, false);
+            auto oc = run_mm(cpu, cpu_buft, wt == GGML_TYPE_Q8_0 && N == 3); // also tests CPU DRAFT_HEAD hint!
+            float max_err = 0.0f;
+            for (size_t i = 0; i < og.size(); ++i) max_err = std::max(max_err, fabsf(og[i] - oc[i]));
+            CHECK(max_err < 0.08f);
+        }
+    }
+    return 0;
+}
+
+// 5. Non-square GDN (S_k=128, S_v=64, r=3) + Lightning Indexer nh=8
+static int test_nonsquare_gdn_and_li_nh8(ggml_backend_t gpu, ggml_backend_t cpu) {
+    printf("  [5] Non-square GDN (S_k=128, S_v=64, r=3) + Lightning Indexer (nh=8)...\n");
+    ggml_backend_buffer_type_t gpu_buft = ggml_backend_dev_buffer_type(ggml_backend_get_device(gpu));
+    ggml_backend_buffer_type_t cpu_buft = ggml_backend_dev_buffer_type(ggml_backend_get_device(cpu));
+
+    // 5a. Non-square GDN
+    for (int64_t n_tok : { 1, 3, 48 }) {
+        const int64_t S_k = 128, S_v = 64, H_k = 2, H_v = 4, n_seq = 1;
+        std::mt19937 rng(700 + (uint32_t) n_tok);
+        std::normal_distribution<float> nd(0.0f, 0.1f);
+        std::vector<float> qh(S_k * H_k * n_tok), kh(S_k * H_k * n_tok), vh(S_v * H_v * n_tok);
+        std::vector<float> gh(H_v * n_tok), bh(H_v * n_tok), sh(S_k * S_v * H_v);
+        for (float & v : qh) v = nd(rng);
+        for (float & v : kh) v = nd(rng);
+        for (float & v : vh) v = nd(rng);
+        for (float & v : gh) v = -fabsf(nd(rng));
+        for (float & v : bh) v = 0.25f + 0.1f * fabsf(nd(rng));
+        for (float & v : sh) v = nd(rng);
+
+        ggml_init_params p = { ggml_tensor_overhead() * 24 + ggml_graph_overhead() * 2, nullptr, true };
+        auto run_gdn = [&](ggml_backend_t be, ggml_backend_buffer_type_t buft) {
+            ggml_context * ctx = ggml_init(p);
+            ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_k, H_k, n_tok, n_seq);
+            ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_k, H_k, n_tok, n_seq);
+            ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_v, H_v, n_tok, n_seq);
+            ggml_tensor * g = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H_v, n_tok, n_seq);
+            ggml_tensor * b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H_v, n_tok, n_seq);
+            ggml_tensor * s = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S_k, S_v, H_v, n_seq);
+            ggml_tensor * y = ggml_gated_delta_net_ext(ctx, q, k, v, g, b, s, nullptr, nullptr, nullptr, nullptr, false);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+            ggml_backend_tensor_set(q, qh.data(), 0, qh.size() * sizeof(float));
+            ggml_backend_tensor_set(k, kh.data(), 0, kh.size() * sizeof(float));
+            ggml_backend_tensor_set(v, vh.data(), 0, vh.size() * sizeof(float));
+            ggml_backend_tensor_set(g, gh.data(), 0, gh.size() * sizeof(float));
+            ggml_backend_tensor_set(b, bh.data(), 0, bh.size() * sizeof(float));
+            ggml_backend_tensor_set(s, sh.data(), 0, sh.size() * sizeof(float));
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, y);
+            ggml_status st = ggml_backend_graph_compute(be, gf);
+            GGML_ASSERT(st == GGML_STATUS_SUCCESS);
+            ggml_backend_synchronize(be);
+            std::vector<float> out((size_t) ggml_nelements(y));
+            ggml_backend_tensor_get(y, out.data(), 0, out.size() * sizeof(float));
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return out;
+        };
+        auto og = run_gdn(gpu, gpu_buft);
+        auto oc = run_gdn(cpu, cpu_buft);
+        float max_err = 0.0f;
+        for (size_t i = 0; i < og.size(); ++i) max_err = std::max(max_err, fabsf(og[i] - oc[i]));
+        CHECK(max_err < 1e-3f);
+    }
+
+    // 5b. Lightning Indexer nh=8
+    for (int64_t n_batch : { 1, 4, 8 }) {
+        const int64_t D = 128, nh = 8, n_kv = 256;
+        std::mt19937 rng(800 + (uint32_t) n_batch);
+        std::normal_distribution<float> nd(0.0f, 0.3f);
+        std::vector<float> qh(D * nh * n_batch), kh(D * n_kv), wh(nh * n_batch);
+        for (float & v : qh) v = nd(rng);
+        for (float & v : kh) v = nd(rng);
+        for (float & v : wh) v = 0.25f;
+        std::vector<ggml_fp16_t> mh(n_kv * n_batch, ggml_fp32_to_fp16(0.0f));
+
+        ggml_init_params p = { ggml_tensor_overhead() * 16 + ggml_graph_overhead() * 2, nullptr, true };
+        auto run_li = [&](ggml_backend_t be, ggml_backend_buffer_type_t buft) {
+            ggml_context * ctx = ggml_init(p);
+            ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, nh, n_batch, 1);
+            ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, 1, n_kv, 1);
+            ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, nh, n_batch, 1, 1);
+            ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, n_batch, 1, 1);
+            ggml_tensor * y = ggml_lightning_indexer(ctx, q, k, w, m);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+            ggml_backend_tensor_set(q, qh.data(), 0, qh.size() * sizeof(float));
+            ggml_backend_tensor_set(k, kh.data(), 0, kh.size() * sizeof(float));
+            ggml_backend_tensor_set(w, wh.data(), 0, wh.size() * sizeof(float));
+            ggml_backend_tensor_set(m, mh.data(), 0, mh.size() * sizeof(ggml_fp16_t));
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, y);
+            ggml_status st = ggml_backend_graph_compute(be, gf);
+            GGML_ASSERT(st == GGML_STATUS_SUCCESS);
+            ggml_backend_synchronize(be);
+            std::vector<float> out((size_t) n_kv * n_batch);
+            ggml_backend_tensor_get(y, out.data(), 0, out.size() * sizeof(float));
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return out;
+        };
+        auto og = run_li(gpu, gpu_buft);
+        auto oc = run_li(cpu, cpu_buft);
+        float max_err = 0.0f;
+        for (size_t i = 0; i < og.size(); ++i) max_err = std::max(max_err, fabsf(og[i] - oc[i]));
+        CHECK(max_err < 1e-3f);
+    }
+    return 0;
+}
+
+int main() {
+    ggml_backend_load_all();
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    ggml_backend_t gpu = init_gpu_backend();
+    CHECK(cpu != nullptr);
+    if (!gpu) {
+        printf("SKIP GPU tests (no GPU visible)\n");
+        ggml_backend_free(cpu);
+        return 0;
+    }
+    printf("Running NemoChonk rune kernel regression gate on %s...\n", ggml_backend_name(gpu));
+    CHECK(test_mtp_and_dspark_shortlist(gpu, cpu) == 0);
+    CHECK(test_dsv4_hc_broadcast(gpu, cpu) == 0);
+    CHECK(test_argsort_wide(gpu) == 0);
+    CHECK(test_mmq_few_and_cpu_hint(gpu, cpu) == 0);
+    CHECK(test_nonsquare_gdn_and_li_nh8(gpu, cpu) == 0);
+    printf("test-rune-kernels (NemoChonk): ALL PASS\n");
+    ggml_backend_free(gpu);
+    ggml_backend_free(cpu);
+    return 0;
+}

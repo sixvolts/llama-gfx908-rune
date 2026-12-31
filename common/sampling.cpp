@@ -256,127 +256,164 @@ struct common_sampler {
         } else {
             const auto * logits = llama_get_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
-            // Fast single-pass direct scan over contiguous logits when no full-vocab pre-filter
-            // (grammar, reasoning budget, logit bias, suppress tokens, penalties, DRY, top_n_sigma, infill, mirostat)
-            // runs before greedy or top_k. Avoids materializing & sorting a 1.5+ MB token_data array on 131K vocabs.
             int32_t n_suppress = 0;
             (void) llama_vocab_get_suppress_tokens(vocab, &n_suppress);
-            const bool clean_pre =
-                grmr == nullptr && rbudget == nullptr &&
-                params.logit_bias.empty() && n_suppress == 0 && params.mirostat == 0;
+            set_raw_logits(logits, n_vocab, n_suppress, top_k);
+            return;
+        }
 
-            bool can_fast_greedy = false;
-            int32_t fast_top_k   = 0;
-            if (clean_pre && !params.samplers.empty()) {
-                bool pre_ok = true;
-                for (const auto s : params.samplers) {
-                    if (s == COMMON_SAMPLER_TYPE_PENALTIES) {
-                        if (params.penalty_repeat != 1.0f || params.penalty_freq != 0.0f || params.penalty_present != 0.0f) {
-                            pre_ok = false;
-                            break;
-                        }
-                    } else if (s == COMMON_SAMPLER_TYPE_DRY) {
-                        if (params.dry_multiplier != 0.0f) {
-                            pre_ok = false;
-                            break;
-                        }
-                    } else if (s == COMMON_SAMPLER_TYPE_TOP_N_SIGMA) {
-                        if (params.top_n_sigma > 0.0f) {
-                            pre_ok = false;
-                            break;
-                        }
-                    } else if (s == COMMON_SAMPLER_TYPE_TOP_K) {
-                        if (params.top_k > 0 && params.top_k <= 64 && params.top_k < n_vocab && params.n_probs <= params.top_k) {
-                            fast_top_k = params.top_k;
-                        }
-                        break;
-                    } else if (s == COMMON_SAMPLER_TYPE_INFILL || s == COMMON_SAMPLER_TYPE_ADAPTIVE_P) {
+        cur_p = { cur.data(), cur.size(), -1, false };
+    }
+
+    void set_raw_logits(
+            const float * logits,
+            int32_t n_vocab,
+            int32_t n_suppress,
+            int32_t top_k,
+            bool * out_used_fast_greedy = nullptr,
+            bool * out_used_fast_topk   = nullptr) {
+        if (out_used_fast_greedy) {
+            *out_used_fast_greedy = false;
+        }
+        if (out_used_fast_topk) {
+            *out_used_fast_topk = false;
+        }
+
+        // Fast single-pass direct scan over contiguous logits when no full-vocab pre-filter
+        // (grammar, reasoning budget, logit bias, suppress tokens, penalties, DRY, top_n_sigma, infill, mirostat)
+        // runs before greedy or top_k. Avoids materializing & sorting a 1.5+ MB token_data array on 131K vocabs.
+        const bool clean_pre =
+            grmr == nullptr && rbudget == nullptr &&
+            params.logit_bias.empty() && n_suppress == 0 && params.mirostat == 0;
+
+        bool can_fast_greedy = false;
+        int32_t fast_top_k   = 0;
+        if (clean_pre && !params.samplers.empty()) {
+            bool pre_ok = true;
+            for (const auto s : params.samplers) {
+                if (s == COMMON_SAMPLER_TYPE_PENALTIES) {
+                    if (params.penalty_repeat != 1.0f || params.penalty_freq != 0.0f || params.penalty_present != 0.0f) {
                         pre_ok = false;
                         break;
-                    } else {
+                    }
+                } else if (s == COMMON_SAMPLER_TYPE_DRY) {
+                    if (params.dry_multiplier != 0.0f) {
+                        pre_ok = false;
                         break;
                     }
-                }
-                if (pre_ok && params.n_probs == 0 &&
-                        params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE &&
-                        params.temp <= 0.0f && params.dynatemp_range == 0.0f) {
-                    // Check no earlier active filter (e.g. XTC, typical_p) can alter argmax
-                    bool only_monotone = true;
-                    for (const auto s : params.samplers) {
-                        if (s == COMMON_SAMPLER_TYPE_XTC && params.xtc_probability > 0.0f) {
-                            only_monotone = false;
-                        }
-                        if (s == COMMON_SAMPLER_TYPE_TYPICAL_P && params.typ_p < 1.0f) {
-                            only_monotone = false;
-                        }
-                        if (s == COMMON_SAMPLER_TYPE_INFILL || s == COMMON_SAMPLER_TYPE_ADAPTIVE_P) {
-                            only_monotone = false;
-                        }
+                } else if (s == COMMON_SAMPLER_TYPE_TOP_N_SIGMA) {
+                    if (params.top_n_sigma > 0.0f) {
+                        pre_ok = false;
+                        break;
                     }
-                    can_fast_greedy = only_monotone;
+                } else if (s == COMMON_SAMPLER_TYPE_TOP_K) {
+                    if (params.top_k > 0 && params.top_k <= 64 && params.top_k < n_vocab && params.n_probs <= params.top_k) {
+                        fast_top_k = params.top_k;
+                    }
+                    break;
+                } else if (s == COMMON_SAMPLER_TYPE_INFILL || s == COMMON_SAMPLER_TYPE_ADAPTIVE_P) {
+                    pre_ok = false;
+                    break;
+                } else {
+                    break;
                 }
             }
+            if (pre_ok && params.n_probs == 0 &&
+                    params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE &&
+                    params.temp <= 0.0f && params.dynatemp_range == 0.0f) {
+                // Check no active sampler anywhere in the chain can alter argmax
+                bool only_monotone = true;
+                for (const auto s : params.samplers) {
+                    if (s == COMMON_SAMPLER_TYPE_PENALTIES &&
+                            (params.penalty_repeat != 1.0f || params.penalty_freq != 0.0f || params.penalty_present != 0.0f)) {
+                        only_monotone = false;
+                    }
+                    if (s == COMMON_SAMPLER_TYPE_DRY && params.dry_multiplier != 0.0f) {
+                        only_monotone = false;
+                    }
+                    if (s == COMMON_SAMPLER_TYPE_TOP_N_SIGMA && params.top_n_sigma > 0.0f) {
+                        only_monotone = false;
+                    }
+                    if (s == COMMON_SAMPLER_TYPE_XTC && params.xtc_probability > 0.0f) {
+                        only_monotone = false;
+                    }
+                    if (s == COMMON_SAMPLER_TYPE_TYPICAL_P && params.typ_p < 1.0f) {
+                        only_monotone = false;
+                    }
+                    if (s == COMMON_SAMPLER_TYPE_INFILL || s == COMMON_SAMPLER_TYPE_ADAPTIVE_P) {
+                        only_monotone = false;
+                    }
+                }
+                can_fast_greedy = only_monotone;
+            }
+        }
 
-            if (can_fast_greedy && n_vocab > 0) {
-                llama_token best_id = 0;
+        if (can_fast_greedy && n_vocab > 0) {
+            if (out_used_fast_greedy) {
+                *out_used_fast_greedy = true;
+            }
+            llama_token best_id = 0;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-                if (__builtin_cpu_supports("avx2")) {
-                    best_id = fast_argmax_avx2(logits, n_vocab);
-                } else
+            if (__builtin_cpu_supports("avx2")) {
+                best_id = fast_argmax_avx2(logits, n_vocab);
+            } else
 #endif
-                {
-                    float max_val = logits[0];
-                    for (int32_t i = 1; i < n_vocab; ++i) {
-                        if (logits[i] > max_val) {
-                            max_val = logits[i];
-                            best_id = i;
-                        }
+            {
+                float max_val = -INFINITY;
+                for (int32_t i = 0; i < n_vocab; ++i) {
+                    if (logits[i] > max_val) {
+                        max_val = logits[i];
+                        best_id = i;
                     }
                 }
-                cur.resize(1);
-                cur[0] = llama_token_data{best_id, logits[best_id], 0.0f};
-                cur_p = { cur.data(), 1, -1, true };
-                return;
             }
+            cur.resize(1);
+            cur[0] = llama_token_data{best_id, logits[best_id], 0.0f};
+            cur_p = { cur.data(), 1, -1, true };
+            return;
+        }
 
-            if (fast_top_k > 0) {
-                const int32_t k = fast_top_k;
+        if (fast_top_k > 0) {
+            if (out_used_fast_topk) {
+                *out_used_fast_topk = true;
+            }
+            const int32_t k = fast_top_k;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-                if (__builtin_cpu_supports("avx2")) {
-                    fast_topk_avx2(logits, n_vocab, k, cur);
-                } else
+            if (__builtin_cpu_supports("avx2")) {
+                fast_topk_avx2(logits, n_vocab, k, cur);
+            } else
 #endif
-                {
-                    cur.resize(k);
-                    for (int32_t j = 0; j < k; ++j) {
-                        cur[j] = llama_token_data{j, logits[j], 0.0f};
-                    }
-                    std::sort(cur.begin(), cur.end(), [](const llama_token_data & a, const llama_token_data & b) {
-                        return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
-                    });
-                    float thresh = cur[k - 1].logit;
-                    for (int32_t i = k; i < n_vocab; ++i) {
-                        const float val = logits[i];
-                        if (val > thresh || (val == thresh && i < cur[k - 1].id)) {
-                            int32_t pos = k - 1;
-                            while (pos > 0 && (val > cur[pos - 1].logit || (val == cur[pos - 1].logit && i < cur[pos - 1].id))) {
-                                cur[pos] = cur[pos - 1];
-                                --pos;
-                            }
-                            cur[pos] = llama_token_data{i, val, 0.0f};
-                            thresh = cur[k - 1].logit;
+            {
+                cur.resize(k);
+                for (int32_t j = 0; j < k; ++j) {
+                    const float v = std::isnan(logits[j]) ? -INFINITY : logits[j];
+                    cur[j] = llama_token_data{j, v, 0.0f};
+                }
+                std::sort(cur.begin(), cur.end(), [](const llama_token_data & a, const llama_token_data & b) {
+                    return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
+                });
+                float thresh = cur[k - 1].logit;
+                for (int32_t i = k; i < n_vocab; ++i) {
+                    const float val = logits[i];
+                    if (val > thresh || (val == thresh && i < cur[k - 1].id)) {
+                        int32_t pos = k - 1;
+                        while (pos > 0 && (val > cur[pos - 1].logit || (val == cur[pos - 1].logit && i < cur[pos - 1].id))) {
+                            cur[pos] = cur[pos - 1];
+                            --pos;
                         }
+                        cur[pos] = llama_token_data{i, val, 0.0f};
+                        thresh = cur[k - 1].logit;
                     }
                 }
-                cur_p = { cur.data(), (size_t) k, -1, true };
-                return;
             }
+            cur_p = { cur.data(), (size_t) k, -1, true };
+            return;
+        }
 
-            if (!common_sampler_top_k_logits(logits, n_vocab, top_k, cur)) {
-                cur.resize(n_vocab);
-                for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
-                    cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
-                }
+        if (!common_sampler_top_k_logits(logits, n_vocab, top_k, cur)) {
+            cur.resize(n_vocab);
+            for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
+                cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
             }
         }
 
@@ -1400,4 +1437,37 @@ void common_sampling_add_grammar_triggers(common_params_sampling & sampling, con
     if (sampling.grammar_lazy && sampling.grammar_triggers.empty()) {
         throw std::runtime_error("Error: no triggers set for lazy grammar!");
     }
+}
+
+// Test hook used by tests/test-sampling.cpp to exercise NemoChonk's can_fast_greedy / fast_top_k
+// raw-logit selection paths directly without requiring a loaded GGUF model.
+void common_sampler_test_fast_path_nemochonk(
+        const common_params_sampling & params,
+        const float * logits,
+        int32_t n_vocab,
+        int32_t n_suppress,
+        std::vector<llama_token_data> & out_cur,
+        bool * out_used_fast_greedy,
+        bool * out_used_fast_topk);
+
+void common_sampler_test_fast_path_nemochonk(
+        const common_params_sampling & params,
+        const float * logits,
+        int32_t n_vocab,
+        int32_t n_suppress,
+        std::vector<llama_token_data> & out_cur,
+        bool * out_used_fast_greedy,
+        bool * out_used_fast_topk) {
+    common_sampler s {
+        /* .params  = */ params,
+        /* .grmr    = */ nullptr,
+        /* .rbudget = */ nullptr,
+        /* .chain   = */ nullptr,
+        /* .prev    = */ ring_buffer<llama_token>(32),
+        /* .cur     = */ {},
+        /* .cur_p   = */ {},
+        /* .rng     = */ std::mt19937(42),
+    };
+    s.set_raw_logits(logits, n_vocab, n_suppress, 0, out_used_fast_greedy, out_used_fast_topk);
+    out_cur = std::move(s.cur);
 }

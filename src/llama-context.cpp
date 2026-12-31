@@ -4032,12 +4032,16 @@ ggml_cgraph * llama_context::graph_reserve(
     }
 
     ggml_backend_sched_reset(sched.get());
+    if (sched_no_out) {
+        ggml_backend_sched_reset(sched_no_out.get());
+    }
 
     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
     for (auto & res : gf_res_prev) {
         res->reset();
     }
     gf_res_prev_active = nullptr;
+    gf_res_prev_active_no_out = nullptr;
     decode_lanes_reset_graphs();
 
     // store the n_outputs as it is, and restore it afterwards

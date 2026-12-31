@@ -2827,8 +2827,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         ggml_tensor * fa        = cgraph->nodes[i + 1];
         const ggml_tensor * raw_mask = topk_mask->src[0];
         const ggml_tensor * top_k    = topk_mask->src[1];
+        const size_t topk_smem_bytes = (raw_mask && raw_mask->ne[0] > 0)
+            ? size_t((raw_mask->ne[0] + 31) / 32) * sizeof(uint32_t) : 0;
+        const size_t dev_smpb = ggml_cuda_info().devices[cuda_ctx->device].smpb;
+        // Include static __shared__ int warp_totals[n_warps] (<= 8 ints for 256 threads / wave32).
         if ((fa->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && fa->src[3] == topk_mask &&
-                raw_mask && raw_mask->type == GGML_TYPE_F16 &&
+                raw_mask && raw_mask->type == GGML_TYPE_F16 && raw_mask->ne[0] > 0 &&
+                topk_smem_bytes + 8 * sizeof(int) <= dev_smpb &&
                 raw_mask->nb[0] == sizeof(half) && (raw_mask->nb[1] % sizeof(half)) == 0 && (raw_mask->nb[3] % sizeof(half)) == 0 &&
                 top_k && top_k->type == GGML_TYPE_I32 &&
                 top_k->nb[0] == sizeof(int32_t) && (top_k->nb[1] % sizeof(int32_t)) == 0 && (top_k->nb[3] % sizeof(int32_t)) == 0 &&

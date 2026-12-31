@@ -448,6 +448,9 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 endif()
 
+llama_build_and_test(test-state-blob.cpp)
+llama_build(test-rune-kernels.cpp)
+
 llama_build(test-export-graph-ops.cpp)
 if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)

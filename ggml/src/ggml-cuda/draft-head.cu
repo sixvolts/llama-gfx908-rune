@@ -758,6 +758,10 @@ bool ggml_cuda_should_use_mtp_draft_head(const ggml_tensor * src0, const ggml_te
     if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
         return false;
     }
+    if ((src0->ne[1] % 4) != 0 ||
+            (((uintptr_t) src1->data) & 15) != 0 || (((uintptr_t) dst->data) & 15) != 0) {
+        return false;
+    }
     const int n_embd = (int) src0->ne[0];
     if (src0->type == GGML_TYPE_Q6_K && (n_embd % QK_K != 0)) {
         return false;
