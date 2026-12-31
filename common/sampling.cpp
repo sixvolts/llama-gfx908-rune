@@ -1807,3 +1807,156 @@ std::vector<common_sampler_type> common_sampler_types_from_chars(const std::stri
 
     return samplers;
 }
+
+// Test hook used by tests/test-sampling.cpp to verify Wave 3D AVX2 prefilter_minp / top_p->min_p / top_k
+// exact parity against the full sampler chain, plus common_sampler_clone/copy cur_p.data independence.
+void common_sampler_test_prefilter_glm53(
+        const float * logits,
+        int32_t n_vocab,
+        int32_t top_k,
+        float top_p,
+        float min_p,
+        size_t min_keep,
+        const std::vector<llama_token> & suppress_ids,
+        uint32_t seed,
+        llama_token * out_tok_pf,
+        llama_token * out_tok_ref,
+        bool * out_pf_triggered,
+        bool * out_clone_independent);
+
+void common_sampler_test_prefilter_glm53(
+        const float * logits,
+        int32_t n_vocab,
+        int32_t top_k,
+        float top_p,
+        float min_p,
+        size_t min_keep,
+        const std::vector<llama_token> & suppress_ids,
+        uint32_t seed,
+        llama_token * out_tok_pf,
+        llama_token * out_tok_ref,
+        bool * out_pf_triggered,
+        bool * out_clone_independent) {
+    auto build_chain = [&](int32_t & out_minp_skip) {
+        llama_sampler_chain_params lparams = llama_sampler_chain_default_params();
+        lparams.no_perf = true;
+        llama_sampler * chain = llama_sampler_chain_init(lparams);
+        int32_t skip_cnt = 0;
+        if (!suppress_ids.empty()) {
+            std::vector<llama_logit_bias> biases;
+            biases.reserve(suppress_ids.size());
+            for (llama_token id : suppress_ids) {
+                biases.push_back({ id, -INFINITY });
+            }
+            llama_sampler_chain_add(chain, llama_sampler_init_logit_bias(n_vocab, (int32_t) biases.size(), biases.data()));
+            ++skip_cnt;
+        }
+        if (top_k > 0) {
+            llama_sampler_chain_add(chain, llama_sampler_init_top_k(top_k));
+            ++skip_cnt;
+        }
+        if (top_p < 1.0f) {
+            llama_sampler_chain_add(chain, llama_sampler_init_top_p(top_p, min_keep));
+            ++skip_cnt;
+        }
+        if (min_p > 0.0f) {
+            llama_sampler_chain_add(chain, llama_sampler_init_min_p(min_p, min_keep));
+            ++skip_cnt;
+        }
+        llama_sampler_chain_add(chain, llama_sampler_init_dist(seed));
+        out_minp_skip = skip_cnt;
+        return chain;
+    };
+
+    int32_t skip_pf = 0, skip_ref = 0;
+    llama_sampler * chain_pf  = build_chain(skip_pf);
+    llama_sampler * chain_ref = build_chain(skip_ref);
+
+    common_sampler s_pf {
+        /* .params  = */ {},
+        /* .grmr    = */ nullptr,
+        /* .rbudget = */ nullptr,
+        /* .chain   = */ chain_pf,
+        /* .prev    = */ ring_buffer<llama_token>(32),
+        /* .cur     = */ {},
+        /* .cur_p   = */ {},
+        /* .rng     = */ std::mt19937(seed ^ 0x9e3779b9u),
+    };
+    if (!suppress_ids.empty()) {
+        s_pf.prefilter_skip.assign(n_vocab, 0);
+        for (llama_token id : suppress_ids) {
+            if (id >= 0 && id < n_vocab && !s_pf.prefilter_skip[id]) {
+                s_pf.prefilter_skip[id] = 1;
+                s_pf.prefilter_suppress_ids.push_back(id);
+            }
+        }
+    }
+    if (top_k > 0 && top_k + 1 < common_sampler::PREFILTER_K) {
+        s_pf.prefilter_topk = top_k;
+    } else if (min_p > 0.0f && min_p < 1.0f) {
+        s_pf.prefilter_minp = min_p;
+        s_pf.prefilter_topp = top_p;
+        s_pf.prefilter_minp_min_keep = std::max<size_t>(1, min_keep);
+        s_pf.prefilter_minp_chain_skip = skip_pf;
+    }
+
+    int32_t chain_skip = 0;
+    bool triggered = false;
+    if (s_pf.prefilter_topk > 0 && s_pf.set_logits_prefilter(logits, n_vocab)) {
+        s_pf.cur_p = { s_pf.cur.data(), s_pf.cur.size(), -1, true };
+        triggered = true;
+    } else if (s_pf.prefilter_minp > 0.0f) {
+        bool is_sorted = false;
+        if (s_pf.set_logits_prefilter_minp(logits, n_vocab, is_sorted)) {
+            s_pf.cur_p = { s_pf.cur.data(), s_pf.cur.size(), -1, is_sorted };
+            chain_skip = s_pf.prefilter_minp_chain_skip;
+            triggered = true;
+        }
+    }
+    if (!triggered) {
+        s_pf.cur.resize(n_vocab);
+        for (llama_token id = 0; id < n_vocab; ++id) {
+            s_pf.cur[id] = llama_token_data{ id, logits[id], 0.0f };
+        }
+        s_pf.cur_p = { s_pf.cur.data(), s_pf.cur.size(), -1, false };
+    }
+
+    // Verify common_sampler_clone & common_sampler_copy re-point cur_p.data to their own cur buffer
+    bool clone_ok = true;
+    common_sampler * cloned = common_sampler_clone(&s_pf);
+    if (s_pf.cur_p.data != nullptr) {
+        clone_ok = clone_ok && (cloned->cur_p.data == cloned->cur.data()) && (cloned->cur_p.data != s_pf.cur.data());
+    }
+    common_sampler * copied = common_sampler_clone(&s_pf);
+    common_sampler_copy(&s_pf, copied);
+    if (s_pf.cur_p.data != nullptr) {
+        clone_ok = clone_ok && (copied->cur_p.data == copied->cur.data()) && (copied->cur_p.data != s_pf.cur.data());
+    }
+    common_sampler_free(cloned);
+    common_sampler_free(copied);
+
+    const int n_chain = llama_sampler_chain_n(s_pf.chain);
+    for (int i = chain_skip; i < n_chain; ++i) {
+        llama_sampler_apply(llama_sampler_chain_get(s_pf.chain, i), &s_pf.cur_p);
+    }
+    GGML_ASSERT(s_pf.cur_p.selected >= 0 && (size_t) s_pf.cur_p.selected < s_pf.cur_p.size);
+    const llama_token tok_pf = s_pf.cur_p.data[s_pf.cur_p.selected].id;
+
+    // Reference full path
+    std::vector<llama_token_data> ref(n_vocab);
+    for (llama_token id = 0; id < n_vocab; ++id) {
+        ref[id] = llama_token_data{ id, logits[id], 0.0f };
+    }
+    llama_token_data_array ref_p = { ref.data(), ref.size(), -1, false };
+    llama_sampler_apply(chain_ref, &ref_p);
+    GGML_ASSERT(ref_p.selected >= 0 && (size_t) ref_p.selected < ref_p.size);
+    const llama_token tok_ref = ref_p.data[ref_p.selected].id;
+
+    llama_sampler_free(chain_pf);
+    llama_sampler_free(chain_ref);
+
+    if (out_tok_pf)            *out_tok_pf            = tok_pf;
+    if (out_tok_ref)           *out_tok_ref           = tok_ref;
+    if (out_pf_triggered)      *out_pf_triggered      = triggered;
+    if (out_clone_independent) *out_clone_independent = clone_ok;
+}

@@ -322,7 +322,9 @@ llama_memory_hybrid_context::llama_memory_hybrid_context(llama_memory_hybrid * m
     ctx_attn(mem->get_mem_attn()->init_full()),
     ctx_recr(mem->get_mem_recr()->init_full()),
     ctx_idx(mem->get_mem_idx() == nullptr ? nullptr : mem->get_mem_idx()->init_full()),
-    status(llama_memory_status_combine(ctx_attn->get_status(), ctx_recr->get_status())) {
+    status(llama_memory_status_combine(
+        llama_memory_status_combine(ctx_attn->get_status(), ctx_recr->get_status()),
+        ctx_idx ? ctx_idx->get_status() : LLAMA_MEMORY_STATUS_NO_UPDATE)) {
 }
 
 llama_memory_hybrid_context::llama_memory_hybrid_context(
@@ -333,7 +335,9 @@ llama_memory_hybrid_context::llama_memory_hybrid_context(
     ctx_recr(mem->get_mem_recr()->init_update(lctx, optimize)),
     // the pending per-cell delta must still be cleared or the caches disagree about a shift
     ctx_idx(mem->get_mem_idx() == nullptr ? nullptr : mem->get_mem_idx()->init_update(lctx, optimize)),
-    status(llama_memory_status_combine(ctx_attn->get_status(), ctx_recr->get_status())) {
+    status(llama_memory_status_combine(
+        llama_memory_status_combine(ctx_attn->get_status(), ctx_recr->get_status()),
+        ctx_idx ? ctx_idx->get_status() : LLAMA_MEMORY_STATUS_NO_UPDATE)) {
 }
 
 llama_memory_hybrid_context::llama_memory_hybrid_context(
@@ -347,7 +351,9 @@ llama_memory_hybrid_context::llama_memory_hybrid_context(
     ctx_recr(new llama_memory_recurrent_context(mem->get_mem_recr(), this->ubatches)),
     ctx_idx(mem->get_mem_idx() == nullptr ? nullptr :
         new llama_kv_cache_context(mem->get_mem_idx(), std::move(sinfos_idx), this->ubatches)),
-    status(llama_memory_status_combine(ctx_attn->get_status(), ctx_recr->get_status())) {
+    status(llama_memory_status_combine(
+        llama_memory_status_combine(ctx_attn->get_status(), ctx_recr->get_status()),
+        ctx_idx ? ctx_idx->get_status() : LLAMA_MEMORY_STATUS_NO_UPDATE)) {
 }
 
 bool llama_memory_hybrid_context::next() {

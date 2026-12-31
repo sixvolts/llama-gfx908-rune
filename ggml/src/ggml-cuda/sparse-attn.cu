@@ -591,17 +591,24 @@ bool ggml_cuda_sparse_attn_supported(int device, const ggml_tensor * dst) {
     if (!amd_mfma_available(ggml_cuda_info().devices[device].cc)) {
         return false;
     }
-    if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || idx->type != GGML_TYPE_I32 || mask->type != GGML_TYPE_F32) {
+    if (!q || !k || !idx || !mask || dst->type != GGML_TYPE_F32 ||
+        q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || idx->type != GGML_TYPE_I32 || mask->type != GGML_TYPE_F32) {
         return false;
     }
     // instantiated for the GLM DSA shapes: a 512-wide latent V row, K = latent (Flash) or latent + 64 rope (GLM-5.2/5.3
     // absorbed MLA, 576), heads in groups of 16
     const int64_t D_v = dst->ne[0];
-    if ((q->ne[0] != 512 && q->ne[0] != 576) || D_v != 512 || q->ne[1] % SA_HEADS != 0) {
+    if ((q->ne[0] != 512 && q->ne[0] != 576) || D_v != 512 || q->ne[1] % SA_HEADS != 0 ||
+        k->ne[0] != q->ne[0] || k->ne[2] <= 0 || k->ne[3] != q->ne[3] ||
+        q->nb[0] != sizeof(float) || k->nb[0] != sizeof(half)) {
         return false;
     }
-    // 16-byte row loads and float4 Q loads
+    // 16-byte row loads and float4 Q loads (guard alignment here so misaligned views fall back cleanly)
     if (k->nb[2] % 16 != 0 || k->nb[3] % 16 != 0 || q->nb[1] % 16 != 0 || q->nb[2] % 16 != 0 || q->nb[3] % 16 != 0) {
+        return false;
+    }
+    if ((k->data != nullptr && ((uintptr_t) k->data) % 16 != 0) ||
+        (q->data != nullptr && ((uintptr_t) q->data) % 16 != 0)) {
         return false;
     }
     return ggml_is_contiguous(idx) && ggml_is_contiguous(mask) && ggml_is_contiguous(dst);

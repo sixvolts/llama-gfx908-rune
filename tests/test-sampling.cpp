@@ -8,10 +8,25 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
+#include <random>
 #include <string>
 #include <vector>
 
 extern struct llama_sampler * llama_sampler_init_dry_testing(float dry_multiplier, float dry_base, int32_t dry_allowed_length, int32_t dry_penalty_last_n, const std::vector<std::vector<llama_token>>& seq_breakers);
+extern void common_sampler_test_prefilter_glm53(
+        const float * logits,
+        int32_t n_vocab,
+        int32_t top_k,
+        float top_p,
+        float min_p,
+        size_t min_keep,
+        const std::vector<llama_token> & suppress_ids,
+        uint32_t seed,
+        llama_token * out_tok_pf,
+        llama_token * out_tok_ref,
+        bool * out_pf_triggered,
+        bool * out_clone_independent);
 
 static void dump(const llama_token_data_array * cur_p) {
     for (size_t i = 0; i < cur_p->size; i++) {
@@ -335,6 +350,100 @@ static void test_perf() {
     BENCH(llama_sampler_init_xtc    (1.0f, 0.1f, 1, 1),       data, 32);
 }
 
+static void test_prefilter_minp_and_clone_parity() {
+    std::mt19937 rng(20261231);
+    std::normal_distribution<float> nd(0.0f, 3.0f);
+
+    int minp_triggered_cnt = 0;
+    int topp_minp_triggered_cnt = 0;
+    int topk_triggered_cnt = 0;
+
+    // Non-%64 and large vocab sizes
+    for (int32_t n_vocab : { 515, 4099, 16385 }) {
+        std::vector<float> logits(n_vocab);
+        for (int rep = 0; rep < 6; ++rep) {
+            for (int32_t i = 0; i < n_vocab; ++i) {
+                logits[i] = nd(rng) - 6.0f;
+            }
+            // Inject a few high-logit peaks so min_p / top_p are well-conditioned
+            for (int p = 0; p < 8; ++p) {
+                logits[(p * 97 + rep * 13) % n_vocab] = 8.0f - 0.5f * p;
+            }
+            if (rep == 2) {
+                // Exact ties near top
+                logits[10] = 8.0f;
+                logits[20] = 8.0f;
+            }
+            if (rep == 3) {
+                // NaN must fall back cleanly and match full path
+                logits[n_vocab - 3] = std::numeric_limits<float>::quiet_NaN();
+            }
+            if (rep == 4) {
+                // -inf must fall back cleanly and match full path
+                logits[5] = -INFINITY;
+            }
+
+            std::vector<llama_token> suppress;
+            if (rep == 5) {
+                // Suppress the highest-logit token to test max_l recomputation
+                suppress = { (rep * 13) % n_vocab, 1, n_vocab - 1 };
+            }
+
+            const uint32_t seed = 1000u + (uint32_t) (n_vocab + rep);
+
+            // 1) min_p only (top_k = 0, top_p = 1.0)
+            {
+                llama_token tok_pf = -1, tok_ref = -2;
+                bool trig = false, clone_ok = false;
+                common_sampler_test_prefilter_glm53(logits.data(), n_vocab, 0, 1.0f, 0.05f, 1, suppress, seed,
+                                                    &tok_pf, &tok_ref, &trig, &clone_ok);
+                GGML_ASSERT(clone_ok);
+                GGML_ASSERT(tok_pf == tok_ref);
+                if (rep == 3 || rep == 4) {
+                    GGML_ASSERT(!trig);
+                }
+                if (trig) {
+                    ++minp_triggered_cnt;
+                }
+            }
+
+            // 2) top_p -> min_p (GLM-5.3 prod config: top_k = 0, top_p = 0.95, min_p = 0.01)
+            {
+                llama_token tok_pf = -1, tok_ref = -2;
+                bool trig = false, clone_ok = false;
+                common_sampler_test_prefilter_glm53(logits.data(), n_vocab, 0, 0.95f, 0.01f, 1, suppress, seed + 17,
+                                                    &tok_pf, &tok_ref, &trig, &clone_ok);
+                GGML_ASSERT(clone_ok);
+                GGML_ASSERT(tok_pf == tok_ref);
+                if (rep == 3 || rep == 4) {
+                    GGML_ASSERT(!trig);
+                }
+                if (trig) {
+                    ++topp_minp_triggered_cnt;
+                }
+            }
+
+            // 3) top_k prefilter (top_k = 40)
+            {
+                llama_token tok_pf = -1, tok_ref = -2;
+                bool trig = false, clone_ok = false;
+                common_sampler_test_prefilter_glm53(logits.data(), n_vocab, 40, 0.95f, 0.01f, 1, suppress, seed + 31,
+                                                    &tok_pf, &tok_ref, &trig, &clone_ok);
+                GGML_ASSERT(clone_ok);
+                GGML_ASSERT(tok_pf == tok_ref);
+                if (trig) {
+                    ++topk_triggered_cnt;
+                }
+            }
+        }
+    }
+    GGML_ASSERT(minp_triggered_cnt > 0);
+    GGML_ASSERT(topp_minp_triggered_cnt > 0);
+    GGML_ASSERT(topk_triggered_cnt > 0);
+    printf("test_prefilter_minp_and_clone_parity OK (triggered: minp=%d top_p+min_p=%d top_k=%d)\n",
+           minp_triggered_cnt, topp_minp_triggered_cnt, topk_triggered_cnt);
+}
+
 int main(void) {
     ggml_time_init();
 
@@ -423,6 +532,8 @@ int main(void) {
     test_sampler_queue(10000, "pmk", 100, 0.8f, 0.1f);
     test_sampler_queue(10000, "mkp", 100, 0.8f, 0.1f);
     test_sampler_queue(10000, "mpk", 100, 0.8f, 0.1f);
+
+    test_prefilter_minp_and_clone_parity();
 
     printf("OK\n");
 

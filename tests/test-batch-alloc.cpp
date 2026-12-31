@@ -650,6 +650,76 @@ static void test_mrope(testing & t) {
     });
 }
 
+static void test_decode_groups(testing & t) {
+    llama_vocab vocab;
+    const bool by_seq = getenv("LLAMA_DECODE_GROUPS_BY_SEQ") && atoi(getenv("LLAMA_DECODE_GROUPS_BY_SEQ")) == 1;
+
+    t.test("decode_groups_4_seqs_split_2", [&](testing & t) {
+        batch_builder bb;
+        for (llama_seq_id s = 0; s < 4; ++s) {
+            bb.add(0, {s}, true);
+        }
+
+        llama_batch_allocr ba(1);
+        ba.set_decode_groups(2);
+        t.assert_true(ba.init(bb.make(), vocab, nullptr, bb.n_embd, 8, false));
+
+        llama_ubatch ub0 = ba.split_equal(16, true, 0);
+        t.assert_equal(2u, ub0.n_tokens);
+        t.assert_equal(2u, ub0.n_seqs);
+        t.assert_equal(2u, ba.get_decode_groups_active());
+
+        llama_ubatch ub1 = ba.split_equal(16, true, 0);
+        t.assert_equal(2u, ub1.n_tokens);
+        t.assert_equal(2u, ub1.n_seqs);
+
+        t.assert_equal(0u, ba.split_equal(16, true, 0).n_tokens);
+        t.assert_equal(4u, ba.get_n_used());
+    });
+
+    t.test("decode_groups_non_contiguous_and_by_seq", [&](testing & t) {
+        batch_builder bb;
+        // 3 non-contiguous seqs (0, 2, 5), 2 tokens each
+        for (llama_seq_id s : {0, 2, 5}) {
+            bb.add(0, {s}, false);
+            bb.add(1, {s}, true);
+        }
+
+        llama_batch_allocr ba(1);
+        ba.set_decode_groups(4);
+        t.assert_true(ba.init(bb.make(), vocab, nullptr, bb.n_embd, 8, false));
+
+        uint32_t total = 0;
+        uint32_t n_ub  = 0;
+        while (true) {
+            llama_ubatch ub = ba.split_equal(16, true, 0);
+            if (ub.n_tokens == 0) {
+                break;
+            }
+            total += ub.n_tokens;
+            ++n_ub;
+        }
+        t.assert_equal(6u, total);
+        t.assert_equal(6u, ba.get_n_used());
+        if (by_seq) {
+            // Non-contiguous seqs cannot merge in sequential mode -> 3 ubatches of 1 seq each
+            t.assert_equal(3u, n_ub);
+        }
+    });
+
+    t.test("decode_groups_coupled_rejected_safely", [&](testing & t) {
+        batch_builder bb;
+        bb.add(0, {0, 1}, true);
+        bb.add(0, {2},    true);
+
+        llama_batch_allocr ba(1);
+        ba.set_decode_groups(2);
+        t.assert_true(ba.init(bb.make(), vocab, nullptr, bb.n_embd, 8, false));
+        // sequential=true with coupled sequences must cleanly return empty ubatch (no OOB)
+        t.assert_equal(0u, ba.split_equal(16, true, 0).n_tokens);
+    });
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -668,7 +738,8 @@ int main(int argc, char ** argv) {
     t.test("init",      test_init);
     t.test("split",     test_split);
     t.test("keep_tail", test_keep_tail);
-    t.test("mrope",     test_mrope);
+    t.test("mrope",         test_mrope);
+    t.test("decode_groups", test_decode_groups);
 
     return t.summary();
 }

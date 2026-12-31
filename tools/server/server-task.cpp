@@ -1922,10 +1922,6 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
                 return false;
             }
-
-            if (!shared) {
-                data.release();
-            }
         }
 
         {
@@ -1941,11 +1937,12 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
                     return false;
                 }
-
-                if (!shared) {
-                    data.release();
-                }
             }
+        }
+
+        if (!shared) {
+            it_best->data.main.release();
+            it_best->data.drft.release();
         }
 
         if (spec_out) {

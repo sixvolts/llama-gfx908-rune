@@ -869,8 +869,12 @@ struct ggml_cuda_f16_weight_entry {
 struct ggml_cuda_f16_weight_cache_dev {
     std::mutex mutex;
     std::atomic<bool> has_entries{false};
+    std::atomic<int> in_flight_populate{0};
+    std::atomic<uint64_t> evict_epoch{0};
+    uint64_t invalidate_gen = 0;
     size_t used_bytes = 0;
     std::map<ggml_cuda_f16_weight_key, ggml_cuda_f16_weight_entry> entries;
+    std::vector<half *> deferred_free;
 };
 
 static ggml_cuda_f16_weight_cache_dev * ggml_cuda_f16_weight_cache() {
@@ -878,12 +882,22 @@ static ggml_cuda_f16_weight_cache_dev * ggml_cuda_f16_weight_cache() {
     return cache;
 }
 
+static uint64_t ggml_cuda_f16_weight_cache_evict_epoch(int device) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return 0;
+    }
+    return ggml_cuda_f16_weight_cache()[device].evict_epoch.load(std::memory_order_acquire);
+}
+
 static void ggml_cuda_f16_weight_cache_evict_range(int device, const void * base, size_t size) {
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || base == nullptr || size == 0) {
         return;
     }
     auto & dev = ggml_cuda_f16_weight_cache()[device];
-    if (!dev.has_entries.load(std::memory_order_acquire)) {
+    // Load in_flight_populate BEFORE has_entries so a populate that stores has_entries=true
+    // and then decrements in_flight_populate to 0 cannot slip past both acquire loads.
+    if (dev.in_flight_populate.load(std::memory_order_acquire) == 0 &&
+        !dev.has_entries.load(std::memory_order_acquire)) {
         return;
     }
     const uintptr_t lo = (uintptr_t) base;
@@ -891,12 +905,17 @@ static void ggml_cuda_f16_weight_cache_evict_range(int device, const void * base
     std::vector<half *> to_free;
     {
         std::lock_guard<std::mutex> lock(dev.mutex);
+        if (!dev.deferred_free.empty()) {
+            to_free.swap(dev.deferred_free);
+        }
+        bool evicted_any = false;
         for (auto it = dev.entries.begin(); it != dev.entries.end(); ) {
             const uintptr_t p = (uintptr_t) it->first.src_ptr;
             if (p < hi && p + it->second.src_nbytes > lo) {
                 to_free.push_back(it->second.ptr);
                 dev.used_bytes -= it->second.nbytes;
                 it = dev.entries.erase(it);
+                evicted_any = true;
             } else {
                 ++it;
             }
@@ -904,13 +923,32 @@ static void ggml_cuda_f16_weight_cache_evict_range(int device, const void * base
         if (dev.entries.empty()) {
             dev.has_entries.store(false, std::memory_order_release);
         }
+        if (evicted_any || dev.in_flight_populate.load(std::memory_order_relaxed) > 0) {
+            dev.invalidate_gen++;
+        }
+        if (evicted_any) {
+            dev.evict_epoch.fetch_add(1, std::memory_order_release);
+        }
     }
     if (!to_free.empty()) {
         int prev_dev = -1;
         (void) cudaGetDevice(&prev_dev);
         ggml_cuda_set_device(device);
-        for (half * p : to_free) {
-            (void) cudaFree(p);
+        // Ensure no in-flight stream or captured graph launch is still reading the evicted F16 buffer.
+        const cudaError_t sync_err = cudaDeviceSynchronize();
+        if (sync_err == cudaSuccess) {
+            for (half * p : to_free) {
+                (void) cudaFree(p);
+            }
+        } else {
+            // Do not free buffers while stream capture or device error prevented full stream drain;
+            // retain pointers for reclamation on the next clean eviction.
+            GGML_LOG_WARN("%s: cudaDeviceSynchronize failed on dev%d (%d); deferring free of %zu cached F16 buffer(s)\n",
+                __func__, device, (int) sync_err, to_free.size());
+            (void) cudaGetLastError();
+            std::lock_guard<std::mutex> lock(dev.mutex);
+            dev.deferred_free.insert(dev.deferred_free.end(), to_free.begin(), to_free.end());
+            dev.has_entries.store(true, std::memory_order_release);
         }
         if (prev_dev >= 0 && prev_dev != device) {
             ggml_cuda_set_device(prev_dev);
@@ -967,6 +1005,7 @@ static const half * ggml_cuda_f16_weight_cache_lookup_or_populate(
     const ggml_cuda_f16_weight_key key{ src0->data, ne, src0->type };
     auto & dev = ggml_cuda_f16_weight_cache()[device];
 
+    uint64_t gen0 = 0;
     {
         std::lock_guard<std::mutex> lock(dev.mutex);
         auto it = dev.entries.find(key);
@@ -976,7 +1015,13 @@ static const half * ggml_cuda_f16_weight_cache_lookup_or_populate(
         if (dev.used_bytes + f16_bytes > max_dev_bytes) {
             return nullptr;
         }
+        gen0 = dev.invalidate_gen;
+        dev.in_flight_populate.fetch_add(1, std::memory_order_acq_rel);
     }
+    struct populate_guard {
+        std::atomic<int> & cnt;
+        ~populate_guard() { cnt.fetch_sub(1, std::memory_order_acq_rel); }
+    } guard{ dev.in_flight_populate };
 
     // Never allocate during HIP/CUDA stream capture (the warmup call runs eagerly and populates the cache).
 #ifdef GGML_USE_HIP
@@ -1004,13 +1049,18 @@ static const half * ggml_cuda_f16_weight_cache_lookup_or_populate(
     }
     half * f16_ptr = (half *) raw_ptr;
 
-    // Weights are immutable and already resident; dequantize on cudaStreamPerThread and sync so the cached
-    // F16 buffer is immediately visible to all streams and graph captures without draining main_stream.
-    convert_func(src0->data, f16_ptr, ne, cudaStreamPerThread);
-    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    // Dequantize on main_stream and synchronize it so any prior async writes to src0 on main_stream
+    // are strictly ordered before populate, and the cached F16 buffer is immediately visible to all streams.
+    convert_func(src0->data, f16_ptr, ne, main_stream);
+    CUDA_CHECK(cudaStreamSynchronize(main_stream));
 
     {
         std::lock_guard<std::mutex> lock(dev.mutex);
+        if (dev.invalidate_gen != gen0) {
+            // A concurrent eviction occurred while populating; discard potentially stale/torn F16 data.
+            (void) cudaFree(f16_ptr);
+            return nullptr;
+        }
         auto it = dev.entries.find(key);
         if (it != dev.entries.end()) {
             (void) cudaFree(f16_ptr);
@@ -3162,7 +3212,7 @@ static __global__ void ggml_cuda_ring_push_fin(const uint64_t * partial, int nbl
 }
 // consumer finisher: compare with the trailer; on a mismatch re-pull the slot until seq and hash agree (bounded)
 static __global__ void ggml_cuda_ring_pull_fin(const uint64_t * partial, int nblk, uint64_t seq, const volatile uint64_t * trailer,
-        const volatile uint32_t * slot, uint32_t * dst, size_t nwords, unsigned long long * stats) {
+        const volatile uint32_t * slot, uint32_t * dst, size_t nwords) {
     uint64_t h = 0;
     for (int b = threadIdx.x; b < nblk; b += blockDim.x) { h += partial[b]; }
     h = ggml_cuda_ring_block_sum(h);
@@ -3187,33 +3237,24 @@ static __global__ void ggml_cuda_ring_pull_fin(const uint64_t * partial, int nbl
             __syncthreads();
             if (ok) { break; }
         }
-        if (++tries > 2000000ull) { if (threadIdx.x == 0) { atomicAdd(stats + 2, 1ull); } break; }   // give up (~seconds)
+        if (++tries > 2000000ull) {
+            __trap();
+        }
     }
-    if (threadIdx.x == 0) { atomicAdd(stats + 0, 1ull); atomicAdd(stats + 1, tries); }
 }
 
 struct ggml_cuda_ring_pull_state {
     uint64_t * partial_src[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_DEVICES] = {};   // on the src device
     uint64_t * partial_dst[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_DEVICES] = {};   // on the dst device
-    unsigned long long * stats[GGML_CUDA_MAX_DEVICES] = {};                       // per dst device: re-reads, spins, give-ups
     uint64_t seq[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_DEVICES] = {};
-    bool registered = false;
 };
 static ggml_cuda_ring_pull_state g_ring_pull;
 
-static void ggml_cuda_ring_pull_report() {
-    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
-        if (!g_ring_pull.stats[d]) { continue; }
-        unsigned long long st[3] = {};
-        ggml_cuda_set_device(d);
-        cudaDeviceSynchronize();
-        cudaMemcpy(st, g_ring_pull.stats[d], sizeof(st), cudaMemcpyDeviceToHost);
-        GGML_LOG_WARN("staged copy pull dev%d: %llu late slots re-read, %llu spins, %llu give-ups\n", d, st[0], st[1], st[2]);
-    }
-}
-
 static void ggml_cuda_cpy_host_staged(ggml_backend_cuda_context * ctx_src, ggml_backend_cuda_context * ctx_dst,
         void * dst, const void * src, const size_t nbytes) {
+    if (nbytes == 0) {
+        return;
+    }
     static std::mutex mtx;
     static ggml_cuda_stage_ring rings[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_DEVICES];
     std::lock_guard<std::mutex> lock(mtx);
@@ -3281,11 +3322,6 @@ static void ggml_cuda_cpy_host_staged(ggml_backend_cuda_context * ctx_src, ggml_
             CUDA_CHECK(cudaMalloc(&g_ring_pull.partial_src[sd][dd], 1024 * sizeof(uint64_t)));
             ggml_cuda_set_device(dd);
             CUDA_CHECK(cudaMalloc(&g_ring_pull.partial_dst[sd][dd], 1024 * sizeof(uint64_t)));
-            if (!g_ring_pull.stats[dd]) {
-                CUDA_CHECK(cudaMalloc(&g_ring_pull.stats[dd], 3 * sizeof(unsigned long long)));
-                CUDA_CHECK(cudaMemset(g_ring_pull.stats[dd], 0, 3 * sizeof(unsigned long long)));
-            }
-            if (!g_ring_pull.registered) { g_ring_pull.registered = true; atexit(ggml_cuda_ring_pull_report); }
         }
         const uint64_t seq = ++g_ring_pull.seq[sd][dd];
         const size_t tr_off = (nbytes + 15) & ~(size_t) 15;
@@ -3306,7 +3342,7 @@ static void ggml_cuda_cpy_host_staged(ggml_backend_cuda_context * ctx_src, ggml_
         const int tm_pull = ggml_cuda_split_timing_begin(dd, ctx_dst->stream(), 2, (int64_t) nbytes);
         ggml_cuda_ring_copy_kernel<<<nblk, 256, 0, ctx_dst->stream()>>>((const uint32_t *) slot_dst, (uint32_t *) dst, nwords, g_ring_pull.partial_dst[sd][dd]);
         ggml_cuda_ring_pull_fin<<<1, 256, 0, ctx_dst->stream()>>>(g_ring_pull.partial_dst[sd][dd], nblk, seq, (const volatile uint64_t *) ((char *) slot_dst + tr_off),
-            (const volatile uint32_t *) slot_dst, (uint32_t *) dst, nwords, g_ring_pull.stats[dd]);
+            (const volatile uint32_t *) slot_dst, (uint32_t *) dst, nwords);
         ggml_cuda_split_timing_end(dd, ctx_dst->stream(), tm_pull);
         CUDA_CHECK(cudaEventRecord(r.h2d_done[i], ctx_dst->stream()));
         r.used[i] = true;
@@ -3528,9 +3564,11 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
 
     static const int harden = getenv("GGML_CUDA_GRAPH_HARDEN") ? atoi(getenv("GGML_CUDA_GRAPH_HARDEN")) : 15;
     const uint64_t pool_epoch = (harden & 4) ? cuda_ctx->pool_epoch_all() : cuda_ctx->pool().epoch;
-    const bool pool_changed = graph->pool_epoch != pool_epoch;
-    graph->pool_epoch      = pool_epoch;
-    graph->pool_free_epoch = cuda_ctx->pool_free_epoch_all();
+    const uint64_t f16_evict_epoch = ggml_cuda_f16_weight_cache_evict_epoch(cuda_ctx->device);
+    const bool pool_changed = (graph->pool_epoch != pool_epoch) || (graph->f16_cache_evict_epoch != f16_evict_epoch);
+    graph->pool_epoch            = pool_epoch;
+    graph->f16_cache_evict_epoch = f16_evict_epoch;
+    graph->pool_free_epoch       = cuda_ctx->pool_free_epoch_all();
 
     // GGML_CUDA_GRAPH_DIAG bits (diagnostics): 1 = never take the uid shortcut (compare node properties every call),
     // 2 = re-capture on every call, 4 = re-instantiate instead of cudaGraphExecUpdate
@@ -4518,7 +4556,7 @@ static int dsv4_hc_next(const ggml_cgraph * g, int j) {
     return j;
 }
 static bool dsv4_hc_uses1(const ggml_cgraph * g, int j) {
-    return ggml_node_get_use_count(g, j) == 1;
+    return ggml_node_get_use_count(g, j) == 1 && (g->nodes[j]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0;
 }
 static bool dsv4_hc_unary(const ggml_tensor * t, ggml_unary_op u) {
     return t->op == GGML_OP_UNARY && ggml_get_unary_op(t) == u;
@@ -5077,6 +5115,7 @@ static int ggml_cuda_try_fuse_li_f16_idx(ggml_backend_cuda_context * cuda_ctx, g
     const int64_t n_stream = q->ne[3];
     const int64_t n_pools  = li->ne[0];
     if (n_embd != 128 || (n_head != 32 && n_head != 64) || n_batch < 1 || n_batch > 8 ||
+        k_f16->ne[3] != 1 || reps->ne[2] != 1 || reps->ne[3] != 1 ||
         reps->ne[0] != n_pools || reps->ne[1] != n_stream || k_f16->ne[2] != n_stream ||
         !dsv4_hc_disjoint(li, k_f16) || !dsv4_hc_disjoint(li, reps)) {
         return 0;
@@ -6477,12 +6516,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 graph->warmup_complete = false;
                 use_cuda_graph = false;
                 graph_evaluated_or_captured = false;
-                // host-side state filled in during the capture: the q8 activation cache holds entries whose quantize
-                // kernels were only recorded, never executed - drop them so the eager re-run quantizes again
+                // host-side state filled in during the capture: the q8 activation cache and convert_scratch hold
+                // entries whose quantize kernels were only recorded, never executed - drop them before eager re-run
                 ggml_cuda_q8_cache_end(*cuda_ctx);
                 ggml_cuda_q8_cache_begin(*cuda_ctx);
+                cuda_ctx->convert_scratch_clear();
             } else if (harden & 1) {
-                graph->pool_epoch = (harden & 4) ? cuda_ctx->pool_epoch_all() : cuda_ctx->pool().epoch;   // growth during the capture is already recorded in it
+                graph->pool_epoch            = (harden & 4) ? cuda_ctx->pool_epoch_all() : cuda_ctx->pool().epoch; // growth during the capture is already recorded in it
+                graph->f16_cache_evict_epoch = ggml_cuda_f16_weight_cache_evict_epoch(cuda_ctx->device);
             }
         } else {
             graph_evaluated_or_captured = true; // ggml graph has been directly evaluated
@@ -6870,7 +6911,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                     }
                     const int ir = dsv4_hc_next(cgraph, im + 1);
                     if (ir + 1 < cgraph->n_nodes && cgraph->nodes[ir]->op == GGML_OP_RMS_NORM && cgraph->nodes[ir + 1]->op == GGML_OP_MUL &&
-                            cgraph->nodes[ir]->src[0]->view_src == mix) {
+                            cgraph->nodes[ir]->src[0] != nullptr && cgraph->nodes[ir]->src[0]->view_src == mix) {
                         for (int s = 0; s < 4; ++s) {
                             if (node->src[s] != nullptr) {
                                 params->add_alloc_dep(params->user_data, node->src[s], cgraph->nodes[ir + 1]);
@@ -6884,7 +6925,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             if (node->op == GGML_OP_DSV4_HC_MIX) {
                 const int ir = dsv4_hc_next(cgraph, i + 1);
                 if (ir + 1 < cgraph->n_nodes && cgraph->nodes[ir]->op == GGML_OP_RMS_NORM && cgraph->nodes[ir + 1]->op == GGML_OP_MUL &&
-                        cgraph->nodes[ir]->src[0]->view_src == node) {
+                        cgraph->nodes[ir]->src[0] != nullptr && cgraph->nodes[ir]->src[0]->view_src == node) {
                     params->add_alloc_dep(params->user_data, node->src[0], cgraph->nodes[ir + 1]);
                     params->add_alloc_dep(params->user_data, node, cgraph->nodes[ir + 1]);
                 }
@@ -6897,7 +6938,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                     const int j4 = dsv4_hc_next(cgraph, j3 + 1);
                     const int j5 = j4 < cgraph->n_nodes ? dsv4_hc_next(cgraph, j4 + 1) : cgraph->n_nodes;
                     if (j5 < cgraph->n_nodes && cgraph->nodes[j4]->op == GGML_OP_L2_NORM && cgraph->nodes[j5]->op == GGML_OP_L2_NORM &&
-                            cgraph->nodes[j4]->src[0]->view_src == silu && cgraph->nodes[j5]->src[0]->view_src == silu) {
+                            cgraph->nodes[j4]->src[0] != nullptr && cgraph->nodes[j4]->src[0]->view_src == silu &&
+                            cgraph->nodes[j5]->src[0] != nullptr && cgraph->nodes[j5]->src[0]->view_src == silu) {
                         params->add_alloc_dep(params->user_data, node->src[0], silu);
                         params->add_alloc_dep(params->user_data, node->src[0], cgraph->nodes[j4]);
                         params->add_alloc_dep(params->user_data, node->src[0], cgraph->nodes[j5]);

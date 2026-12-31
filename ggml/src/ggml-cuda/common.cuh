@@ -1319,6 +1319,7 @@ struct ggml_cuda_graph {
     uint64_t uid = 0;
     uint64_t pool_epoch      = 0;   // sum of the device's pool epochs at capture
     uint64_t pool_free_epoch = 0;   // sum of the pools' free epochs when the capture started
+    uint64_t f16_cache_evict_epoch = 0; // F16 weight cache eviction epoch at capture
     int64_t last_used_time = 0;
     struct node_properties {
         ggml_tensor node;

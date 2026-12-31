@@ -1945,9 +1945,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     // state this waits on the same events the staged-input refill waits on, so it is free.
     const bool ht = ggml_host_trace_on();
     if (ht) { ggml_host_trace("cs_b", sched->n_splits, sched->cur_copy); }
+    static const bool rotate_wait = !(getenv("GGML_SCHED_ROTATE_WAIT") && atoi(getenv("GGML_SCHED_ROTATE_WAIT")) == 0);
     if (sched->rot_wait_pending) {
         sched->rot_wait_pending = false;
-        static const bool rotate_wait = !(getenv("GGML_SCHED_ROTATE_WAIT") && atoi(getenv("GGML_SCHED_ROTATE_WAIT")) == 0);
         if (rotate_wait) {
             if (ht) { ggml_host_trace("rot_b", sched->cur_copy, 0); }
             for (int b = 0; b < sched->n_backends; b++) {
@@ -2181,7 +2181,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     // that far ahead; and the cross-device wait is expensive where the GPUs are not peers (rune: the
                     // gpu9 -> gpu6 crossing cost ~180 ms of host time per ubatch). GGML_SCHED_NO_SRC_WAIT=1 disables.
                     static const bool no_src_wait = getenv("GGML_SCHED_NO_SRC_WAIT") != NULL && atoi(getenv("GGML_SCHED_NO_SRC_WAIT")) != 0;
-                    if (!no_src_wait && sched->rotating && !stage_inputs && input_backend != split_backend && input_backend->iface.event_wait != NULL &&
+                    if (!no_src_wait && sched->rotating && !(stage_inputs && rotate_wait) && input_backend != split_backend && input_backend->iface.event_wait != NULL &&
                         sched->events[split_backend_id][sched->cur_copy] != NULL && split_backend->iface.cpy_tensor_async &&
                         ggml_backend_dev_type(ggml_backend_get_device(input_backend)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
                         ggml_backend_event_wait(input_backend, sched->events[split_backend_id][sched->cur_copy]);

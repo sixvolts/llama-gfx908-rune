@@ -500,7 +500,7 @@ bool ggml_cuda_mm_thin_f32_supported(const ggml_tensor * src0, const ggml_tensor
     const int64_t M = src0->ne[1];
     const int64_t N = src1->ne[1];
     return src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32
-        && M > 64 && M <= max_m && N >= min_n && K >= 64 && K % 64 == 0
+        && M > 64 && M <= max_m && N > 0 && N >= min_n && K >= 64 && K % 64 == 0
         && src0->ne[2] == 1 && src1->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[3] == 1
         && dst->ne[2] == 1 && dst->ne[3] == 1
         && src0->nb[0] == sizeof(float) && src0->nb[1] % 16 == 0 && (uintptr_t) src0->data % 16 == 0

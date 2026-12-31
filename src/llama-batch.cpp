@@ -754,7 +754,13 @@ void llama_batch_allocr::plan_decode_groups_by_seq(uint32_t n_ubatch, uint32_t n
     std::vector<llama_seq_id> order;
     std::vector<uint32_t>     n_tok(LLAMA_MAX_SEQ, 0);
     for (int32_t i = 0; i < batch.n_tokens; ++i) {
+        if (batch.n_seq_id[i] != 1) {
+            return;
+        }
         const llama_seq_id s = batch.seq_id[i][0];
+        if (s < 0 || s >= LLAMA_MAX_SEQ) {
+            return;
+        }
         if (n_tok[s]++ == 0) {
             order.push_back(s);
         }

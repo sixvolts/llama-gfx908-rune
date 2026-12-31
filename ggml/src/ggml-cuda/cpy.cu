@@ -479,6 +479,9 @@ static bool ggml_cuda_cpy_rows(const ggml_tensor * src0, ggml_tensor * src1, cud
     const bool vec = row_bytes % 16 == 0 && src0->nb[1] % 16 == 0 && src0->nb[2] % 16 == 0 && src0->nb[3] % 16 == 0
         && (uintptr_t) src0->data % 16 == 0 && (uintptr_t) src1->data % 16 == 0;
     const int64_t nrows = ggml_nrows(src0);
+    if (nrows == 0) {
+        return true;
+    }
     const int wpb = 4;
     // grid capped at 960 blocks (8 per CU on gfx908) and strided: a short copy kernel with exactly 1024/2048 blocks
     // of 256 threads hits the gfx908 launch cliff
