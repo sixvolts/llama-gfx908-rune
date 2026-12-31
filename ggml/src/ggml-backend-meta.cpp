@@ -3153,6 +3153,12 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
 
     // Preferentially use backend-specific allreduce_tensor_async (e.g. NCCL for CUDA), use a generic fallback if unavailable:
     auto allreduce_fallback = [&](size_t i) -> ggml_status {
+        for (size_t j = 0; j < n_backends; j++) {
+            const ggml_cgraph * cg = backend_ctx->backend_configs[j].cgraphs[i].cgraph_main;
+            if (cg == nullptr || cg->n_nodes <= 0) {
+                return GGML_STATUS_FAILED;
+            }
+        }
         std::vector<ggml_cgraph *> step_cgraphs(n_backends, nullptr);
 
         // Zero out nodes that were disabled due to having a zero-sized slice:

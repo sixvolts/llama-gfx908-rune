@@ -1854,7 +1854,7 @@ bool ggml_cuda_ar_p2p_launch_graph_node(
     if ((size_t) ne > GGML_CUDA_P2P_SMALL_ELEMS) {
         return false;
     }
-    if (!ggml_is_contiguously_allocated(tensor) ||
+    if (tensor->data == nullptr || !ggml_is_contiguously_allocated(tensor) ||
             (((uintptr_t) tensor->data & 0xF) != 0) || ((ggml_nbytes(tensor) & 0xF) != 0)) {
         return false;
     }

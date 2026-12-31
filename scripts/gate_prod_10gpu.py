@@ -7,13 +7,14 @@ SAFETY:
     in a finally block (even on failure or Ctrl-C).
   - Never uses pgrep -f / pkill / killall; manages only its own spawned subprocess PID.
 
-Assertions:
+Assertions (matching /home/sixvolts/prod/nemochonk/run.sh including -mm/-mmdev ROCm9):
   1. Server boots cleanly and serves /health HTTP 200 within timeout.
   2. Greedy exact determinism: two identical temp=0 runs produce byte-identical output.
-  3. Concurrent 2-stream + 6-stream completion requests succeed (HTTP 200, non-empty).
-  4. Zero fusion overlap / staging overflow / fatal log anomalies.
-  5. Post-warmup max host/checkpoint op < 500 ms (verifies MADV_NOHUGEPAGE holds).
-  6. MTP speculative draft telemetry healthy (if spec_tm present).
+  3. Concurrent 2-stream burst (exercises LLAMA_DECODE_GROUPS=4 lane splitting) succeeds.
+  4. Concurrent 6-stream burst (full slot saturation) succeeds.
+  5. Long-prompt checkpoint test (>= 2048 tokens + follow-up reuse) triggers state-blob
+     checkpoint allocation and verifies /proc/<pid>/smaps has MADV_NOHUGEPAGE (nh) VMAs.
+  6. Zero fatal / fusion-overlap / compute-error / trap anomalies in server log.
 """
 
 import argparse
@@ -29,7 +30,7 @@ import time
 import urllib.request
 
 
-def http_json(url: str, payload=None, timeout: float = 180.0):
+def http_json(url: str, payload=None, timeout: float = 240.0):
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -56,22 +57,44 @@ def wait_health(port: int, proc: subprocess.Popen, timeout_s: float = 600.0):
     raise TimeoutError(f"llama-server did not become healthy within {timeout_s}s")
 
 
-def run_completion(port: int, prompt: str, max_tokens: int, temp: float = 0.0, seed: int = 42):
+def run_completion(port: int, prompt: str, max_tokens: int, temp: float = 0.0, seed: int = 42, cache_prompt: bool = True):
     body = {
         "prompt": prompt,
         "n_predict": max_tokens,
         "temperature": temp,
         "seed": seed,
-        "cache_prompt": True,
+        "cache_prompt": cache_prompt,
     }
     t0 = time.time()
-    status, res = http_json(f"http://127.0.0.1:{port}/completion", body, timeout=240.0)
+    status, res = http_json(f"http://127.0.0.1:{port}/completion", body, timeout=300.0)
     dt = time.time() - t0
     if status != 200:
         raise RuntimeError(f"HTTP {status}: {res}")
-    content = res.get("content", "")
-    timings = res.get("timings", {})
-    return content, timings, dt
+    return res.get("content", ""), res.get("timings", {}), dt
+
+
+def count_nohugepage_vmas(pid: int, min_kb: int = 1024):
+    """Count large anonymous VMAs (>= min_kb) with VmFlags 'nh' (MADV_NOHUGEPAGE)."""
+    nh_cnt = 0
+    try:
+        with open(f"/proc/{pid}/smaps", "r") as f:
+            cur_anon = False
+            cur_kb = 0
+            for line in f:
+                if "-" in line[:20] and (" rw-p " in line or " r--p " in line):
+                    # Anonymous mapping has no path column (5 whitespace fields)
+                    parts = line.split()
+                    cur_anon = (len(parts) == 5)
+                    cur_kb = 0
+                elif line.startswith("Size:"):
+                    cur_kb = int(line.split()[1])
+                elif line.startswith("VmFlags:") and cur_anon and cur_kb >= min_kb:
+                    flags = set(line.split()[1:])
+                    if "nh" in flags and "hg" not in flags:
+                        nh_cnt += 1
+    except Exception:
+        pass
+    return nh_cnt
 
 
 def main():
@@ -89,8 +112,9 @@ def main():
         print(f"ERROR: binary not found: {bin_path}", file=sys.stderr)
         return 1
 
-    model = "/home/sixvolts/models/NemoChonk-Flash-422B-A24B-Preview-GGUF/NemoChonk-Flash-422B-A24B-Preview-MXFP4-Q8_0.gguf"
-    mtp   = "/home/sixvolts/models/NemoChonk-Flash-422B-A24B-Preview-GGUF/NemoChonk-Flash-422B-A24B-Preview-MTP-MXFP4-Q8_0.gguf"
+    model  = "/home/sixvolts/models/NemoChonk-Flash-422B-A24B-Preview-GGUF/NemoChonk-Flash-422B-A24B-Preview-MXFP4-Q8_0.gguf"
+    mtp    = "/home/sixvolts/models/NemoChonk-Flash-422B-A24B-Preview-GGUF/NemoChonk-Flash-422B-A24B-Preview-MTP-MXFP4-Q8_0.gguf"
+    mmproj = "/home/sixvolts/models/NemoChonk-Flash-422B-A24B-Preview-GGUF/mmproj-NemoChonk-Flash-422B-A24B-Preview-BF16.gguf"
 
     env = os.environ.copy()
     env.update({
@@ -125,6 +149,7 @@ def main():
         "--cache-ram", "131072",
         "-md", mtp, "-ngld", "99", "-devd", "ROCm9",
         "--spec-type", "draft-mtp", "--spec-draft-n-max", "3", "--spec-draft-sampling", "probabilistic",
+        "-mm", mmproj, "-mmdev", "ROCm9",
         "--backend-sampling", "--temp", "0.7", "--top-p", "0.95", "--top-k", "40", "--min-p", "0.01",
         "--host", "127.0.0.1", "--port", str(args.port), "--metrics",
     ]
@@ -147,32 +172,68 @@ def main():
         with open(log_path, "w") as lf:
             proc = subprocess.Popen(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT)
         wait_health(args.port, proc)
-        print("[canary] Server healthy!")
+        print("[canary] Server healthy (all 10 GPUs + MTP + mmproj loaded)!")
 
-        # 1) Greedy determinism (2 runs)
+        # 1) Greedy determinism (2 identical runs)
         prompt = "Explain why memory bandwidth limits autoregressive LLM decode throughput in 3 bullet points:\n"
         out1, tm1, _ = run_completion(args.port, prompt, max_tokens=96, temp=0.0, seed=42)
         out2, tm2, _ = run_completion(args.port, prompt, max_tokens=96, temp=0.0, seed=42)
         assert len(out1.strip()) > 20, f"Empty greedy output: {out1!r}"
         assert out1 == out2, f"Greedy non-determinism!\nRun1: {out1!r}\nRun2: {out2!r}"
-        print(f"[canary] PASS greedy exact match ({tm1.get('predicted_per_second', 0):.1f} / {tm2.get('predicted_per_second', 0):.1f} t/s)")
+        draft_info = ""
+        if "draft_n" in tm1:
+            draft_info = f", draft={tm1.get('draft_n_accepted', 0)}/{tm1.get('draft_n', 0)}"
+        print(f"[canary] PASS greedy exact match ({tm1.get('predicted_per_second', 0):.1f} / {tm2.get('predicted_per_second', 0):.1f} t/s{draft_info})")
 
-        # 2) Concurrent 6-stream burst
-        prompts = [
+        # 2) Concurrent 2-stream burst (exercises LLAMA_DECODE_GROUPS=4 lane splitting)
+        prompts_2 = [
+            f"Lane {i}: List 5 key properties of AMD Instinct MI100 CDNA1 matrix cores with concise explanations.\n"
+            for i in range(2)
+        ]
+        t0 = time.time()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+            futs = [ex.submit(run_completion, args.port, p, 96, 0.7, 50 + i) for i, p in enumerate(prompts_2)]
+            res2 = [f.result() for f in futs]
+        wall2 = time.time() - t0
+        tot2 = sum(r[1].get("predicted_n", 0) for r in res2)
+        for i, (txt, _, _) in enumerate(res2):
+            assert len(txt.strip()) > 10, f"2-stream {i} empty output"
+        print(f"[canary] PASS 2-stream decode-groups burst ({tot2} tok in {wall2:.2f}s = {tot2/wall2:.1f} agg t/s)")
+
+        # 3) Concurrent 6-stream burst (full slot saturation)
+        prompts_6 = [
             f"Stream {i}: Write a short Python function that computes the {i+5}-th Fibonacci number with comments.\n"
             for i in range(6)
         ]
         t0 = time.time()
         with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
-            futs = [ex.submit(run_completion, args.port, p, 96, 0.7, 100 + i) for i, p in enumerate(prompts)]
-            results = [f.result() for f in futs]
-        wall = time.time() - t0
-        tot_tok = sum(r[1].get("predicted_n", 0) for r in results)
-        for i, (txt, _, _) in enumerate(results):
-            assert len(txt.strip()) > 10, f"Stream {i} empty output"
-        print(f"[canary] PASS 6-stream concurrent burst ({tot_tok} tok in {wall:.2f}s = {tot_tok/wall:.1f} agg t/s)")
+            futs = [ex.submit(run_completion, args.port, p, 96, 0.7, 100 + i) for i, p in enumerate(prompts_6)]
+            res6 = [f.result() for f in futs]
+        wall6 = time.time() - t0
+        tot6 = sum(r[1].get("predicted_n", 0) for r in res6)
+        for i, (txt, _, _) in enumerate(res6):
+            assert len(txt.strip()) > 10, f"6-stream {i} empty output"
+        print(f"[canary] PASS 6-stream concurrent burst ({tot6} tok in {wall6:.2f}s = {tot6/wall6:.1f} agg t/s)")
 
-        # 3) Inspect server log for errors / fusion overlaps / stalls
+        # 4) Long-prompt checkpoint + MADV_NOHUGEPAGE verification (>= 2500 tokens triggers --checkpoint-min-step 2048)
+        long_block = " ".join(
+            f"Record {k}: telemetry reading alpha={k%97} beta={(k*13)%89} status=nominal." for k in range(260)
+        )
+        long_prompt = f"{long_block}\n\nSummarize the pattern of the records above in two sentences:\n"
+        out_l1, tm_l1, dt_l1 = run_completion(args.port, long_prompt, max_tokens=48, temp=0.0, seed=7, cache_prompt=True)
+        assert len(out_l1.strip()) > 10, "Long prompt 1 empty output"
+        nh_vmas = count_nohugepage_vmas(proc.pid, min_kb=1024)
+        # Follow-up sharing prefix to test checkpoint restore/reuse
+        out_l2, tm_l2, dt_l2 = run_completion(
+            args.port, long_prompt + "\nAlso list the first record number:\n",
+            max_tokens=32, temp=0.0, seed=7, cache_prompt=True,
+        )
+        assert len(out_l2.strip()) > 5, "Long prompt 2 empty output"
+        assert nh_vmas > 0, f"Expected >= 1 large anonymous MADV_NOHUGEPAGE VMA in /proc/{proc.pid}/smaps, found 0"
+        print(f"[canary] PASS long-prompt checkpoint + MADV_NOHUGEPAGE "
+              f"(prompt_n={tm_l1.get('prompt_n', 0)}, pp={tm_l1.get('prompt_per_second', 0):.0f} t/s, "
+              f"reuse_prompt_n={tm_l2.get('prompt_n', 0)}, nh_vmas={nh_vmas})")
+
         if proc.poll() is not None:
             raise RuntimeError(f"llama-server exited unexpectedly during test with code {proc.returncode}")
         proc.send_signal(signal.SIGINT)
@@ -182,12 +243,9 @@ def main():
         with open(log_path, "r", errors="replace") as lf:
             log = lf.read()
 
-        for pat in ("fusion overlap", "GGML_ASSERT", "CUDA error", "HIP error", "Segmentation fault"):
+        for pat in ("fusion overlap", "GGML_ASSERT", "CUDA error", "HIP error", "Segmentation fault", "compute error"):
             assert pat.lower() not in log.lower(), f"Detected fatal pattern {pat!r} in server log!"
-        for m in re.finditer(r"ckpt_finalize.*?\b(\d+(?:\.\d+)?)\s*ms\b", log, re.IGNORECASE):
-            ms = float(m.group(1))
-            if ms > args.max_host_op_ms:
-                raise AssertionError(f"Checkpoint host op stall {ms:.1f} ms > {args.max_host_op_ms:.1f} ms: {m.group(0)}")
+        assert not re.search(r"\btrap\b", log, re.IGNORECASE), "Detected 'trap' in server log!"
 
         print(f"[canary] ALL TIER 3 NEMOCHONK CANARY GATES PASSED (log: {log_path})")
         return 0

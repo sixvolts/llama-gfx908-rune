@@ -3744,7 +3744,7 @@ static bool ggml_backend_cuda_comm_p2p_whole_graph_prepare(
                 const ggml_tensor * t = cg->nodes[k];
                 mix((uint64_t) t->op | ((uint64_t) t->type << 16) | ((uint64_t) t->flags << 32));
                 mix((uint64_t) reinterpret_cast<uintptr_t>(t->data));
-                mix((uint64_t) reinterpret_cast<uintptr_t>(t->extra));
+                mix((uint64_t) (t->extra != nullptr));
                 for (int d = 0; d < GGML_MAX_DIMS; ++d) {
                     mix((uint64_t) t->ne[d]);
                     mix((uint64_t) t->nb[d]);
@@ -3755,6 +3755,7 @@ static bool ggml_backend_cuda_comm_p2p_whole_graph_prepare(
                 mix((uint64_t) t->view_offs);
                 if (const ggml_tensor * scratch = ggml_cuda_convert_scratch(t)) {
                     mix((uint64_t) reinterpret_cast<uintptr_t>(scratch->data));
+                    mix((uint64_t) scratch->ne[0]);
                 }
                 for (int s = 0; s < GGML_MAX_SRC; ++s) {
                     if (t->src[s] != nullptr) {
