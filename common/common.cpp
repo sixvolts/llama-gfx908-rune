@@ -23,6 +23,7 @@
 #include <iostream>
 #include <iterator>
 #include <mutex>
+#include <new>
 #include <regex>
 #include <sstream>
 #include <string>
@@ -52,6 +53,7 @@
 #endif
 
 #if defined(__linux__)
+#include <sys/mman.h>
 #include <sys/types.h>
 #include <pwd.h>
 #endif
@@ -2266,7 +2268,7 @@ bool common_prompt_batch_decode(
 namespace {
 struct state_blob_pool {
     std::mutex mtx;
-    std::list<std::vector<uint8_t>> free;   // oldest first
+    std::list<std::unique_ptr<common_state_blob::storage>> free;   // oldest first
     size_t   bytes  = 0;
     size_t   budget = 0;
     uint64_t n_hit  = 0;
@@ -2274,56 +2276,135 @@ struct state_blob_pool {
 };
 }
 
+common_state_blob::storage::~storage() {
+    if (ptr != nullptr) {
+#if defined(__linux__)
+        if (from_mmap) {
+            munmap(ptr, cap);
+            return;
+        }
+#endif
+        delete[] ptr;
+    }
+}
+
+static std::unique_ptr<common_state_blob::storage> state_blob_alloc_raw(size_t n) {
+    auto s = std::make_unique<common_state_blob::storage>();
+    if (n == 0) {
+        return s;
+    }
+#if defined(__linux__)
+    // Large state blobs (>= 1 MiB, e.g. 145.6 MiB target checkpoints): allocate directly via
+    // anonymous mmap + MADV_NOHUGEPAGE (bypassing glibc.malloc.hugetlb=1 MADV_HUGEPAGE which
+    // triggers multi-second direct THP compaction against fragmented file cache) and avoid
+    // std::vector::resize's eager value-init pass (Linux demand-zeroes pages once on first write).
+    static constexpr size_t k_mmap_threshold = 1024 * 1024;
+    if (n >= k_mmap_threshold) {
+        static const size_t page_sz = [] {
+            const long ps = sysconf(_SC_PAGESIZE);
+            return ps > 0 ? (size_t) ps : (size_t) 4096;
+        }();
+        if (n > SIZE_MAX - page_sz) {
+            throw std::bad_alloc();
+        }
+        const size_t cap = (n + page_sz - 1) & ~(page_sz - 1);
+        void * p = mmap(nullptr, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) {
+            throw std::bad_alloc();
+        }
+#ifdef MADV_NOHUGEPAGE
+        (void) madvise(p, cap, MADV_NOHUGEPAGE);
+#endif
+        s->ptr       = (uint8_t *) p;
+        s->size      = n;
+        s->cap       = cap;
+        s->from_mmap = true;
+        return s;
+    }
+#endif
+    s->ptr       = new uint8_t[n];
+    s->size      = n;
+    s->cap       = n;
+    s->from_mmap = false;
+    return s;
+}
+
 static state_blob_pool & state_blob_pool_get() {
     // never destroyed: blobs in static objects may be freed after it at exit
     static state_blob_pool * p = [] {
         auto * r = new state_blob_pool;
         const char * e = getenv("LLAMA_CKPT_RECYCLE_MIB");
-        r->budget = (e ? (size_t) std::max(0LL, atoll(e)) : 4096) * 1024 * 1024;
+        constexpr size_t k_max_mib = SIZE_MAX / (1024ULL * 1024ULL);
+        size_t mib = 4096;
+        if (e != nullptr) {
+            char * end = nullptr;
+            const long long v = std::strtoll(e, &end, 10);
+            if (end != e) {
+                mib = v <= 0 ? 0 : std::min<size_t>((size_t) v, k_max_mib);
+            }
+        }
+        r->budget = mib * 1024ULL * 1024ULL;
         return r;
     }();
     return *p;
 }
 
-static void state_blob_give(std::vector<uint8_t> * v) {
+static void state_blob_give(common_state_blob::storage * s) noexcept {
+    std::unique_ptr<common_state_blob::storage> us(s);
+    if (!us) {
+        return;
+    }
     auto & pool = state_blob_pool_get();
-    std::list<std::vector<uint8_t>> drop;
-    if (v->capacity() >= 4096 && v->capacity() <= pool.budget) {
+    if (us->cap < 4096 || us->cap > pool.budget) {
+        return;
+    }
+    std::list<std::unique_ptr<common_state_blob::storage>> drop;
+    try {
         std::lock_guard<std::mutex> lock(pool.mtx);
-        pool.bytes += v->capacity();
-        pool.free.push_back(std::move(*v));
+        const size_t cap = us->cap;
+        pool.free.push_back(std::move(us));
+        pool.bytes += cap;
         while (pool.bytes > pool.budget) {
-            pool.bytes -= pool.free.front().capacity();
+            pool.bytes -= pool.free.front()->cap;
             drop.splice(drop.end(), pool.free, pool.free.begin());
         }
+    } catch (const std::bad_alloc &) {
+        // us is destroyed cleanly without leaking or throwing out of shared_ptr deleter
     }
-    delete v;
 }
 
 // n bytes, taken from a freed buffer whose capacity is at most 1/8 larger if there is one (no page faults)
-static std::shared_ptr<std::vector<uint8_t>> state_blob_take(size_t n) {
+static std::shared_ptr<common_state_blob::storage> state_blob_take(size_t n) {
     auto & pool = state_blob_pool_get();
-    std::vector<uint8_t> v;
-    {
+    std::unique_ptr<common_state_blob::storage> s;
+    const bool poolable = (n >= 4096 && n <= pool.budget);
+    if (poolable) {
         std::lock_guard<std::mutex> lock(pool.mtx);
         auto best = pool.free.end();
         for (auto it = pool.free.begin(); it != pool.free.end(); ++it) {
-            const size_t cap = it->capacity();
-            if (cap >= n && cap - n <= n / 8 && (best == pool.free.end() || cap < best->capacity())) {
+            const size_t cap = (*it)->cap;
+            if (cap >= n && cap - n <= n / 8 && (best == pool.free.end() || cap < (*best)->cap)) {
                 best = it;
             }
         }
         if (best != pool.free.end()) {
-            pool.bytes -= best->capacity();
-            v = std::move(*best);
+            pool.bytes -= (*best)->cap;
+            s = std::move(*best);
             pool.free.erase(best);
             pool.n_hit++;
         } else {
             pool.n_miss++;
         }
     }
-    v.resize(n);
-    return std::shared_ptr<std::vector<uint8_t>>(new std::vector<uint8_t>(std::move(v)), state_blob_give);
+    if (s) {
+        s->size = n;
+    } else {
+        s = state_blob_alloc_raw(n);
+    }
+    if (poolable) {
+        return std::shared_ptr<common_state_blob::storage>(s.release(), state_blob_give);
+    }
+    return std::shared_ptr<common_state_blob::storage>(s.release());
 }
 
 bool common_state_blob::recycle() {
@@ -2349,35 +2430,54 @@ common_state_blob & common_state_blob::operator=(const common_state_blob & other
     }
     if (recycle() || !other.buf) {
         buf = other.buf;
+    } else if (other.buf->size == 0) {
+        buf.reset();
     } else {
-        buf = std::make_shared<std::vector<uint8_t>>(*other.buf);
+        auto copy = state_blob_alloc_raw(other.buf->size);
+        std::memcpy(copy->ptr, other.buf->ptr, other.buf->size);
+        buf = std::shared_ptr<storage>(copy.release());
     }
     return *this;
 }
 
 uint8_t * common_state_blob::alloc(size_t n) {
     if (!recycle()) {
-        if (!buf) {
-            buf = std::make_shared<std::vector<uint8_t>>();
+        if (n == 0) {
+            if (buf && buf.use_count() == 1) {
+                buf->size = 0;
+            } else {
+                buf.reset();
+            }
+            return nullptr;
         }
-        buf->resize(n);
-        return buf->data();
+        if (buf && buf.use_count() == 1 && buf->cap >= n) {
+            buf->size = n;
+            return buf->ptr;
+        }
+        auto s = state_blob_alloc_raw(n);
+        buf = std::shared_ptr<storage>(s.release());
+        return buf->ptr;
     }
-    if (buf && buf.use_count() == 1 && buf->size() == n) {
-        return buf->data();   // rewritten in place (e.g. the speculative checkpoint)
+    if (buf && buf.use_count() == 1 && buf->cap >= n && (n == 0 ? buf->cap == 0 : buf->cap - n <= n / 8)) {
+        buf->size = n;
+        return buf->ptr;   // rewritten in place (e.g. the speculative checkpoint)
     }
     buf.reset();
     if (n == 0) {
         return nullptr;
     }
     buf = state_blob_take(n);
-    return buf->data();
+    return buf->ptr;
 }
 
 void common_state_blob::clear() {
     if (!recycle()) {
         if (buf) {
-            buf->clear();
+            if (buf.use_count() == 1) {
+                buf->size = 0;
+            } else {
+                buf.reset();
+            }
         }
         return;
     }

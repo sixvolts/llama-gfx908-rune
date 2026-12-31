@@ -329,6 +329,19 @@ struct ckpt_staging_pool {
             bufs[i].busy = false;
         }
     }
+
+    void clear() {
+        if (ctx != nullptr) {
+            for (auto & b : bufs) {
+                if (b.ptr != nullptr) {
+                    llama_host_pinned_free(ctx, b.ptr);
+                    b.ptr = nullptr;
+                }
+            }
+        }
+        bufs.clear();
+        ctx = nullptr;
+    }
 };
 
 // LLAMA_CKPT_HASH_LOG=1 (diagnostics, state oracle): log a hash of each checkpoint part when it is complete, so two
@@ -380,22 +393,65 @@ struct server_slot {
         if (ckpt_pending.empty()) {
             return;
         }
+        auto pending = std::move(ckpt_pending);
+        ckpt_pending.clear();
+
+        struct release_guard_t {
+            ckpt_staging_pool * pool;
+            std::vector<ckpt_pending_t> & pending;
+            size_t next_idx = 0;
+            ~release_guard_t() {
+                if (pool != nullptr) {
+                    for (size_t i = next_idx; i < pending.size(); ++i) {
+                        pool->release(pending[i].staging);
+                    }
+                }
+            }
+        } guard { ckpt_pool, pending, 0 };
+
+        const int64_t t0 = ggml_time_us();
         if (sync) {
             llama_synchronize(ctx_tgt);
         }
-        for (const auto & p : ckpt_pending) {
-            for (auto & c : prompt.checkpoints) {
-                if (c.async_id == p.id) {
-                    const uint8_t * src = ckpt_pool->bufs[p.staging].ptr;
-                    memcpy(c.data_tgt.alloc(p.size), src, p.size);
-                    c.async_id = 0;
-                    ckpt_hash_log("tgt", id, c.n_tokens, c.data_tgt.data(), c.data_tgt.size());
+        const int64_t t1 = ggml_time_us();
+        size_t n_copied = 0;
+        size_t bytes_copied = 0;
+        for (size_t i = 0; i < pending.size(); ++i) {
+            const auto & p = pending[i];
+            for (auto it = prompt.checkpoints.begin(); it != prompt.checkpoints.end(); ++it) {
+                if (it->async_id == p.id) {
+                    try {
+                        uint8_t * dst = it->data_tgt.alloc(p.size);
+                        if (p.size > 0) {
+                            const uint8_t * src = ckpt_pool->bufs[p.staging].ptr;
+                            memcpy(dst, src, p.size);
+                        }
+                        it->async_id = 0;
+                        n_copied++;
+                        bytes_copied += p.size;
+                        ckpt_hash_log("tgt", id, it->n_tokens, it->data_tgt.data(), it->data_tgt.size());
+                    } catch (...) {
+                        // drop unfinalized checkpoints for this and any remaining pending entries
+                        prompt.checkpoints.erase(it);
+                        for (size_t j = i + 1; j < pending.size(); ++j) {
+                            prompt.checkpoints.remove_if([&](const common_prompt_checkpoint & c) {
+                                return c.async_id == pending[j].id;
+                            });
+                        }
+                        throw;
+                    }
                     break;
                 }
             }
             ckpt_pool->release(p.staging);
+            guard.next_idx = i + 1;
         }
-        ckpt_pending.clear();
+        const int64_t t2 = ggml_time_us();
+        if (t2 - t0 > host_op_log_us()) {
+            SLT_INF(*this, "ckpt_finalize: %zu pending (%.1f MiB) took %.1f ms (copy %.1f ms, sync %.1f ms)%s\n",
+                    n_copied, (float) bytes_copied / 1024 / 1024, (t2 - t0) / 1e3, (t2 - t1) / 1e3, (t1 - t0) / 1e3,
+                    state_recycle_stats().c_str());
+        }
     }
     std::mt19937 spec_synth_rng;
 
@@ -1316,6 +1372,16 @@ private:
         ctx_dft   = nullptr;
         model_dft = nullptr;
 
+        bool any_pending = false;
+        for (auto & s : slots) {
+            any_pending |= !s.ckpt_pending.empty();
+            s.ckpt_pending.clear();
+        }
+        if (any_pending && ctx_tgt != nullptr) {
+            llama_synchronize(ctx_tgt);
+        }
+        ckpt_pool.clear();
+
         llama_init.reset();
 
         ctx_tgt = nullptr;
@@ -1658,13 +1724,27 @@ private:
             return false;
         }
 
+        ckpt_pool.ctx = ctx_tgt;
+        {
+            const char * e = getenv("LLAMA_CKPT_STAGING_BUFS");
+            const size_t n_default = std::max<size_t>(4, (size_t) params_base.n_parallel);
+            size_t n_bufs = n_default;
+            if (e != nullptr) {
+                char * end = nullptr;
+                const long v = std::strtol(e, &end, 10);
+                if (end != e && v > 0) {
+                    n_bufs = (size_t) std::clamp<long>(v, 1L, 64L);
+                }
+            }
+            ckpt_pool.max_bufs = n_bufs;
+        }
+
         for (int i = 0; i < params_base.n_parallel; i++) {
             server_slot & slot = slots[i];
 
             slot.id      = i;
             slot.ctx_tgt = ctx_tgt;
             slot.ctx_dft = ctx_dft;
-            ckpt_pool.ctx  = ctx_tgt;
             slot.ckpt_pool = &ckpt_pool;
             slot.mem.init(ctx_tgt, ctx_dft);
             slot.spec    = spec.get();
@@ -2970,10 +3050,15 @@ private:
             const size_t sz = llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
             int si = slot.ckpt_pool->acquire(sz);
             if (si < 0) {
-                // every staging buffer still holds an unfinished copy: wait for them once, then reuse one
+                // every staging buffer still holds an unfinished copy: synchronize once, then finalize all
+                bool synced = false;
                 for (auto & s : slots) {
-                    s.ckpt_finalize(true);
+                    if (!s.ckpt_pending.empty()) {
+                        s.ckpt_finalize(!synced);
+                        synced = true;
+                    }
                 }
+                t_ckpt0 = ggml_time_us();
                 si = slot.ckpt_pool->acquire(sz);
             }
             if (si >= 0) {

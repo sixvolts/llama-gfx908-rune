@@ -1171,18 +1171,32 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char *);
 // fresh 145.6 MiB checkpoint vector cost ~40 ms of page faults + zeroing (the D2H copy itself ~12 ms), and seconds under
 // direct reclaim. Unset: a plain vector, deep-copied (the upstream behaviour).
 struct common_state_blob {
+    struct storage {
+        uint8_t * ptr       = nullptr;
+        size_t    size      = 0;
+        size_t    cap       = 0;
+        bool      from_mmap = false;
+
+        storage() = default;
+        ~storage();
+        storage(const storage &) = delete;
+        storage & operator=(const storage &) = delete;
+    };
+
     common_state_blob() = default;
     common_state_blob(const common_state_blob & other);
     common_state_blob & operator=(const common_state_blob & other);
     common_state_blob(common_state_blob &&) noexcept = default;
     common_state_blob & operator=(common_state_blob &&) noexcept = default;
 
-    size_t          size()  const { return buf ? buf->size() : 0; }
+    size_t          size()  const { return buf ? buf->size : 0; }
     bool            empty() const { return size() == 0; }
-    const uint8_t * data()  const { return buf ? buf->data() : nullptr; }
-    uint8_t *       data()        { return buf ? buf->data() : nullptr; }   // write only right after alloc()
+    const uint8_t * data()  const { return buf ? buf->ptr : nullptr; }
+    uint8_t *       data()        { return buf ? buf->ptr : nullptr; }   // write only right after alloc()
 
-    // an unshared buffer of n bytes to write the state into (contents unspecified)
+    // an unshared buffer of n bytes to write the state into (contents unspecified).
+    // Note: mutating methods (alloc/clear/release) assume single-writer ownership (no concurrent
+    // copy/destroy of sibling handles to the same underlying storage).
     uint8_t * alloc(size_t n);
 
     void clear();     // size 0 (unset: keeps the capacity, as std::vector::clear)
@@ -1193,7 +1207,7 @@ struct common_state_blob {
     static void stats(uint64_t & n_hit, uint64_t & n_miss, size_t & pooled);
 
 private:
-    std::shared_ptr<std::vector<uint8_t>> buf;
+    std::shared_ptr<storage> buf;
 };
 
 struct common_prompt_checkpoint {
