@@ -643,6 +643,10 @@ void llama_context::sched_reserve() {
     }
 
     sched_need_reserve = false;
+    sched_reserved_with_samplers      = false;
+    sched_reserved_with_full_sampling = false;
+    sched_reserved_max_sampler_nodes  = 0;
+    sched_reserved_max_nodes          = 0;
 
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
@@ -662,6 +666,10 @@ void llama_context::sched_reserve() {
 
     decode_lanes.clear();   // synchronized above; lanes are rebuilt on first use
     decode_lane_nodes = max_nodes;
+
+    resv_full_sched = nullptr;
+    resv_full_n     = -1;
+    resv_full_bad.clear();
 
     sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, cparams.sched_copies, cparams.op_offload));
 
@@ -741,6 +749,18 @@ void llama_context::sched_reserve() {
 
         if (!gf) {
             throw std::runtime_error("failed to allocate compute pp buffers");
+        }
+    }
+
+    sched_reserved_with_samplers      = !sampling.samplers.empty();
+    sched_reserved_with_full_sampling = false;
+    sched_reserved_max_sampler_nodes  = 0;
+    sched_reserved_max_nodes          = max_nodes;
+    for (const auto & [seq_id, sampler] : sampling.samplers) {
+        sched_reserved_max_sampler_nodes = std::max(sched_reserved_max_sampler_nodes, llama_sampler_backend_n_nodes(sampler));
+        const int32_t pure_k = llama_sampler_get_pure_top_k(sampler);
+        if (!mtp_sign_table || pure_k <= 0 || pure_k > 64) {
+            sched_reserved_with_full_sampling = true;
         }
     }
 
@@ -1333,10 +1353,9 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
             LLAMA_LOG_WARN("%s: backend sampling not supported with SPLIT_MODE_TENSOR; using CPU\n", __func__);
             warned = true;
         }
-        if (sampling.samplers.count(seq_id) > 0) {
-            sched_need_reserve = true;
+        if (sampling.samplers.erase(seq_id) > 0) {
+            invalidate_prev_graphs();
         }
-        sampling.samplers.erase(seq_id);
         return false;
     }
 
@@ -1351,9 +1370,23 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
         sampler->iface->backend_init(sampler, buft, cparams.n_outputs_max_per_seq);
 
-        sampling.samplers[seq_id] = sampler;
+        const uint32_t n_nodes = llama_sampler_backend_n_nodes(sampler);
+        const int32_t  pure_k  = llama_sampler_get_pure_top_k(sampler);
+        const bool     is_full = (!mtp_sign_table || pure_k <= 0 || pure_k > 64);
 
-        sched_need_reserve = true;
+        sampling.samplers[seq_id] = sampler;
+        invalidate_prev_graphs();
+
+        // Only force a full sched_reserve() (which drains GPUs and clears decode_lanes) when the reserved
+        // scheduler has not yet sized buffers/nodes for this sampler class or node count.
+        const uint32_t n_tokens_reserve = std::min(cparams.n_ctx, cparams.n_ubatch);
+        if (!sched ||
+            !sched_reserved_with_samplers ||
+            (is_full && !sched_reserved_with_full_sampling) ||
+            n_nodes > sched_reserved_max_sampler_nodes ||
+            graph_max_nodes(n_tokens_reserve) > sched_reserved_max_nodes) {
+            sched_need_reserve = true;
+        }
 
         return true;
     }
@@ -1361,18 +1394,16 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     if (sampler && !can_offload) {
         LLAMA_LOG_WARN("%s: sampler '%s' for seq_id = %d, cannot be offloaded to the backend\n", __func__, llama_sampler_name(sampler), seq_id);
 
-        if (sampling.samplers.count(seq_id) > 0) {
-            sched_need_reserve = true;
+        if (sampling.samplers.erase(seq_id) > 0) {
+            invalidate_prev_graphs();
         }
-
-        sampling.samplers.erase(seq_id);
 
         return false;
     }
 
-    sampling.samplers.erase(seq_id);
-
-    sched_need_reserve = true;
+    if (sampling.samplers.erase(seq_id) > 0) {
+        invalidate_prev_graphs();
+    }
 
     return true;
 }
@@ -1467,6 +1498,23 @@ void llama_context::decode_lanes_reset_graphs() {
             ggml_backend_sched_reset(l.sched.get());
         }
     }
+}
+
+void llama_context::invalidate_prev_graphs() {
+    static const bool async_inputs = getenv("GGML_SCHED_ASYNC_INPUTS") && atoi(getenv("GGML_SCHED_ASYNC_INPUTS")) != 0;
+    if (async_inputs) {
+        synchronize();
+    }
+    if (gf_res_prev) {
+        gf_res_prev->reset();
+    }
+    if (gf_res_reserve) {
+        gf_res_reserve->reset();
+    }
+    if (sched) {
+        ggml_backend_sched_reset(sched.get());
+    }
+    decode_lanes_reset_graphs();
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
@@ -2711,23 +2759,23 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         }
     }
 
-    uint32_t n_sampling_nodes = 0;
     uint32_t n_sampling_nodes_max = 0;
     for (const auto & [seq_id, sampler] : sampling.samplers) {
-        const uint32_t n_nodes = llama_sampler_backend_n_nodes(sampler);
-        n_sampling_nodes += n_nodes;
-        if (cparams.n_outputs_max_per_seq > 1) {
-            n_sampling_nodes_max = std::max(n_sampling_nodes_max, n_nodes);
-        }
+        n_sampling_nodes_max = std::max(n_sampling_nodes_max, llama_sampler_backend_n_nodes(sampler));
     }
 
-    const uint32_t n_sampling_outputs_max = std::min<uint64_t>(
-            std::min(n_tokens, cparams.n_outputs_max),
-            (uint64_t) cparams.n_seq_max * cparams.n_outputs_max_per_seq);
-
-    res += n_sampling_nodes;
-    if (n_sampling_outputs_max > 1) {
-        res += (n_sampling_outputs_max - 1) * n_sampling_nodes_max;
+    if (n_sampling_nodes_max > 0) {
+        const uint32_t n_sampling_outputs_max = std::min<uint64_t>(
+                std::min(n_tokens, cparams.n_outputs_max),
+                (uint64_t) cparams.n_seq_max * cparams.n_outputs_max_per_seq);
+        // Pre-budget for all cparams.n_seq_max slots (plus extra per-output chains when n_outputs_max_per_seq > 1)
+        // so installing samplers on additional slots does not grow graph_max_nodes() and force a full sched_reserve().
+        const uint64_t n_seq_budget = std::max<uint64_t>(cparams.n_seq_max, sampling.samplers.size());
+        const uint64_t n_chains     = (cparams.n_outputs_max_per_seq > 1 && n_sampling_outputs_max > 1)
+                ? (n_seq_budget + (uint64_t) (n_sampling_outputs_max - 1))
+                : n_seq_budget;
+        const uint64_t extra        = n_chains * (uint64_t) n_sampling_nodes_max;
+        res = (uint32_t) std::min<uint64_t>(UINT32_MAX, (uint64_t) res + extra);
     }
     return res;
 }

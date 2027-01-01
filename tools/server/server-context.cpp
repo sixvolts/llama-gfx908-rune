@@ -4052,7 +4052,25 @@ private:
                     return; // batch is full, skip remaining slots
                 }
                 if (prompt_sjf > 0.0 && prompt_done_in_batch) {
-                    return;
+                    // Co-batch additional short text prompts whose entire remaining prefill fits inside one ubatch,
+                    // avoiding 1-prompt-per-iteration serialization on concurrent short bursts while still preventing
+                    // multi-ubatch long prefills or multimodal encodes from delaying already-finished short prompts.
+                    if (!slot.is_processing() || !slot.task ||
+                            (slot.state != SLOT_STATE_PROCESSING_PROMPT && slot.state != SLOT_STATE_STARTED)) {
+                        return;
+                    }
+                    const bool has_media = (slot.task->n_tokens() > 0 && slot.task->tokens[0] == LLAMA_TOKEN_NULL) ||
+                            slot.task->tokens.find_next_media_chunk(0).first != nullptr;
+                    if (has_media) {
+                        return;
+                    }
+                    const size_t done  = (slot.state == SLOT_STATE_PROCESSING_PROMPT) ? (size_t) slot.prompt.n_tokens() : 0;
+                    const size_t n_tok = slot.task->n_tokens() > 0 ? (size_t) slot.task->n_tokens() : 0;
+                    const size_t rem   = n_tok > done ? (n_tok - done) : 1;
+                    const size_t short_cap = (size_t) std::min(n_ubatch, n_batch_prompt);
+                    if ((size_t) batch.size() + rem > short_cap) {
+                        return;
+                    }
                 }
 
                 if (!slot.is_processing()) {

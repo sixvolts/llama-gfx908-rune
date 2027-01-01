@@ -385,8 +385,13 @@ private:
 
     bool decode_lane_swap(uint32_t lane); // swap lane <-> sched/gf_res_prev; creates the lane on first use
     void decode_lanes_reset_graphs();     // no lane may reuse its graph (memory module changed)
+    void invalidate_prev_graphs();        // reset cached graphs across main scheduler and decode lanes
 
-    bool sched_need_reserve = true;
+    bool     sched_need_reserve                = true;
+    bool     sched_reserved_with_samplers      = false;
+    bool     sched_reserved_with_full_sampling = false;
+    uint32_t sched_reserved_max_sampler_nodes  = 0;
+    size_t   sched_reserved_max_nodes          = 0;
 
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
