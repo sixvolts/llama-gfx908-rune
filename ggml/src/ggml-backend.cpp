@@ -2409,6 +2409,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     const bool is_input_view = stage_views && !is_user_input && input->view_src != nullptr &&
                                (input->view_src->flags & GGML_TENSOR_FLAG_INPUT) != 0;
     if (stage_inputs && (is_user_input || is_input_view) &&
+            sched->n_copies > 1 &&
             sched->events[split_backend_id][sched->cur_copy] != NULL &&
             ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
             input_buf != NULL && ggml_backend_buffer_is_host(input_buf) &&

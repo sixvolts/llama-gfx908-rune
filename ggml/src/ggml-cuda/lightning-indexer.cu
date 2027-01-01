@@ -720,6 +720,148 @@ static __global__ void __launch_bounds__(256, 1) lightning_indexer_kernel_mfma2_
 #endif // defined(AMD_MFMA_AVAILABLE)
 }
 
+// Decode-shaped F32 lightning indexer for CDNA (GGML_CUDA_LI_DECODE, default on; =0 keeps vec kernel).
+// 4 lanes per (query, key) score evaluate quarters of a balanced 32-leaf top-down butterfly tree, combined via DPP quad permutes.
+namespace li_dec {
+constexpr int NT  = 256;
+constexpr int KPB = NT / 4;
+
+constexpr int bitrev3(int x) {
+    return ((x & 1) << 2) | (x & 2) | ((x & 4) >> 2);
+}
+
+template <int LO, int N>
+struct sub {
+    static __device__ __forceinline__ float run(const float4 (&kr)[8], const float4 * q4, const int r) {
+        if constexpr (N == 1) {
+            const float4 qv = q4[4*bitrev3(LO) + r];
+            float s = 0.0f;
+            ggml_cuda_mad(s, qv.x, kr[LO].x);
+            ggml_cuda_mad(s, qv.y, kr[LO].y);
+            ggml_cuda_mad(s, qv.z, kr[LO].z);
+            ggml_cuda_mad(s, qv.w, kr[LO].w);
+            return s;
+        } else {
+            const float a = sub<LO,       N/2>::run(kr, q4, r);
+            const float b = sub<LO + N/2, N/2>::run(kr, q4, r);
+            return a + b;
+        }
+    }
+};
+} // namespace li_dec
+
+template <int64_t N_HEAD, int NQ, int HC>
+static __global__ void __launch_bounds__(li_dec::NT, 1) lightning_indexer_kernel_decode_f32(
+        const float * Q, const char * K, const float * W, const half * M, float * dst,
+        int64_t n_stream, int64_t n_batch, int64_t n_kv,
+        size_t nb1, size_t nb2, size_t nb3,
+        size_t nbq1, size_t nbq2, size_t nbq3,
+        size_t nbk1, size_t nbk2, size_t nbk3,
+        size_t nbw1, size_t nbw2, size_t nbw3,
+        size_t nbm1, size_t nbm2, size_t nbm3,
+        int64_t nem3) {
+    using namespace li_dec;
+    GGML_UNUSED_VARS(n_stream, nb2, nbk1, nbw2, nbm2);
+    static_assert(N_HEAD % HC == 0, "head chunks");
+
+    const int tid      = threadIdx.x;
+    const int g        = tid % 4;
+    const int r        = ((g & 1) << 1) | (g >> 1);
+    const int ip       = blockIdx.x*KPB + tid/4;
+    const int i_stream = blockIdx.z;
+    const int q0       = blockIdx.y*NQ;
+
+    float mval[NQ];
+    int visible = 0;
+    const char * m_base = (const char *) M + (i_stream % nem3)*nbm3;
+#pragma unroll
+    for (int i = 0; i < NQ; ++i) {
+        float mv = -INFINITY;
+        if (q0 + i < n_batch && ip < n_kv) {
+            const half * m_row = (const half *) (m_base + (int64_t) (q0 + i)*nbm1);
+            mv = __half2float(m_row[ip]);
+        }
+        mval[i] = mv;
+        visible |= !(isinf(mv) && mv < 0.0f);
+    }
+    if (!__syncthreads_or(visible)) {
+        if (g == 0 && ip < n_kv) {
+#pragma unroll
+            for (int i = 0; i < NQ; ++i) {
+                if (q0 + i < n_batch) {
+                    ((float *) ((char *) dst + (int64_t) (q0 + i)*nb1 + i_stream*nb3))[ip] = mval[i];
+                }
+            }
+        }
+        return;
+    }
+
+    float4 kr[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        kr[j] = ip < n_kv ? ((const float4 *) (K + (int64_t) ip*nbk2 + i_stream*nbk3))[4*bitrev3(j) + r]
+                          : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+
+    __shared__ __align__(16) float4 q_s[NQ][HC][32];
+    __shared__ float w_s[NQ][N_HEAD];
+    for (int e = tid; e < NQ*N_HEAD; e += NT) {
+        const int i = e / N_HEAD;
+        const int h = e % N_HEAD;
+        w_s[i][h] = q0 + i < n_batch ? ((const float *) ((const char *) W + (int64_t) (q0 + i)*nbw1 + i_stream*nbw3))[h] : 0.0f;
+    }
+
+    const char * q_base = (const char *) Q + i_stream*nbq3;
+    float score[NQ];
+#pragma unroll
+    for (int i = 0; i < NQ; ++i) {
+        score[i] = 0.0f;
+    }
+
+    for (int h0 = 0; h0 < N_HEAD; h0 += HC) {
+        __syncthreads();
+        for (int e = tid; e < NQ*HC*32; e += NT) {
+            const int i  = e / (HC*32);
+            const int hh = (e / 32) % HC;
+            const int c4 = e % 32;
+            q_s[i][hh][c4] = q0 + i < n_batch ? ((const float4 *) (q_base + (int64_t) (q0 + i)*nbq2 + (int64_t) (h0 + hh)*nbq1))[c4]
+                                              : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        __syncthreads();
+#pragma unroll 4
+        for (int hh = 0; hh < HC; ++hh) {
+#pragma unroll
+            for (int i = 0; i < NQ; ++i) {
+                float t = sub<0, 8>::run(kr, q_s[i][hh], r);
+                t = t + __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(t), 0xB1, 0xF, 0xF, false));
+                t = t + __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(t), 0x4E, 0xF, 0xF, false));
+                const float w_val = w_s[i][h0 + hh];
+                float sum = (t > 0.0f) ? t : 0.0f;
+                score[i] += sum * w_val;
+            }
+        }
+    }
+
+    if (g == 0 && ip < n_kv) {
+#pragma unroll
+        for (int i = 0; i < NQ; ++i) {
+            if (q0 + i < n_batch) {
+                ((float *) ((char *) dst + (int64_t) (q0 + i)*nb1 + i_stream*nb3))[ip] = score[i] + mval[i];
+            }
+        }
+    }
+}
+
+static bool lightning_indexer_use_decode(const ggml_tensor * q, const ggml_tensor * k, int64_t n_batch) {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_LI_DECODE"); return e == nullptr || atoi(e) != 0; }();
+    if (!on || k->type != GGML_TYPE_F32 || n_batch < 1 || n_batch > 8) {
+        return false;
+    }
+    return ((uintptr_t) q->data % 16 == 0) && ((uintptr_t) k->data % 16 == 0) &&
+           (q->nb[1] % 16 == 0) && (q->nb[2] % 16 == 0) && (q->nb[3] % 16 == 0) &&
+           (k->nb[2] % 16 == 0) && (k->nb[3] % 16 == 0);
+}
+
 static bool lightning_indexer_use_mfma_f32() {
     static const bool en = [] {
         const char * e = getenv("GGML_CUDA_LI_MFMA");
@@ -792,6 +934,35 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     const int device = ggml_cuda_get_device();
     const int cc     = ggml_cuda_info().devices[device].cc;
+
+#if defined(GGML_USE_HIP)
+    if (GGML_CUDA_CC_IS_CDNA(cc) && n_embd == 128 && (n_head == 64 || n_head == 32) &&
+            lightning_indexer_use_decode(q, k, n_batch)) {
+        if (n_kv == 0) {
+            return;
+        }
+        dim3 block(li_dec::NT, 1, 1);
+        constexpr int NQ = 1;
+        dim3 grid((n_kv + li_dec::KPB - 1) / li_dec::KPB, (n_batch + NQ - 1) / NQ, n_stream);
+        auto launch = [&](auto kern) {
+            kern<<<grid, block, 0, ctx.stream()>>>(
+                q_d, k_d, w_d, m_d, dst_d,
+                n_stream, n_batch, n_kv,
+                nb1, nb2, nb3,
+                nbq1, nbq2, nbq3,
+                nbk1, nbk2, nbk3,
+                nbw1, nbw2, nbw3,
+                nbm1, nbm2, nbm3,
+                nem3);
+        };
+        if (n_head == 64) {
+            launch(lightning_indexer_kernel_decode_f32<64, NQ, 32>);
+        } else {
+            launch(lightning_indexer_kernel_decode_f32<32, NQ, 32>);
+        }
+        return;
+    }
+#endif // defined(GGML_USE_HIP)
 
     if (n_embd == 128 && n_head == 64) {
         if ((turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) && k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16) {

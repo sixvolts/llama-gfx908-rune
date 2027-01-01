@@ -147,7 +147,9 @@ static void mmvq_q8_0_v2_rpb(int rpb, const void * vx, const void * vy, float * 
         return;
     } else if constexpr (NB >= 224) {
         // Long rows (K >= 7168) at 2..4 columns: chunk 1 avoids VGPR spills completely.
-        if (rpb >= 4) {
+        if (rpb == 1) {
+            mmvq_q8_0_v2_launch<NB, ncols, 1, 2, 1>(vx, vy, dst, nrows, stride_row_x, stride_col_y, stride_col_dst, stream);
+        } else if (rpb >= 4) {
             mmvq_q8_0_v2_launch<NB, ncols, 4, 2, 1>(vx, vy, dst, nrows, stride_row_x, stride_col_y, stride_col_dst, stream);
         } else {
             mmvq_q8_0_v2_launch<NB, ncols, 2, 2, 1>(vx, vy, dst, nrows, stride_row_x, stride_col_y, stride_col_dst, stream);
@@ -157,13 +159,17 @@ static void mmvq_q8_0_v2_rpb(int rpb, const void * vx, const void * vy, float * 
         // K = 5632 / 6144 at 2..4 columns: chunk 2 balances occupancy vs load batching (overridable to ch=1 via env).
         static const int ch_env = getenv("GGML_MMVQ_Q8_CH24") ? atoi(getenv("GGML_MMVQ_Q8_CH24")) : 2;
         if (ch_env == 1) {
-            if (rpb >= 4) {
+            if (rpb == 1) {
+                mmvq_q8_0_v2_launch<NB, ncols, 1, 2, 1>(vx, vy, dst, nrows, stride_row_x, stride_col_y, stride_col_dst, stream);
+            } else if (rpb >= 4) {
                 mmvq_q8_0_v2_launch<NB, ncols, 4, 2, 1>(vx, vy, dst, nrows, stride_row_x, stride_col_y, stride_col_dst, stream);
             } else {
                 mmvq_q8_0_v2_launch<NB, ncols, 2, 2, 1>(vx, vy, dst, nrows, stride_row_x, stride_col_y, stride_col_dst, stream);
             }
         } else {
-            if (rpb >= 4) {
+            if (rpb == 1) {
+                mmvq_q8_0_v2_launch<NB, ncols, 1, 2, 2>(vx, vy, dst, nrows, stride_row_x, stride_col_y, stride_col_dst, stream);
+            } else if (rpb >= 4) {
                 mmvq_q8_0_v2_launch<NB, ncols, 4, 2, 2>(vx, vy, dst, nrows, stride_row_x, stride_col_y, stride_col_dst, stream);
             } else {
                 mmvq_q8_0_v2_launch<NB, ncols, 2, 2, 2>(vx, vy, dst, nrows, stride_row_x, stride_col_y, stride_col_dst, stream);
@@ -172,7 +178,9 @@ static void mmvq_q8_0_v2_rpb(int rpb, const void * vx, const void * vy, float * 
         return;
     } else {
         // Short/medium rows (K <= 4096) at 2..4 columns: all loads up front fit in VGPRs.
-        if (rpb >= 4) {
+        if (rpb == 1) {
+            mmvq_q8_0_v2_launch<NB, ncols, 1, 2, 1 << 20>(vx, vy, dst, nrows, stride_row_x, stride_col_y, stride_col_dst, stream);
+        } else if (rpb >= 4) {
             mmvq_q8_0_v2_launch<NB, ncols, 4, 2, 1 << 20>(vx, vy, dst, nrows, stride_row_x, stride_col_y, stride_col_dst, stream);
         } else {
             mmvq_q8_0_v2_launch<NB, ncols, 2, 2, 1 << 20>(vx, vy, dst, nrows, stride_row_x, stride_col_y, stride_col_dst, stream);
@@ -198,8 +206,9 @@ static void mmvq_q8_0_v2_wide(int nrows, const void * vx, const void * vy, float
 template <int NB>
 static void mmvq_q8_0_v2_ncols(int ncols, const void * vx, const void * vy, float * dst, int nrows, int stride_row_x,
         int stride_col_y, int stride_col_dst, cudaStream_t stream) {
-    static const int rpb_env = getenv("GGML_MMVQ_Q8_RPB") ? atoi(getenv("GGML_MMVQ_Q8_RPB")) : 0;
-    const int rpb = rpb_env > 0 ? rpb_env : (ncols == 1 ? 1 : (nrows >= 2048 ? 4 : 2));
+    static const int rpb_env   = getenv("GGML_MMVQ_Q8_RPB")       ? atoi(getenv("GGML_MMVQ_Q8_RPB"))       : 0;
+    static const int rpb_small = getenv("GGML_MMVQ_Q8_RPB_SMALL") ? atoi(getenv("GGML_MMVQ_Q8_RPB_SMALL")) : 1;
+    const int rpb = rpb_env > 0 ? rpb_env : (ncols == 1 ? 1 : (rpb_small > 0 && nrows <= 512 ? rpb_small : (nrows >= 2048 ? 4 : 2)));
     switch (ncols) {
         case 1: mmvq_q8_0_v2_rpb<NB, 1>(rpb, vx, vy, dst, nrows, stride_row_x, stride_col_y, stride_col_dst, stream); break;
         case 2: mmvq_q8_0_v2_rpb<NB, 2>(rpb, vx, vy, dst, nrows, stride_row_x, stride_col_y, stride_col_dst, stream); break;
@@ -390,6 +399,10 @@ bool ggml_cuda_mmvq_q8_v2(
         case  8192: mmvq_q8_0_v2_ncols<256>(ncols_dst, vx, vy, dst, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream); return true;
         case 11264: if (ncols_dst > 1 && ncols_dst < 5 && !longk) { return false; }
                     mmvq_q8_0_v2_ncols<352>(ncols_dst, vx, vy, dst, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream); return true;
+        case 12288: if (ncols_dst > 1 && ncols_dst < 5 && !longk) { return false; }
+                    mmvq_q8_0_v2_ncols<384>(ncols_dst, vx, vy, dst, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream); return true;
+        case 16384: if (ncols_dst > 1 && ncols_dst < 5 && !longk) { return false; }
+                    mmvq_q8_0_v2_ncols<512>(ncols_dst, vx, vy, dst, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream); return true;
         case 22528: if (ncols_dst > 1 && ncols_dst < 5 && !longk) { return false; }
                     mmvq_q8_0_v2_ncols<704>(ncols_dst, vx, vy, dst, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream); return true;
         default: return false;
