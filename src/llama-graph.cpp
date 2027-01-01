@@ -1579,6 +1579,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     cross            (params.cross),
     samplers         (params.samplers),
     mtp_sign_table   (params.mtp_sign_table),
+    mtp_hadamard_meta(params.mtp_hadamard_meta),
     mtp_output_w     (params.mtp_output_w),
     n_vocab          (params.n_vocab),
     cb_func          (params.cb),
@@ -4395,7 +4396,7 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_graph_context::build_shortlist_topk(
     const int32_t n_words_w        = (int32_t) (w->ne[0] / 32);
     const int32_t max_active_words = (env_max_words >= 0)
         ? env_max_words
-        : ((n_words_w <= 128) ? 0 : ((k_top > 10) ? 128 : 80));
+        : ((mtp_hadamard_meta != nullptr || n_words_w <= 128) ? 0 : ((k_top > 10) ? 128 : 80));
 
     const int64_t V_table = w->ne[1];
     const int64_t V_limit = (n_vocab_limit > 0 && n_vocab_limit < V_table) ? n_vocab_limit : V_table;
@@ -4403,7 +4404,17 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_graph_context::build_shortlist_topk(
     const int64_t M       = n_waves * k_per_wave;
     const int64_t n_rows  = x->ne[1];
 
-    ggml_tensor * s1_args[2] = { mtp_sign_table, x };
+    ggml_tensor * x_s1 = x;
+    if (mtp_hadamard_meta != nullptr) {
+        GGML_ASSERT(mtp_hadamard_meta->ne[0] == x->ne[0]);
+        ggml_tensor * had_args[2] = { x, mtp_hadamard_meta };
+        x_s1 = ggml_custom_4d(
+            ctx0, GGML_TYPE_F32, x->ne[0], x->ne[1], 1, 1,
+            had_args, 2, nullptr, 1, const_cast<char *>("ggml_internal_mtp_hadamard_x"));
+        ggml_set_name(x_s1, "mtp_hadamard_x");
+    }
+
+    ggml_tensor * s1_args[2] = { mtp_sign_table, x_s1 };
     ggml_tensor * shortlist_ids = ggml_custom_4d(
         ctx0, GGML_TYPE_I32, M, n_rows, 1, 1,
         s1_args, 2, nullptr, 1, const_cast<char *>("ggml_internal_mtp_sign_shortlist"));

@@ -78,9 +78,67 @@ __device__ __forceinline__ float mtp_dequant_q6_K_elem(const block_q6_K & blk, i
     return __half2float(blk.d) * (float) sc[s_idx] * (float) q;
 }
 
+static inline int mtp_hadamard_block_size(int K) {
+    return K & (-K);
+}
+
+static inline size_t mtp_hadamard_smem_bytes(int K, bool two_round) {
+    return (size_t)(two_round ? 2 * K : K) * sizeof(float);
+}
+
+static inline bool mtp_hadamard_smem_ok(size_t smem_bytes, size_t extra_static_bytes) {
+#if defined(GGML_USE_HIP)
+    return smem_bytes + extra_static_bytes <= 65536u;
+#else
+    return smem_bytes + extra_static_bytes <= 49152u;
+#endif
+}
+
+__device__ __forceinline__ void mtp_fwht_blocks_lds(float * s_x, int K, int h_block, int tid) {
+    const int lane = tid & (MTP_DEV_WARP_SIZE - 1);
+    const int wave = tid / MTP_DEV_WARP_SIZE;
+    const int h_warp_lim = (h_block < MTP_DEV_WARP_SIZE) ? h_block : MTP_DEV_WARP_SIZE;
+
+    // Warp-shuffle stages h = 1 .. h_warp_lim/2 (zero LDS bank conflicts, zero inter-stage barriers)
+    for (int base = wave * MTP_DEV_WARP_SIZE; base < K; base += 256) {
+        const int idx = base + lane;
+        float v = (idx < K) ? s_x[idx] : 0.0f;
+        #pragma unroll
+        for (int h = 1; h < MTP_DEV_WARP_SIZE; h <<= 1) {
+            if (h < h_warp_lim) {
+                const float o = mtp_shfl_xor(v, h);
+                v = (lane & h) ? (o - v) : (v + o);
+            }
+        }
+        if (idx < K) {
+            s_x[idx] = v;
+        }
+    }
+    __syncthreads();
+
+    // Remaining cross-wave LDS butterfly stages h >= MTP_DEV_WARP_SIZE
+    const int n_pairs = K >> 1;
+    for (int h = MTP_DEV_WARP_SIZE; h < h_block; h <<= 1) {
+        const int mask = h - 1;
+        for (int p = tid; p < n_pairs; p += 256) {
+            const int i0 = ((p & ~mask) << 1) | (p & mask);
+            const int i1 = i0 | h;
+            const float u = s_x[i0];
+            const float v = s_x[i1];
+            s_x[i0] = u + v;
+            s_x[i1] = u - v;
+        }
+        __syncthreads();
+    }
+}
+
 // ----------------------------------------------------------------------------
 // Op 1: mtp_sign_build
 //   src[0]: W (Q4_K, Q6_K, or Q8_0, [K, V])
+//   src[1]: (optional) mtp_hadamard_meta (I32 [K, 1] for pow2 K or [K, 3] for 2-round FWHT)
+//           row 0: float d1[K] (+/-1.0f bitcast to I32)
+//           row 1: int32 perm[K] (only when two_round)
+//           row 2: float d2[K] (+/-1.0f bitcast to I32, only when two_round)
 //   dst:    I32 [V_pad, K/32 + 1]
 // ----------------------------------------------------------------------------
 template <int kMode> // 0=Q6_K, 1=Q8_0, 2=Q4_K
@@ -177,8 +235,133 @@ static __global__ void mtp_sign_build_kernel(
     reinterpret_cast<float *>(table + (size_t) n_words * V_pad)[slot] = isfinite(sc_out) ? sc_out : 0.0f;
 }
 
+template <int kMode> // 0=Q6_K, 1=Q8_0, 2=Q4_K
+static __global__ __launch_bounds__(256, 1) void mtp_sign_build_hadamard_kernel(
+        const void    * __restrict__ W_raw,
+        const int32_t * __restrict__ meta,
+        int V, int K, int h_block, int two_round, int n_waves, int V_pad,
+        uint32_t      * __restrict__ table) {
+    constexpr int kWavesPerBlk = 256 / MTP_DEV_WARP_SIZE;
+    extern __shared__ float s_buf[];
+    __shared__ float s_reduce[kWavesPerBlk];
+
+    const int slot    = (int) blockIdx.x;
+    const int tid     = (int) threadIdx.x;
+    const int lane    = tid & (MTP_DEV_WARP_SIZE - 1);
+    const int wave    = tid / MTP_DEV_WARP_SIZE;
+    const int wave_id = slot >> 8;
+    const int local   = slot & 255;
+    const int row     = local * n_waves + wave_id;
+    const int n_words = K >> 5;
+
+    if (row >= V) {
+        for (int w = tid; w < n_words; w += 256) {
+            table[(size_t) w * V_pad + slot] = 0u;
+        }
+        if (tid == 0) {
+            reinterpret_cast<float *>(table + (size_t) n_words * V_pad)[slot] = 0.0f;
+        }
+        return;
+    }
+
+    const float * d1 = reinterpret_cast<const float *>(meta);
+    float * s_a = s_buf;
+
+    if constexpr (kMode == 0) {
+        const int nb = K / QK_K;
+        const block_q6_K * wrow = reinterpret_cast<const block_q6_K *>(W_raw) + (size_t) row * nb;
+        for (int j = tid; j < K; j += 256) {
+            const float v = mtp_dequant_q6_K_elem(wrow[j >> 8], j & 255);
+            s_a[j] = isfinite(v) ? (v * d1[j]) : 0.0f;
+        }
+    } else if constexpr (kMode == 1) {
+        const int nb = K / QK8_0;
+        const block_q8_0 * wrow = reinterpret_cast<const block_q8_0 *>(W_raw) + (size_t) row * nb;
+        for (int j = tid; j < K; j += 256) {
+            const block_q8_0 & blk = wrow[j >> 5];
+            const float v = __half2float(blk.d) * (float) blk.qs[j & 31];
+            s_a[j] = isfinite(v) ? (v * d1[j]) : 0.0f;
+        }
+    } else {
+        const int nb = K / QK_K;
+        const block_q4_K * wrow = reinterpret_cast<const block_q4_K *>(W_raw) + (size_t) row * nb;
+        for (int j = tid; j < K; j += 256) {
+            const block_q4_K & blk = wrow[j >> 8];
+            const int sb = (j >> 5) & 7;
+            uint8_t sc, m;
+            mtp_get_scale_min_k4(sb, blk.scales, sc, m);
+            const float2 dm = __half22float2(blk.dm);
+            const float d    = dm.x * (float) sc;
+            const float minv = dm.y * (float) m;
+            const uint8_t * qs = blk.qs + (sb >> 1) * 32;
+            const int i = j & 31;
+            const int qv = (sb & 1) ? (qs[i] >> 4) : (qs[i] & 0x0F);
+            const float v = d * (float) qv - minv;
+            s_a[j] = isfinite(v) ? (v * d1[j]) : 0.0f;
+        }
+    }
+    __syncthreads();
+
+    mtp_fwht_blocks_lds(s_a, K, h_block, tid);
+
+    const float inv_sqrt = 1.0f / sqrtf((float) h_block);
+    float * s_out = s_a;
+    if (two_round) {
+        const int32_t * perm = meta + K;
+        const float   * d2   = reinterpret_cast<const float *>(meta + 2 * K);
+        float * s_b = s_buf + K;
+        for (int j = tid; j < K; j += 256) {
+            const int pj = perm[j];
+            s_b[j] = (pj >= 0 && pj < K) ? (s_a[pj] * inv_sqrt * d2[j]) : 0.0f;
+        }
+        __syncthreads();
+        mtp_fwht_blocks_lds(s_b, K, h_block, tid);
+        s_out = s_b;
+    }
+
+    float loc_abs = 0.0f;
+    for (int j = tid; j < K; j += 256) {
+        float v = s_out[j] * inv_sqrt;
+        if (!isfinite(v)) {
+            v = 0.0f;
+        }
+        s_out[j] = v;
+        loc_abs += fabsf(v);
+    }
+    #pragma unroll
+    for (int off = MTP_DEV_WARP_SIZE / 2; off > 0; off >>= 1) {
+        loc_abs += mtp_shfl_xor(loc_abs, off);
+    }
+    if (lane == 0) {
+        s_reduce[wave] = loc_abs;
+    }
+    __syncthreads();
+
+    if (tid < n_words) {
+        uint32_t word = 0u;
+        const int c0 = tid << 5;
+        #pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            if (s_out[c0 + i] >= 0.0f) {
+                word |= (1u << i);
+            }
+        }
+        table[(size_t) tid * V_pad + slot] = word;
+    }
+    if (tid == 0) {
+        float abs_sum = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < kWavesPerBlk; ++w) {
+            abs_sum += s_reduce[w];
+        }
+        const float sc_out = abs_sum / (float) K;
+        reinterpret_cast<float *>(table + (size_t) n_words * V_pad)[slot] = isfinite(sc_out) ? sc_out : 0.0f;
+    }
+}
+
 bool ggml_cuda_internal_mtp_sign_build_supported(const ggml_tensor * op) {
-    const ggml_tensor * w = op->src[0];
+    const ggml_tensor * w    = op->src[0];
+    const ggml_tensor * meta = op->src[1];
     if (w == nullptr || op->type != GGML_TYPE_I32) {
         return false;
     }
@@ -202,19 +385,53 @@ bool ggml_cuda_internal_mtp_sign_build_supported(const ggml_tensor * op) {
     if (V < MTP_ROWS_PER_WAVE || V > INT32_MAX - MTP_ROWS_PER_WAVE) {
         return false;
     }
+    if (meta != nullptr) {
+        if (meta->type != GGML_TYPE_I32 || !ggml_is_contiguous(meta) || (meta->view_offs % 4) != 0 ||
+            ggml_n_dims(meta) > 2) {
+            return false;
+        }
+        const int h_block = mtp_hadamard_block_size((int) K);
+        const bool two_round = (h_block < (int) K);
+        if (meta->ne[0] != K || meta->ne[1] != (two_round ? 3 : 1)) {
+            return false;
+        }
+        if (!mtp_hadamard_smem_ok(mtp_hadamard_smem_bytes((int) K, two_round), 64u)) {
+            return false;
+        }
+    }
     const int64_t n_waves = (V + MTP_ROWS_PER_WAVE - 1) / MTP_ROWS_PER_WAVE;
     return op->ne[0] == n_waves * MTP_ROWS_PER_WAVE &&
            op->ne[1] == (K / 32) + 1;
 }
 
 void ggml_cuda_internal_mtp_sign_build(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const ggml_tensor * w = dst->src[0];
+    const ggml_tensor * w    = dst->src[0];
+    const ggml_tensor * meta = dst->src[1];
     const int K = (int) w->ne[0];
     const int V = (int) w->ne[1];
     const int n_waves = (V + MTP_ROWS_PER_WAVE - 1) / MTP_ROWS_PER_WAVE;
     const int V_pad   = n_waves * MTP_ROWS_PER_WAVE;
-    const int blocks  = (V_pad + 255) / 256;
 
+    if (meta != nullptr) {
+        const int h_block    = mtp_hadamard_block_size(K);
+        const bool two_round = (h_block < K);
+        const size_t smem    = mtp_hadamard_smem_bytes(K, two_round);
+        const int32_t * mptr = (const int32_t *) meta->data;
+        if (w->type == GGML_TYPE_Q6_K) {
+            mtp_sign_build_hadamard_kernel<0><<<V_pad, 256, smem, ctx.stream()>>>(
+                w->data, mptr, V, K, h_block, two_round ? 1 : 0, n_waves, V_pad, (uint32_t *) dst->data);
+        } else if (w->type == GGML_TYPE_Q8_0) {
+            mtp_sign_build_hadamard_kernel<1><<<V_pad, 256, smem, ctx.stream()>>>(
+                w->data, mptr, V, K, h_block, two_round ? 1 : 0, n_waves, V_pad, (uint32_t *) dst->data);
+        } else {
+            mtp_sign_build_hadamard_kernel<2><<<V_pad, 256, smem, ctx.stream()>>>(
+                w->data, mptr, V, K, h_block, two_round ? 1 : 0, n_waves, V_pad, (uint32_t *) dst->data);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
+    const int blocks  = (V_pad + 255) / 256;
     if (w->type == GGML_TYPE_Q6_K) {
         mtp_sign_build_kernel<0><<<blocks, 256, 0, ctx.stream()>>>(
             w->data, V, K, n_waves, V_pad, (uint32_t *) dst->data);
@@ -225,6 +442,106 @@ void ggml_cuda_internal_mtp_sign_build(ggml_backend_cuda_context & ctx, ggml_ten
         mtp_sign_build_kernel<2><<<blocks, 256, 0, ctx.stream()>>>(
             w->data, V, K, n_waves, V_pad, (uint32_t *) dst->data);
     }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// ----------------------------------------------------------------------------
+// Op 1b: mtp_hadamard_x (PopSieve orthogonal randomized block-FWHT on X)
+//   src[0]: x                 (F32 [K, N])
+//   src[1]: mtp_hadamard_meta (I32 [K, 1] or [K, 3])
+//   dst:    x_rot             (F32 [K, N])
+// ----------------------------------------------------------------------------
+static __global__ __launch_bounds__(256, 1) void mtp_hadamard_x_kernel(
+        const float   * __restrict__ x,
+        const int32_t * __restrict__ meta,
+        int K, int h_block, int two_round,
+        float         * __restrict__ x_rot) {
+    extern __shared__ float s_buf[];
+    const int q   = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const float * src_row = x     + (size_t) q * K;
+    float       * dst_row = x_rot + (size_t) q * K;
+    const float * d1      = reinterpret_cast<const float *>(meta);
+    float * s_a = s_buf;
+
+    for (int j = tid; j < K; j += 256) {
+        const float v = src_row[j];
+        s_a[j] = isfinite(v) ? (v * d1[j]) : 0.0f;
+    }
+    __syncthreads();
+
+    mtp_fwht_blocks_lds(s_a, K, h_block, tid);
+
+    const float inv_sqrt = 1.0f / sqrtf((float) h_block);
+    const float * s_out = s_a;
+    if (two_round) {
+        const int32_t * perm = meta + K;
+        const float   * d2   = reinterpret_cast<const float *>(meta + 2 * K);
+        float * s_b = s_buf + K;
+        for (int j = tid; j < K; j += 256) {
+            const int pj = perm[j];
+            s_b[j] = (pj >= 0 && pj < K) ? (s_a[pj] * inv_sqrt * d2[j]) : 0.0f;
+        }
+        __syncthreads();
+        mtp_fwht_blocks_lds(s_b, K, h_block, tid);
+        s_out = s_b;
+    }
+
+    for (int j = tid; j < K; j += 256) {
+        const float v = s_out[j] * inv_sqrt;
+        dst_row[j] = isfinite(v) ? v : 0.0f;
+    }
+}
+
+bool ggml_cuda_internal_mtp_hadamard_x_supported(const ggml_tensor * op) {
+    const ggml_tensor * x    = op->src[0];
+    const ggml_tensor * meta = op->src[1];
+    if (x == nullptr || meta == nullptr) {
+        return false;
+    }
+    if (x->type != GGML_TYPE_F32 || meta->type != GGML_TYPE_I32 || op->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_is_contiguous(x) || !ggml_is_contiguous(meta) || !ggml_is_contiguous(op)) {
+        return false;
+    }
+    if ((x->view_offs % 4) != 0 || (meta->view_offs % 4) != 0 || (op->view_offs % 4) != 0) {
+        return false;
+    }
+    if (ggml_n_dims(x) > 2 || ggml_n_dims(meta) > 2 || op->ne[2] != 1 || op->ne[3] != 1) {
+        return false;
+    }
+    const int64_t K = x->ne[0];
+    const int64_t N = x->ne[1];
+    if (K < 32 || K > MTP_MAX_K || (K % 32 != 0)) {
+        return false;
+    }
+    if (N < 1 || N > 65535) {
+        return false;
+    }
+    const int h_block = mtp_hadamard_block_size((int) K);
+    const bool two_round = (h_block < (int) K);
+    if (meta->ne[0] != K || meta->ne[1] != (two_round ? 3 : 1)) {
+        return false;
+    }
+    if (!mtp_hadamard_smem_ok(mtp_hadamard_smem_bytes((int) K, two_round), 0u)) {
+        return false;
+    }
+    return op->ne[0] == K && op->ne[1] == N;
+}
+
+void ggml_cuda_internal_mtp_hadamard_x(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * x    = dst->src[0];
+    const ggml_tensor * meta = dst->src[1];
+    const int K          = (int) x->ne[0];
+    const int N          = (int) x->ne[1];
+    const int h_block    = mtp_hadamard_block_size(K);
+    const bool two_round = (h_block < K);
+    const size_t smem    = mtp_hadamard_smem_bytes(K, two_round);
+
+    mtp_hadamard_x_kernel<<<N, 256, smem, ctx.stream()>>>(
+        (const float *) x->data, (const int32_t *) meta->data,
+        K, h_block, two_round ? 1 : 0, (float *) dst->data);
     CUDA_CHECK(cudaGetLastError());
 }
 

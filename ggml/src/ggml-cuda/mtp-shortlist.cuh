@@ -5,6 +5,9 @@
 bool ggml_cuda_internal_mtp_sign_build_supported(const ggml_tensor * op);
 void ggml_cuda_internal_mtp_sign_build(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+bool ggml_cuda_internal_mtp_hadamard_x_supported(const ggml_tensor * op);
+void ggml_cuda_internal_mtp_hadamard_x(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
 bool ggml_cuda_internal_mtp_sign_shortlist_supported(const ggml_tensor * op);
 void ggml_cuda_internal_mtp_sign_shortlist(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
