@@ -544,7 +544,17 @@ static int test_glm53_guards_and_moe(ggml_backend_t gpu, ggml_backend_t cpu) {
     return 0;
 }
 
-// 6. PopSieve Hadamard shortlist parity (1-round K=4096 & 2-round K=5632, Q8_0/Q6_K/Q4_K, r=1/2, CPU reject)
+// 6. PopSieve stateless Hadamard + fused prep_nxb + kR=6 parity (K=4096 & K=5632, Q8_0/Q6_K/Q4_K)
+static inline float cpu_hadamard_sign(int round, int j) {
+    uint32_t h = (uint32_t) j ^ (round == 0 ? 0x504F5053u : 0x49455645u);
+    h ^= h >> 16;
+    h *= 0x85ebca6bu;
+    h ^= h >> 13;
+    h *= 0xc2b2ae35u;
+    h ^= h >> 16;
+    return (h & 1u) ? 1.0f : -1.0f;
+}
+
 static void cpu_fwht_blocks(std::vector<float> & v, int64_t K, int64_t h_block) {
     const float inv_sqrt = 1.0f / std::sqrt((float) h_block);
     for (int64_t base = 0; base < K; base += h_block) {
@@ -565,54 +575,42 @@ static void cpu_fwht_blocks(std::vector<float> & v, int64_t K, int64_t h_block) 
     }
 }
 
-static std::vector<int32_t> build_popsieve_hadamard_meta(int64_t K, int64_t & h_block, bool & two_round) {
-    h_block = K & (-K);
-    two_round = (h_block < K);
-    const int64_t meta_rows = two_round ? 3 : 1;
-    auto splitmix64 = [](uint64_t & state) -> uint64_t {
-        uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
-        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-        return z ^ (z >> 31);
-    };
-    auto f32_to_i32 = [](float v) -> int32_t {
-        int32_t u = 0;
-        std::memcpy(&u, &v, sizeof(u));
-        return u;
-    };
-    uint64_t prng = 0x504F505349455645ULL;
-    std::vector<int32_t> h_meta((size_t) K * (size_t) meta_rows);
+static void cpu_stateless_hadamard_row(std::vector<float> & v, int64_t K) {
+    const int64_t h_block = K & (-K);
+    const bool two_round = (h_block < K);
     for (int64_t j = 0; j < K; ++j) {
-        h_meta[j] = f32_to_i32((splitmix64(prng) & 1ULL) ? 1.0f : -1.0f);
+        v[j] *= cpu_hadamard_sign(0, (int) j);
     }
+    cpu_fwht_blocks(v, K, h_block);
     if (two_round) {
-        int32_t * perm = h_meta.data() + K;
-        int32_t * d2   = h_meta.data() + 2 * K;
-        for (int64_t j = 0; j < K; ++j) perm[j] = (int32_t) j;
-        for (int64_t i = K - 1; i > 0; --i) {
-            const int64_t j = (int64_t) (splitmix64(prng) % (uint64_t) (i + 1));
-            std::swap(perm[i], perm[j]);
+        const int64_t n_blks = K / h_block;
+        std::vector<float> tmp((size_t) K);
+        for (int64_t b = 0; b < n_blks; ++b) {
+            for (int64_t i = 0; i < h_block; ++i) {
+                int64_t b2 = (i - b) % n_blks;
+                if (b2 < 0) b2 += n_blks;
+                const int64_t c = b * h_block + i;
+                tmp[(size_t) c] = v[(size_t) (b2 * h_block + i)] * cpu_hadamard_sign(1, (int) c);
+            }
         }
-        for (int64_t j = 0; j < K; ++j) {
-            d2[j] = f32_to_i32((splitmix64(prng) & 1ULL) ? 1.0f : -1.0f);
-        }
+        v.swap(tmp);
+        cpu_fwht_blocks(v, K, h_block);
     }
-    return h_meta;
 }
 
 static int test_mtp_hadamard_shortlist(ggml_backend_t gpu, ggml_backend_t cpu) {
-    printf("  [6] PopSieve Hadamard shortlist (K=4096 1-round & K=5632 2-round, Q8_0/Q6_K/Q4_K, r=1/2)...\n");
+    printf("  [6] PopSieve stateless Hadamard + fused prep_nxb + kR=6 (K=4096 & K=5632, Q8_0/Q6_K/Q4_K, r=1/2)...\n");
     ggml_backend_dev_t gpu_dev = ggml_backend_get_device(gpu);
     ggml_backend_dev_t cpu_dev = ggml_backend_get_device(cpu);
     ggml_backend_buffer_type_t gpu_buft = ggml_backend_dev_buffer_type(gpu_dev);
 
-    struct Case { ggml_type wt; int64_t K; int k_per_wave; int max_words; };
+    struct Case { ggml_type wt; int64_t K; int N; int k_per_wave; int max_words; bool use_prequant; };
     const Case cases[] = {
-        { GGML_TYPE_Q8_0, 4096, 2,  0 }, // GLM-5.3 shape, 1-round block=4096, full
-        { GGML_TYPE_Q8_0, 4096, 1,  0 }, // GLM-5.3 shape, 1-round block=4096, r=1
-        { GGML_TYPE_Q8_0, 5632, 2,  0 }, // 2-round block=512, full
-        { GGML_TYPE_Q6_K, 4096, 2,  0 }, // Q6_K + 1-round Hadamard
-        { GGML_TYPE_Q4_K, 5632, 2, 80 }, // Q4_K + 2-round Hadamard + dyn
+        { GGML_TYPE_Q8_0, 4096, 6, 2,  0, true  }, // GLM-5.3 prod shape: K=4096, N=6 (kR=6 + 3-acc), prequant
+        { GGML_TYPE_Q8_0, 4096, 6, 1,  0, true  }, // GLM-5.3 speed mode: K=4096, N=6, r=1, prequant
+        { GGML_TYPE_Q8_0, 5632, 6, 2,  0, true  }, // 2-round involution: K=5632, N=6 (kR=6 + 3-acc), prequant
+        { GGML_TYPE_Q6_K, 4096, 6, 2,  0, true  }, // Q6_K + 1-round Hadamard + kR=6 prequant
+        { GGML_TYPE_Q4_K, 5632, 4, 2, 80, false }, // Q4_K + 2-round Hadamard + dyn_x via F32 mtp_hadamard_x
     };
 
     for (const Case & tc : cases) {
@@ -623,13 +621,8 @@ static int test_mtp_hadamard_shortlist(ggml_backend_t gpu, ggml_backend_t cpu) {
         const int64_t V_pad   = n_waves * 256;
         const int64_t n_words = K / 32;
 
-        int64_t h_block = 0;
-        bool two_round = false;
-        auto h_meta = build_popsieve_hadamard_meta(K, h_block, two_round);
-        const int64_t meta_rows = two_round ? 3 : 1;
-
         std::vector<float> w_f32;
-        auto w_q = quantize_random(tc.wt, K, V, 600 + (uint32_t) K + (uint32_t) tc.wt, w_f32);
+        auto w_q = quantize_random(tc.wt, K, V, 600 + (uint32_t) K + (uint32_t) tc.wt + (uint32_t) tc.N, w_f32);
         for (int r = 0; r < 2; ++r) {
             const int target_row = (r * 193 + 31) % (int) V_limit;
             for (int c = 0; c < 8; ++c) {
@@ -642,18 +635,17 @@ static int test_mtp_hadamard_shortlist(ggml_backend_t gpu, ggml_backend_t cpu) {
         ggml_init_params p = { pool_sz, nullptr, true };
         ggml_context * ctx = ggml_init(p);
 
-        ggml_tensor * w    = ggml_new_tensor_2d(ctx, tc.wt, K, V);
-        ggml_tensor * tbl  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, V_pad, n_words + 1);
-        ggml_tensor * meta = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, K, meta_rows);
+        ggml_tensor * w   = ggml_new_tensor_2d(ctx, tc.wt, K, V);
+        ggml_tensor * tbl = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, V_pad, n_words + 1);
         ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, gpu_buft);
         ggml_backend_tensor_set(w, w_q.data(), 0, w_q.size());
-        ggml_backend_tensor_set(meta, h_meta.data(), 0, h_meta.size() * sizeof(int32_t));
 
         {
             ggml_context * bctx = ggml_init(p);
-            ggml_tensor * args[2] = { w, meta };
+            ggml_tensor * args[1] = { w };
             ggml_tensor * bop = ggml_custom_4d(bctx, GGML_TYPE_I32, V_pad, n_words + 1, 1, 1,
-                args, 2, nullptr, 1, cstr_tag("ggml_internal_mtp_sign_build"));
+                args, 1, nullptr, 1, cstr_tag("ggml_internal_mtp_sign_build"));
+            bop->op_params[GGML_INTERNAL_OP_PARAMS + 0] = 1; // stateless Hadamard
             CHECK(ggml_backend_dev_supports_op(gpu_dev, bop));
             CHECK(!ggml_backend_dev_supports_op(cpu_dev, bop));
             bop->data = tbl->data; bop->buffer = tbl->buffer;
@@ -664,7 +656,7 @@ static int test_mtp_hadamard_shortlist(ggml_backend_t gpu, ggml_backend_t cpu) {
             ggml_free(bctx);
         }
 
-        const int N = 4;
+        const int N = tc.N;
         const int k_top = 10;
         const int64_t M = n_waves * tc.k_per_wave;
 
@@ -672,18 +664,34 @@ static int test_mtp_hadamard_shortlist(ggml_backend_t gpu, ggml_backend_t cpu) {
         ggml_tensor * x = ggml_new_tensor_2d(rctx, GGML_TYPE_F32, K, N);
         ggml_tensor * full = ggml_mul_mat(rctx, w, x);
 
-        ggml_tensor * h_args[2] = { x, meta };
+        ggml_tensor * h_args[1] = { x };
         ggml_tensor * x_rot = ggml_custom_4d(rctx, GGML_TYPE_F32, K, N, 1, 1,
-            h_args, 2, nullptr, 1, cstr_tag("ggml_internal_mtp_hadamard_x"));
+            h_args, 1, nullptr, 1, cstr_tag("ggml_internal_mtp_hadamard_x"));
         CHECK(ggml_backend_dev_supports_op(gpu_dev, x_rot));
         CHECK(!ggml_backend_dev_supports_op(cpu_dev, x_rot));
 
-        ggml_tensor * s1_args[2] = { tbl, x_rot };
+        ggml_tensor * x_s1 = x_rot;
+        if (tc.use_prequant) {
+            x_s1 = ggml_custom_4d(rctx, GGML_TYPE_I32, 3 * n_words + 1, N, 1, 1,
+                h_args, 1, nullptr, 1, cstr_tag("ggml_internal_mtp_prep_hadamard_nxb"));
+            CHECK(ggml_backend_dev_supports_op(gpu_dev, x_s1));
+            CHECK(!ggml_backend_dev_supports_op(cpu_dev, x_s1));
+            ggml_tensor * bad_args[2] = { tbl, x_s1 };
+            ggml_tensor * bad_ids = ggml_custom_4d(rctx, GGML_TYPE_I32, M, N, 1, 1,
+                bad_args, 2, nullptr, 1, cstr_tag("ggml_internal_mtp_sign_shortlist"));
+            bad_ids->op_params[GGML_INTERNAL_OP_PARAMS + 0] = (int32_t) V_limit;
+            bad_ids->op_params[GGML_INTERNAL_OP_PARAMS + 1] = tc.k_per_wave;
+            bad_ids->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 64;
+            CHECK(!ggml_backend_dev_supports_op(gpu_dev, bad_ids));
+        }
+
+        ggml_tensor * s1_args[2] = { tbl, x_s1 };
         ggml_tensor * ids = ggml_custom_4d(rctx, GGML_TYPE_I32, M, N, 1, 1,
             s1_args, 2, nullptr, 1, cstr_tag("ggml_internal_mtp_sign_shortlist"));
         ids->op_params[GGML_INTERNAL_OP_PARAMS + 0] = (int32_t) V_limit;
         ids->op_params[GGML_INTERNAL_OP_PARAMS + 1] = tc.k_per_wave;
         ids->op_params[GGML_INTERNAL_OP_PARAMS + 2] = tc.max_words;
+        CHECK(ggml_backend_dev_supports_op(gpu_dev, ids));
 
         ggml_tensor * s2_args[3] = { w, x, ids };
         ggml_tensor * slog = ggml_custom_4d(rctx, GGML_TYPE_F32, M, N, 1, 1,
@@ -700,7 +708,7 @@ static int test_mtp_hadamard_shortlist(ggml_backend_t gpu, ggml_backend_t cpu) {
 
         ggml_backend_buffer_t rbuf = ggml_backend_alloc_ctx_tensors_from_buft(rctx, gpu_buft);
 
-        std::mt19937 rng(777 + (uint32_t) K + (uint32_t) tc.wt);
+        std::mt19937 rng(777 + (uint32_t) K + (uint32_t) tc.wt + (uint32_t) N);
         std::normal_distribution<float> nd(0.0f, 0.05f);
         std::vector<float> x_h((size_t) K * N);
         for (int r = 0; r < N; ++r) {
@@ -708,6 +716,8 @@ static int test_mtp_hadamard_shortlist(ggml_backend_t gpu, ggml_backend_t cpu) {
             for (int c = 0; c < K; ++c) {
                 if (r == 2) x_h[(size_t) r * K + c] = 0.0f;
                 else if (r == 3 && c < 4) x_h[(size_t) r * K + c] = std::numeric_limits<float>::quiet_NaN();
+                else if (r == 4) x_h[(size_t) r * K + c] = (w_f32[(size_t) target_row * K + c] + nd(rng)) * 1e-34f;
+                else if (r == 5) x_h[(size_t) r * K + c] = (w_f32[(size_t) target_row * K + c] + nd(rng)) * 1e37f;
                 else x_h[(size_t) r * K + c] = w_f32[(size_t) target_row * K + c] + nd(rng);
             }
         }
@@ -718,44 +728,38 @@ static int test_mtp_hadamard_shortlist(ggml_backend_t gpu, ggml_backend_t cpu) {
         CHECK(ggml_backend_graph_compute(gpu, gf_ref) == GGML_STATUS_SUCCESS);
 
         ggml_cgraph * gf_sl = ggml_new_graph(rctx);
+        ggml_build_forward_expand(gf_sl, x_rot);
         ggml_build_forward_expand(gf_sl, ptk);
         ggml_build_forward_expand(gf_sl, itk);
         CHECK(ggml_backend_graph_compute(gpu, gf_sl) == GGML_STATUS_SUCCESS);
         ggml_backend_synchronize(gpu);
 
-        // Verify exact CPU vs GPU parity + orthogonality across all N rows (incl. zeros & NaN)
+        // Verify exact CPU vs GPU parity + orthogonality for stateless mtp_hadamard_x across all N rows
         std::vector<float> got_xrot((size_t) K * N);
         ggml_backend_tensor_get(x_rot, got_xrot.data(), 0, got_xrot.size() * sizeof(float));
-        {
-            const float * d1 = reinterpret_cast<const float *>(h_meta.data());
-            for (int r = 0; r < N; ++r) {
-                std::vector<float> ref_rot((size_t) K);
-                double norm_in = 0.0, norm_out = 0.0;
-                for (int64_t j = 0; j < K; ++j) {
-                    const float raw = x_h[(size_t) r * K + j];
-                    const float v = std::isfinite(raw) ? raw : 0.0f;
-                    norm_in += (double) v * (double) v;
-                    ref_rot[j] = v * d1[j];
-                }
-                cpu_fwht_blocks(ref_rot, K, h_block);
-                if (two_round) {
-                    const int32_t * perm = h_meta.data() + K;
-                    const float   * d2   = reinterpret_cast<const float *>(h_meta.data() + 2 * K);
-                    std::vector<float> tmp((size_t) K);
-                    for (int64_t j = 0; j < K; ++j) tmp[j] = ref_rot[perm[j]] * d2[j];
-                    cpu_fwht_blocks(tmp, K, h_block);
-                    ref_rot.swap(tmp);
-                }
-                float max_diff = 0.0f;
-                for (int64_t j = 0; j < K; ++j) {
-                    const float gv = got_xrot[(size_t) r * K + j];
-                    CHECK(std::isfinite(gv));
-                    norm_out += (double) gv * (double) gv;
-                    max_diff = std::max(max_diff, fabsf(gv - ref_rot[j]));
-                }
-                CHECK(max_diff < 1e-4f);
-                CHECK(std::fabs(std::sqrt(norm_out) - std::sqrt(norm_in)) < 1e-3);
+        for (int r = 0; r < N; ++r) {
+            if (r == 4 || r == 5) {
+                for (int64_t j = 0; j < K; ++j) CHECK(std::isfinite(got_xrot[(size_t) r * K + j]));
+                continue;
             }
+            std::vector<float> ref_rot((size_t) K);
+            double norm_in = 0.0, norm_out = 0.0;
+            for (int64_t j = 0; j < K; ++j) {
+                const float raw = x_h[(size_t) r * K + j];
+                const float v = std::isfinite(raw) ? raw : 0.0f;
+                norm_in += (double) v * (double) v;
+                ref_rot[j] = v;
+            }
+            cpu_stateless_hadamard_row(ref_rot, K);
+            float max_diff = 0.0f;
+            for (int64_t j = 0; j < K; ++j) {
+                const float gv = got_xrot[(size_t) r * K + j];
+                CHECK(std::isfinite(gv));
+                norm_out += (double) gv * (double) gv;
+                max_diff = std::max(max_diff, fabsf(gv - ref_rot[j]));
+            }
+            CHECK(max_diff < 1e-4f);
+            CHECK(std::fabs(std::sqrt(norm_out) - std::sqrt(norm_in)) < 1e-3);
         }
 
         std::vector<float> ref_l((size_t) V * N);
@@ -775,7 +779,7 @@ static int test_mtp_hadamard_shortlist(ggml_backend_t gpu, ggml_backend_t cpu) {
                     CHECK(diff < tol);
                 }
             }
-            if (r < 2) {
+            if (r < 2 || r == 4 || r == 5) {
                 CHECK(got_i[r * k_top + 0] == (r * 193 + 31) % (int) V_limit);
             }
         }

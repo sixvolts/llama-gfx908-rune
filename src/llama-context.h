@@ -408,11 +408,11 @@ private:
     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
 
     // MTP 1-bit sign shortlist table [V_pad, K/32 + 1] built once on output device
-    // plus optional PopSieve Hadamard metadata: I32 [K, 1] (pow2 K) or [K, 3] (2-round FWHT)
+    // (PopSieve stateless involution FWHT uses 0 bytes extra VRAM)
     ggml_context_ptr        ctx_mtp_sign;
     ggml_backend_buffer_ptr buf_mtp_sign;
     ggml_tensor *           mtp_sign_table    = nullptr;
-    ggml_tensor *           mtp_hadamard_meta = nullptr;
+    bool                    mtp_sign_hadamard = false;
     ggml_tensor *           mtp_output_w      = nullptr;
 
     void mtp_sign_table_init();

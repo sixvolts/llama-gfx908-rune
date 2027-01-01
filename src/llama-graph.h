@@ -814,7 +814,7 @@ struct llm_graph_params {
     std::map<llama_seq_id, llama_sampler *> samplers;
 
     ggml_tensor * mtp_sign_table    = nullptr;
-    ggml_tensor * mtp_hadamard_meta = nullptr;
+    bool          mtp_sign_hadamard = false;
     ggml_tensor * mtp_output_w      = nullptr;
     int64_t       n_vocab        = 0;
 
@@ -906,8 +906,8 @@ struct llm_graph_params {
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
-            mtp_sign_table == other.mtp_sign_table &&
-            mtp_hadamard_meta == other.mtp_hadamard_meta &&
+            mtp_sign_table    == other.mtp_sign_table &&
+            mtp_sign_hadamard == other.mtp_sign_hadamard &&
             arch  == other.arch  &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
@@ -1062,7 +1062,7 @@ struct llm_graph_context {
     std::map<llama_seq_id, llama_sampler *> samplers;
 
     ggml_tensor * mtp_sign_table    = nullptr;
-    ggml_tensor * mtp_hadamard_meta = nullptr;
+    bool          mtp_sign_hadamard = false;
     ggml_tensor * mtp_output_w      = nullptr;
     int64_t       n_vocab        = 0;
 
