@@ -2049,6 +2049,13 @@ static void ggml_cuda_gather_gdn_prologue(ggml_cgraph * cgraph, int gdn_idx, ggm
 
 // MUL -> ADD -> SIGMOID -> SCALE of the hyper-connection pre/post weights (deepseek4, glm5-next)
 static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_FUSE_HC_WEIGHTS");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    if (!enabled) {
+        return 0;
+    }
     const ggml_op ops[4] = { GGML_OP_MUL, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_SCALE };
     int idxs[4];
 

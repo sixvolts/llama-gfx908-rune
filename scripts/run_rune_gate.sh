@@ -8,13 +8,13 @@ BUILD="${1:-$ROOT/build}"
 GPU="${RUNE_TEST_GPU:-1}"
 
 echo "================================================================"
-echo " NemoChonk Rune Gate (Tier 1 CPU/Unit + Tier 2 HIP Spill/Kernels)"
+echo " Unified MI100 Rune Gate (Tier 1 CPU/Unit + Tier 2 HIP Kernels)"
 echo " BUILD=$BUILD | HIP_VISIBLE_DEVICES=$GPU"
 echo "================================================================"
 
 echo "[1/5] HIP Register Spill Gate (gfx908)..."
 python3 "$ROOT/scripts/check_hip_spills.py" "$BUILD" \
-    argsort.cu dsv4-hc.cu top-k.cu allreduce.cu mmvq.cu
+    argsort.cu dsv4-hc.cu top-k.cu allreduce.cu mmvq.cu sparse-attn.cu mmvq-moe.cu mm-thin-f16.cu
 python3 "$ROOT/scripts/check_hip_spills.py" --vgpr-only "$BUILD" \
     mtp-shortlist.cu gated_delta_net.cu
 
@@ -26,7 +26,7 @@ echo "[3/5] Tier 1: Core CPU, Sampling, Alloc, Server & Arch Tests..."
 "$BUILD/bin/test-alloc"            >/dev/null && echo "  [OK] test-alloc"
 "$BUILD/bin/test-batch-alloc"      >/dev/null && echo "  [OK] test-batch-alloc"
 "$BUILD/bin/test-server-component" >/dev/null && echo "  [OK] test-server-component"
-HIP_VISIBLE_DEVICES="$GPU" "$BUILD/bin/test-llama-archs" -b ROCm0 -a '^nemochonk$' >/dev/null && echo "  [OK] test-llama-archs (nemochonk ROCm0)"
+HIP_VISIBLE_DEVICES="$GPU" "$BUILD/bin/test-llama-archs" -b ROCm0 -a '^(nemochonk|glm5-next)$' >/dev/null && echo "  [OK] test-llama-archs (nemochonk + glm5-next ROCm0)"
 if [ -x "$BUILD/bin/test-unicode" ]; then
     "$BUILD/bin/test-unicode" >/dev/null && echo "  [OK] test-unicode"
 fi
@@ -41,5 +41,5 @@ for op in ARGSORT DSV4_HC_PRE DSV4_HC_POST GATED_DELTA_NET LIGHTNING_INDEXER TOP
 done
 
 echo "================================================================"
-echo " ALL NEMOCHONK TIER 1 + TIER 2 GATES PASSED"
+echo " ALL UNIFIED RUNE TIER 1 + TIER 2 GATES PASSED"
 echo "================================================================"

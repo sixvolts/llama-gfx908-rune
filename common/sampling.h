@@ -111,6 +111,20 @@ llama_token common_sampler_last(const struct common_sampler * gsmpl);
 // returns false if k < 1, k > 128 or k >= n_vocab, or if a logit is NaN
 bool common_sampler_top_k_logits(const float * logits, int32_t n_vocab, int32_t k, std::vector<llama_token_data> & out);
 
+// test hook for exact SIMD min_p / top_p->min_p prefilter and clone/copy cur_p.data independence
+void common_sampler_test_prefilter_minp(
+        const float * logits,
+        int32_t n_vocab,
+        float top_p,
+        float min_p,
+        size_t min_keep,
+        const std::vector<llama_token> & suppress_ids,
+        uint32_t seed,
+        llama_token * out_tok_pf,
+        llama_token * out_tok_ref,
+        bool * out_pf_triggered,
+        bool * out_clone_independent);
+
 // print the sampler chain into a string
 std::string common_sampler_print(const struct common_sampler * gsmpl);
 

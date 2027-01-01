@@ -682,6 +682,64 @@ int main(void) {
     test_top_k_logits();
     test_fast_greedy_and_topk_regression();
 
+    {
+        std::mt19937 rng(20261231);
+        std::normal_distribution<float> nd(0.0f, 3.0f);
+        int minp_trig = 0, topp_minp_trig = 0;
+        for (int32_t n_vocab : { 515, 4099, 16385 }) {
+            std::vector<float> logits(n_vocab);
+            for (int rep = 0; rep < 6; ++rep) {
+                for (int32_t i = 0; i < n_vocab; ++i) {
+                    logits[i] = nd(rng) - 6.0f;
+                }
+                for (int p = 0; p < 8; ++p) {
+                    logits[(p * 97 + rep * 13) % n_vocab] = 8.0f - 0.5f * p;
+                }
+                if (rep == 2) { logits[10] = 8.0f; logits[20] = 8.0f; }
+                if (rep == 3) { logits[n_vocab - 3] = std::numeric_limits<float>::quiet_NaN(); }
+                if (rep == 4) { logits[5] = -INFINITY; }
+                std::vector<llama_token> suppress;
+                if (rep == 5) { suppress = { (rep * 13) % n_vocab, 1, n_vocab - 1 }; }
+                const uint32_t seed = 1000u + (uint32_t) (n_vocab + rep);
+                {
+                    llama_token tok_pf = -1, tok_ref = -2;
+                    bool trig = false, clone_ok = false;
+                    common_sampler_test_prefilter_minp(logits.data(), n_vocab, 1.0f, 0.05f, 1, suppress, seed,
+                                                       &tok_pf, &tok_ref, &trig, &clone_ok);
+                    GGML_ASSERT(clone_ok && tok_pf == tok_ref);
+                    if (rep == 3 || rep == 4) { GGML_ASSERT(!trig); }
+                    if (trig) { ++minp_trig; }
+                }
+                {
+                    llama_token tok_pf = -1, tok_ref = -2;
+                    bool trig = false, clone_ok = false;
+                    common_sampler_test_prefilter_minp(logits.data(), n_vocab, 0.95f, 0.01f, 1, suppress, seed + 17,
+                                                       &tok_pf, &tok_ref, &trig, &clone_ok);
+                    GGML_ASSERT(clone_ok && tok_pf == tok_ref);
+                    if (rep == 3 || rep == 4) { GGML_ASSERT(!trig); }
+                    if (trig) { ++topp_minp_trig; }
+                }
+            }
+        }
+        // Regression test for FP32 softmax/top_p absorption edge case (many sub-ULP kept terms):
+        // prefilter must either match the reference cut exactly or fall back cleanly.
+        {
+            const int32_t nv = 4096;
+            std::vector<float> edge(nv, -16.81f);
+            edge[0] = 0.0f;
+            for (int32_t i = 1; i < nv; ++i) {
+                edge[i] -= 1e-6f * (float) i; // strictly distinct logits
+            }
+            llama_token tok_pf = -1, tok_ref = -2;
+            bool trig = false, clone_ok = false;
+            common_sampler_test_prefilter_minp(edge.data(), nv, 0.9999f, 1e-8f, 1, {}, 7777u,
+                                               &tok_pf, &tok_ref, &trig, &clone_ok);
+            GGML_ASSERT(clone_ok && tok_pf == tok_ref);
+        }
+        GGML_ASSERT(minp_trig > 0 && topp_minp_trig > 0);
+        printf("test_prefilter_minp_and_clone_parity OK (triggered: minp=%d top_p+min_p=%d)\n", minp_trig, topp_minp_trig);
+    }
+
     printf("OK\n");
 
     test_perf();

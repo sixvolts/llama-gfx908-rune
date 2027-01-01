@@ -3115,21 +3115,34 @@ static bool ggml_cuda_cpy_host_staged(
         CUDA_CHECK(cudaEventCreateWithFlags(&s.h2d_done, cudaEventDisableTiming));
     }
     if (s.size < slot_bytes) {
+        static const int grow_mode = getenv("GGML_CUDA_STAGE_RING_GROW") ? atoi(getenv("GGML_CUDA_STAGE_RING_GROW")) : 1;
         static const size_t min_large_bytes = [] {
             const char * e = getenv("GGML_CUDA_STAGE_RING_MIN_MB");
             return e ? (size_t) std::max(1, atoi(e)) << 20 : (size_t) 128 << 20;
         }();
         const size_t min_cap = is_small ? (ggml_cuda_stage_ring::SMALL_THRESH + GGML_CUDA_RING_TRAILER) : min_large_bytes;
-        const size_t new_cap = std::max(min_cap, std::max(slot_bytes, s.size + s.size / 2));
-        if (s.buf != nullptr) {
-            CUDA_CHECK(cudaFreeHost(s.buf));
-            s.buf  = nullptr;
-            s.size = 0;
+        const size_t new_cap = std::max(min_cap, grow_mode != 0 ? std::max(slot_bytes, s.size + s.size / 2) : slot_bytes);
+        ggml_cuda_stage_slot * slots_arr = is_small ? r.small_slots : r.large_slots;
+        const int n_arr = is_small ? ggml_cuda_stage_ring::N_SMALL : ggml_cuda_stage_ring::N_LARGE;
+        for (int j = 0; j < n_arr; ++j) {
+            ggml_cuda_stage_slot & sj = slots_arr[j];
+            if (&sj != &s && !(grow_mode == 2 && sj.buf != nullptr && sj.size < new_cap)) {
+                continue;
+            }
+            if (&sj != &s && sj.used && sj.h2d_done != nullptr) {
+                CUDA_CHECK(cudaEventSynchronize(sj.h2d_done));
+            }
+            ggml_cuda_set_device(ctx_src->device);
+            if (sj.buf != nullptr) {
+                CUDA_CHECK(cudaFreeHost(sj.buf));
+                sj.buf  = nullptr;
+                sj.size = 0;
+            }
+            CUDA_CHECK(cudaMallocHost(&sj.buf, new_cap));
+            memset(sj.buf, 0, new_cap);
+            sj.size = new_cap;
+            sj.used = false;
         }
-        ggml_cuda_set_device(ctx_src->device);
-        CUDA_CHECK(cudaMallocHost(&s.buf, new_cap));
-        memset(s.buf, 0, new_cap);
-        s.size = new_cap;
     }
 
     if (pull) {
@@ -3379,6 +3392,10 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph, bool * out_t
         const char * e = getenv("GGML_CUDA_GRAPH_MAX_TOKENS");
         return e ? (int64_t) std::max(0, atoi(e)) : (int64_t) 64;
     }();
+    static const int64_t full_batch = [] {
+        const char * e = getenv("GGML_CUDA_GRAPH_FULL_BATCH");
+        return e ? (int64_t) std::max(0, atoi(e)) : (int64_t) 0;
+    }();
 #endif
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
@@ -3392,10 +3409,14 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph, bool * out_t
         if (max_graph_tokens > 0) {
             // Require ne[0] >= 512 on 2D MUL_MAT so small head-packed projections (e.g. [64, n_head*n_tok])
             // during decode do not false-positive as prefill batches and disable HIP whole-graph capture.
-            if ((node->op == GGML_OP_MUL_MAT_ID && node->ne[2] > max_graph_tokens) ||
-                (node->op == GGML_OP_ROPE && node->src[1] != nullptr && node->src[1]->ne[0] > max_graph_tokens) ||
-                (node->op == GGML_OP_MUL_MAT && node->ne[0] >= 512 && node->ne[2] == 1 && node->ne[3] == 1 && node->ne[1] > max_graph_tokens) ||
-                (node->op == GGML_OP_SSM_SCAN && node->src[1] != nullptr && node->src[1]->ne[2] > max_graph_tokens)) {
+            // GGML_CUDA_GRAPH_FULL_BATCH=<ubatch> keeps exact full-ubatch prompt graphs captured while leaving partial tails eager.
+            auto too_wide = [&](int64_t n) {
+                return n > max_graph_tokens && !(full_batch > 0 && n == full_batch);
+            };
+            if ((node->op == GGML_OP_MUL_MAT_ID && too_wide(node->ne[2])) ||
+                (node->op == GGML_OP_ROPE && node->src[1] != nullptr && too_wide(node->src[1]->ne[0])) ||
+                (node->op == GGML_OP_MUL_MAT && node->ne[0] >= 512 && node->ne[2] == 1 && node->ne[3] == 1 && too_wide(node->ne[1])) ||
+                (node->op == GGML_OP_SSM_SCAN && node->src[1] != nullptr && too_wide(node->src[1]->ne[2]))) {
                 permanent_incompat = true;
                 use_cuda_graph = false;
                 break;

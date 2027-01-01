@@ -4557,68 +4557,105 @@ private:
             }
         });
 
-        // Optional concurrency-adaptive draft length cap (LLAMA_SPEC_NMAX_BY_GEN="4:2" or "4:2,6:1"):
-        // shrinks per-slot draft depth at high concurrency to cut verify MoE/AllReduce amplification and draft steps.
+        // Optional concurrency-adaptive draft length cap:
+        // - LLAMA_SPEC_NMAX_BY_GEN="4:2,6:1" (min_gen:cap pairs, 0 = disable drafting at that concurrency)
+        // - LLAMA_SPEC_NMAX_BY_GEN="2,1,1,0" (positional list for 1,2,3,4+ generating streams; last value repeats)
+        // - LLAMA_SPEC_MAX_GEN=N (fallback when NMAX_BY_GEN is unset: disable drafting when generating.size() > N)
         if (!drafting.empty()) {
-            static const std::vector<std::pair<size_t, int>> nmax_by_gen = []() {
-                std::vector<std::pair<size_t, int>> out;
+            struct spec_cap_cfg {
+                bool has_pairs = false;
+                bool has_pos   = false;
+                std::vector<std::pair<size_t, int>> pairs;
+                std::vector<int> pos;
+                int max_gen = 0;
+            };
+            static const spec_cap_cfg cfg = []() {
+                spec_cap_cfg c;
                 const char * e = getenv("LLAMA_SPEC_NMAX_BY_GEN");
-                if (!e || !*e) {
-                    return out;
-                }
-                const char * p = e;
-                while (*p) {
-                    while (*p == ' ' || *p == ',') {
-                        ++p;
-                    }
-                    if (!*p) {
-                        break;
-                    }
-                    errno = 0;
-                    char * end1 = nullptr;
-                    long min_gen = std::strtol(p, &end1, 10);
-                    if (errno != 0 || end1 == p || *end1 != ':') {
-                        while (*p && *p != ',') {
-                            ++p;
+                if (e && *e) {
+                    if (std::strchr(e, ':') != nullptr) {
+                        const char * p = e;
+                        while (*p) {
+                            while (*p == ' ' || *p == ',') { ++p; }
+                            if (!*p) { break; }
+                            errno = 0;
+                            char * end1 = nullptr;
+                            long min_gen = std::strtol(p, &end1, 10);
+                            if (errno != 0 || end1 == p || *end1 != ':') {
+                                while (*p && *p != ',') { ++p; }
+                                continue;
+                            }
+                            errno = 0;
+                            char * end2 = nullptr;
+                            long cap = std::strtol(end1 + 1, &end2, 10);
+                            const bool end_ok = (*end2 == '\0' || *end2 == ',' || *end2 == ' ');
+                            if (errno == 0 && end2 > end1 + 1 && end_ok &&
+                                    min_gen >= 1 && cap >= 0 && cap <= INT_MAX) {
+                                c.pairs.emplace_back((size_t) min_gen, (int) cap);
+                            }
+                            p = end2;
+                            while (*p && *p != ',') { ++p; }
                         }
-                        continue;
+                        std::stable_sort(c.pairs.begin(), c.pairs.end(), [](const auto & a, const auto & b) {
+                            return a.first < b.first;
+                        });
+                        c.has_pairs = !c.pairs.empty();
+                    } else {
+                        const char * p = e;
+                        while (*p) {
+                            while (*p == ' ' || *p == ',') { ++p; }
+                            if (!*p) { break; }
+                            errno = 0;
+                            char * end1 = nullptr;
+                            long cap = std::strtol(p, &end1, 10);
+                            const bool end_ok = (*end1 == '\0' || *end1 == ',' || *end1 == ' ');
+                            if (errno == 0 && end1 > p && end_ok && cap >= 0 && cap <= INT_MAX) {
+                                c.pos.push_back((int) cap);
+                            }
+                            p = end1;
+                            while (*p && *p != ',') { ++p; }
+                        }
+                        c.has_pos = !c.pos.empty();
                     }
-                    errno = 0;
-                    char * end2 = nullptr;
-                    long cap = std::strtol(end1 + 1, &end2, 10);
-                    const bool end_ok = (*end2 == '\0' || *end2 == ',' || *end2 == ' ');
-                    if (errno == 0 && end2 > end1 + 1 && end_ok &&
-                            min_gen >= 1 && cap >= 1 && cap <= INT_MAX) {
-                        out.emplace_back((size_t) min_gen, (int) cap);
-                    }
-                    p = end2;
-                    while (*p && *p != ',') {
-                        ++p;
+                } else {
+                    const char * mg = getenv("LLAMA_SPEC_MAX_GEN");
+                    if (mg && *mg) {
+                        c.max_gen = std::max(0, atoi(mg));
                     }
                 }
-                std::stable_sort(out.begin(), out.end(), [](const auto & a, const auto & b) {
-                    return a.first < b.first;
-                });
-                return out;
+                return c;
             }();
-            if (!nmax_by_gen.empty()) {
-                int cap = 0;
-                const size_t n_gen = generating.size();
-                for (const auto & [min_gen, c] : nmax_by_gen) {
+
+            int cap = -1; // -1 = no override, 0 = skip drafting, >0 = cap n_max
+            const size_t n_gen = generating.size();
+            if (cfg.has_pairs) {
+                for (const auto & [min_gen, c] : cfg.pairs) {
                     if (n_gen >= min_gen) {
                         cap = c;
                     }
                 }
+            } else if (cfg.has_pos && n_gen >= 1) {
+                cap = cfg.pos[std::min(n_gen - 1, cfg.pos.size() - 1)];
+            } else if (cfg.max_gen > 0 && n_gen > (size_t) cfg.max_gen) {
+                cap = 0;
+            }
+
+            if (cap == 0) {
+                for (server_slot * slot : drafting) {
+                    common_speculative_get_draft_params(spec.get(), slot->id).drafting = false;
+                }
+                drafting.clear();
+            } else {
                 if (cap > 0) {
                     for (server_slot * slot : drafting) {
                         auto & dp = common_speculative_get_draft_params(spec.get(), slot->id);
                         dp.n_max = (dp.n_max > 0) ? std::min(dp.n_max, cap) : cap;
                     }
                 }
+                queue_tasks.yield_to_queue([&]() {
+                    common_speculative_draft(spec.get());
+                });
             }
-            queue_tasks.yield_to_queue([&]() {
-                common_speculative_draft(spec.get());
-            });
         }
 
         // make checkpoints if needed
@@ -4747,8 +4784,9 @@ private:
                     if (slot.task->tokens.n_media() > 0) {
                         return;
                     }
-                    const size_t done = (slot.state == SLOT_STATE_PROCESSING_PROMPT) ? (size_t) slot.prompt.n_tokens() : 0;
-                    const size_t rem  = slot.task->n_tokens() > done ? (slot.task->n_tokens() - done) : 1;
+                    const size_t done  = (slot.state == SLOT_STATE_PROCESSING_PROMPT) ? (size_t) slot.prompt.n_tokens() : 0;
+                    const size_t total = slot.task->n_tokens() > 0 ? (size_t) slot.task->n_tokens() : 0;
+                    const size_t rem   = total > done ? (total - done) : 1;
                     const size_t short_cap = (size_t) std::min(n_ubatch, n_batch_prompt);
                     if ((size_t) batch.size() + rem > short_cap) {
                         return;
@@ -5256,6 +5294,10 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
+                    // LLAMA_CKPT_TAIL_ALIGN=1: take the far end-of-prompt checkpoint at a natural batch boundary instead of
+                    // forcing a split at n - (4 + n_ubatch) (prevents an isolated tail ubatch draining deep pipelines).
+                    static const bool ckpt_tail_align = getenv("LLAMA_CKPT_TAIL_ALIGN") && atoi(getenv("LLAMA_CKPT_TAIL_ALIGN")) != 0;
+
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch_prompt) {
                         // get next token to process
@@ -5316,7 +5358,7 @@ private:
                         if (do_checkpoint) {
                             const int n_last_4 = std::min(n_batch, 4);
                             const int n_last_u = std::min(n_batch, 4 + n_ubatch);
-                            const bool break_u = params_base.checkpoint_min_step <= n_ubatch &&
+                            const bool break_u = !ckpt_tail_align && params_base.checkpoint_min_step <= n_ubatch &&
                                 slot.task->n_tokens() == slot.prompt.n_tokens() + n_last_u;
                             const bool break_4 = slot.task->n_tokens() == slot.prompt.n_tokens() + n_last_4;
                             if (break_u || break_4) {
@@ -5330,8 +5372,11 @@ private:
 
                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
 
+                    const int32_t n_far = slot.task->n_tokens() - (4 + n_ubatch);
                     const bool near_prompt_end = params_base.checkpoint_min_step <= n_ubatch
-                        ? (slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch)
+                        ? (ckpt_tail_align
+                            ? ((n_tokens_start <= n_far && slot.prompt.n_tokens() > n_far) || slot.prompt.n_tokens() == slot.task->n_tokens())
+                            : (slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch))
                         : (slot.prompt.n_tokens() == slot.task->n_tokens());
 
                     const bool is_user_start = spans.is_user_start(n_tokens_start);
