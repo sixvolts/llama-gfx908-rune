@@ -573,18 +573,21 @@ void ggml_cuda_internal_mtp_hadamard_x(ggml_backend_cuda_context & ctx, ggml_ten
 }
 
 // ----------------------------------------------------------------------------
-// Op 1c: mtp_prep_hadamard_nxb (Fused stateless FWHT + RMS + 3-bit @ 2.4σ bit-slicing)
+// Op 1c: mtp_prep_hadamard_nxb (Fused stateless FWHT + RMS + N-adaptive 1/2/3-bit bit-slicing)
 //   src[0]: x     (F32 [K, N])
-//   dst:    x_nxb (I32 [3 * (K/32) + 1, N])
-//           elements [3*w + 0..2]: pre-inverted 3-bit bitplanes (~p0, ~p1, ~p2)
-//           element  [3*n_words]:  bitcast F32 q_unit = (clip_sigma * rms_s) / (8 * scale_dn)
+//   op_params[+0]: int32_t act_bits (0 or 3 -> 3-bit @ 2.40σ, 2 -> 2-bit @ 1.96σ, 1 -> 1-bit sign)
+//   dst:    x_nxb (I32 [act_bits * (K/32) + 1, N])
+//           elements [act_bits*w + 0..act_bits-1]: pre-inverted bitplanes (~p0[, ~p1[, ~p2]])
+//           element  [act_bits*n_words]:           bitcast F32 q_unit (1.0f/0.0f for 1-bit)
 // ----------------------------------------------------------------------------
+template <int kActBits>
 static __global__ __launch_bounds__(256, 2) void mtp_prep_hadamard_nxb_kernel(
         const float * __restrict__ x,
         int K, int h_block, int two_round,
         uint32_t    * __restrict__ out_nxb) {
+    static_assert(kActBits >= 1 && kActBits <= 3, "kActBits must be 1, 2, or 3");
     constexpr int   kWavesPerBlk  = 256 / MTP_DEV_WARP_SIZE;
-    constexpr float kHadClipSigma = 2.4f; // Optimal uniform 3-bit clip for Gaussianized rotated X (-19% act noise)
+    constexpr float kHadClipSigma = (kActBits == 2) ? 1.96f : 2.4f;
     extern __shared__ float s_x[];
     __shared__ float s_reduce[kWavesPerBlk];
 
@@ -593,7 +596,7 @@ static __global__ __launch_bounds__(256, 2) void mtp_prep_hadamard_nxb_kernel(
     const int lane    = tid & (MTP_DEV_WARP_SIZE - 1);
     const int wave    = tid / MTP_DEV_WARP_SIZE;
     const int n_words = K >> 5;
-    const int ld_nxb  = 3 * n_words + 1;
+    const int ld_nxb  = kActBits * n_words + 1;
     const float * src_row = x + (size_t) q * K;
     uint32_t    * dst_row = out_nxb + (size_t) q * ld_nxb;
 
@@ -620,12 +623,19 @@ static __global__ __launch_bounds__(256, 2) void mtp_prep_hadamard_nxb_kernel(
     }
     if (max_abs <= 1e-35f) {
         if (tid < n_words) {
-            dst_row[tid * 3 + 0] = ~0u;
-            dst_row[tid * 3 + 1] = ~0u;
-            dst_row[tid * 3 + 2] = 0u;
+            if constexpr (kActBits == 3) {
+                dst_row[tid * 3 + 0] = ~0u;
+                dst_row[tid * 3 + 1] = ~0u;
+                dst_row[tid * 3 + 2] = 0u;
+            } else if constexpr (kActBits == 2) {
+                dst_row[tid * 2 + 0] = ~0u;
+                dst_row[tid * 2 + 1] = 0u;
+            } else {
+                dst_row[tid] = 0u;
+            }
         }
         if (tid == 0) {
-            reinterpret_cast<float *>(dst_row + 3 * n_words)[0] = 0.0f;
+            reinterpret_cast<float *>(dst_row + kActBits * n_words)[0] = 0.0f;
         }
         return;
     }
@@ -639,6 +649,27 @@ static __global__ __launch_bounds__(256, 2) void mtp_prep_hadamard_nxb_kernel(
     __syncthreads();
 
     mtp_hadamard_in_lds(s_x, K, h_block, two_round, tid);
+
+    if constexpr (kActBits == 1) {
+        // 1-bit sign slicing: skips RMS reduction + barrier
+        if (tid < n_words) {
+            const int c0 = tid << 5;
+            uint32_t p0 = 0u;
+            #pragma unroll
+            for (int i = 0; i < 32; ++i) {
+                const int idx = (i + lane) & 31;
+                const float vf = s_x[c0 + idx];
+                if (isfinite(vf) && vf >= 0.0f) {
+                    p0 |= (1u << idx);
+                }
+            }
+            dst_row[tid] = ~p0;
+        }
+        if (tid == 0) {
+            reinterpret_cast<float *>(dst_row + n_words)[0] = 1.0f;
+        }
+        return;
+    }
 
     // 3. RMS directly from hot LDS (zero global round-trip!)
     float ss = 0.0f;
@@ -662,12 +693,16 @@ static __global__ __launch_bounds__(256, 2) void mtp_prep_hadamard_nxb_kernel(
         tot_ss += s_reduce[w];
     }
 
+    constexpr float kHalfLevels = (float) (1 << (kActBits - 1));
+    constexpr float kLevels     = (float) (1 << kActBits);
+    constexpr int   kMaxBin     = (1 << kActBits) - 1;
+
     float inv_clip = 0.0f;
     float q_unit   = 0.0f;
     if (isfinite(tot_ss) && tot_ss > 0.0f) {
         const float rms_s = sqrtf(fmaxf(tot_ss / (float) K, 1e-30f));
-        inv_clip = 4.0f / (kHadClipSigma * rms_s);
-        q_unit   = (kHadClipSigma * rms_s) / (8.0f * scale_dn);
+        inv_clip = kHalfLevels / (kHadClipSigma * rms_s);
+        q_unit   = (kHadClipSigma * rms_s) / (kLevels * scale_dn);
     }
 
     // 4. Bit-slice all n_words directly from hot LDS into pre-inverted ~xb (lane-offset avoids 32-way LDS bank conflicts)
@@ -679,19 +714,23 @@ static __global__ __launch_bounds__(256, 2) void mtp_prep_hadamard_nxb_kernel(
             const int idx = (i + lane) & 31;
             const float vf = s_x[c0 + idx];
             const float vn = isfinite(vf) ? vf * inv_clip : 0.0f;
-            int k = (int) floorf(vn + 4.0f);
-            k = (k < 0) ? 0 : ((k > 7) ? 7 : k);
+            int k = (int) floorf(vn + kHalfLevels);
+            k = (k < 0) ? 0 : ((k > kMaxBin) ? kMaxBin : k);
             const uint32_t bit = 1u << idx;
             if (k & 1) p0 |= bit;
             if (k & 2) p1 |= bit;
-            if (k & 4) p2 |= bit;
+            if constexpr (kActBits >= 3) {
+                if (k & 4) p2 |= bit;
+            }
         }
-        dst_row[tid * 3 + 0] = ~p0;
-        dst_row[tid * 3 + 1] = ~p1;
-        dst_row[tid * 3 + 2] = ~p2;
+        dst_row[tid * kActBits + 0] = ~p0;
+        dst_row[tid * kActBits + 1] = ~p1;
+        if constexpr (kActBits >= 3) {
+            dst_row[tid * kActBits + 2] = ~p2;
+        }
     }
     if (tid == 0) {
-        reinterpret_cast<float *>(dst_row + 3 * n_words)[0] = isfinite(q_unit) ? q_unit : 0.0f;
+        reinterpret_cast<float *>(dst_row + kActBits * n_words)[0] = isfinite(q_unit) ? q_unit : 0.0f;
     }
 }
 
@@ -720,10 +759,15 @@ bool ggml_cuda_internal_mtp_prep_hadamard_nxb_supported(const ggml_tensor * op) 
     if (N < 1 || N > 65535) {
         return false;
     }
+    const int32_t raw_bits = op->op_params[GGML_INTERNAL_OP_PARAMS + 0];
+    const int32_t act_bits = (raw_bits == 0) ? 3 : raw_bits;
+    if (act_bits < 1 || act_bits > 3) {
+        return false;
+    }
     if (!mtp_hadamard_smem_ok(mtp_hadamard_smem_bytes((int) K), 64u)) {
         return false;
     }
-    return op->ne[0] == 3 * (K / 32) + 1 && op->ne[1] == N;
+    return op->ne[0] == (int64_t) act_bits * (K / 32) + 1 && op->ne[1] == N;
 }
 
 void ggml_cuda_internal_mtp_prep_hadamard_nxb(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -733,22 +777,38 @@ void ggml_cuda_internal_mtp_prep_hadamard_nxb(ggml_backend_cuda_context & ctx, g
     const int h_block     = mtp_hadamard_block_size(K);
     const bool two_round  = (h_block < K);
     const size_t smem     = mtp_hadamard_smem_bytes(K);
+    const int raw_bits    = dst->op_params[GGML_INTERNAL_OP_PARAMS + 0];
+    const int act_bits    = (raw_bits == 0) ? 3 : raw_bits;
 
-    mtp_prep_hadamard_nxb_kernel<<<N, 256, smem, ctx.stream()>>>(
-        (const float *) x->data, K, h_block, two_round ? 1 : 0, (uint32_t *) dst->data);
+    switch (act_bits) {
+        case 1:
+            mtp_prep_hadamard_nxb_kernel<1><<<N, 256, smem, ctx.stream()>>>(
+                (const float *) x->data, K, h_block, two_round ? 1 : 0, (uint32_t *) dst->data);
+            break;
+        case 2:
+            mtp_prep_hadamard_nxb_kernel<2><<<N, 256, smem, ctx.stream()>>>(
+                (const float *) x->data, K, h_block, two_round ? 1 : 0, (uint32_t *) dst->data);
+            break;
+        case 3:
+            mtp_prep_hadamard_nxb_kernel<3><<<N, 256, smem, ctx.stream()>>>(
+                (const float *) x->data, K, h_block, two_round ? 1 : 0, (uint32_t *) dst->data);
+            break;
+        default:
+            GGML_ABORT("mtp_prep_hadamard_nxb: unsupported act_bits=%d", act_bits);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
 // ----------------------------------------------------------------------------
-// Op 2: mtp_sign_shortlist (3-bit Bit-Sliced X + XOR + POPCNT + Dynamic X-Word Cap)
+// Op 2: mtp_sign_shortlist (1/2/3-bit Bit-Sliced X + XOR + POPCNT + Dynamic X-Word Cap)
 //   src[0]: mtp_sign_table (I32 [V_pad, K/32 + 1])
-//   src[1]: x              (F32 [K, N]) OR pre-quantized x_nxb (I32 [3*(K/32) + 1, N])
+//   src[1]: x              (F32 [K, N]) OR pre-quantized x_nxb (I32 [act_bits*(K/32) + 1, N])
 //   op_params[+0]: int32_t V_limit (vocab rows to consider, <= table_V)
 //   op_params[+1]: int32_t k_per_wave (1 or 2)
 //   op_params[+2]: int32_t max_active_words (0 = all words; must be 0 when src[1] is I32)
 //   dst:    I32 [n_waves * k_per_wave, N]
 // ----------------------------------------------------------------------------
-template <int kR, int kPerWave, int kFixedWords, bool kPrequant>
+template <int kR, int kPerWave, int kFixedWords, bool kPrequant, int kActBits = 3>
 static __global__ __launch_bounds__(256, 2) void mtp_sign_bitslice3_wavetop_kernel(
         const uint32_t * __restrict__ table,
         int V_limit, int K, int n_waves, int V_pad,
@@ -757,15 +817,22 @@ static __global__ __launch_bounds__(256, 2) void mtp_sign_bitslice3_wavetop_kern
         int32_t        * __restrict__ ids,
         int ld_ids,
         int max_active_words) {
+    static_assert(kActBits >= 1 && kActBits <= 3, "kActBits must be 1, 2, or 3");
+    static_assert(kPrequant || kActBits == 3, "unquantized path only uses kActBits == 3");
     constexpr int  kThreads     = 256;
-    constexpr int  kBits        = 3;
+    constexpr int  kBits        = kPrequant ? kActBits : 3;
     constexpr int  kWavesPerBlk = kThreads / MTP_DEV_WARP_SIZE;          // 8 on wave32, 4 on wave64
     constexpr int  kRowsPerThr  = MTP_ROWS_PER_WAVE / MTP_DEV_WARP_SIZE; // 8 on wave32, 4 on wave64
     constexpr int  kRowsPerBlk  = kWavesPerBlk * MTP_ROWS_PER_WAVE;
     constexpr int  kLdsWords    = (kFixedWords > 0 && kFixedWords <= MTP_MAX_WORDS) ? kFixedWords : MTP_MAX_WORDS;
-    // 3 separate accumulators compile to fused v_bcnt_u32_b32 (6 VALU ops instead of 10-11):
-    // Wave64 (4 rows/thr): kR <= 6 -> 72 acc VGPRs (94 total on gfx908, fits 2 blocks/CU, 0 spills). Wave32 (8 rows/thr): kR <= 2.
-    constexpr bool kUse3Acc     = (MTP_DEV_WARP_SIZE == 64) ? (kR <= 6) : (kR <= 2);
+    // Separate per-bitplane popc accumulators compile directly to fused v_bcnt_u32_b32:
+    // Wave64 (4 rows/thr): 3b kR<=6 (72 VGPRs), 2b kR<=8 (64 VGPRs), 1b kR<=8 (32 VGPRs) -> 0 spills.
+    // Wave32 (8 rows/thr): 3b kR<=2 (48 VGPRs), 2b kR<=4 (64 VGPRs), 1b kR<=8 (64 VGPRs) -> 0 spills.
+    constexpr bool kUseSepAcc   = (kBits == 1)
+        ? true
+        : ((kBits == 2)
+            ? ((MTP_DEV_WARP_SIZE == 64) ? (kR <= 8) : (kR <= 4))
+            : ((MTP_DEV_WARP_SIZE == 64) ? (kR <= 6) : (kR <= 2)));
     static_assert(kRowsPerThr % 4 == 0, "kRowsPerThr must be a multiple of 4 for uint4 loads");
     static_assert(MTP_MAX_WORDS <= kThreads, "dynamic word ranking assumes n_words <= kThreads");
 
@@ -786,7 +853,7 @@ static __global__ __launch_bounds__(256, 2) void mtp_sign_bitslice3_wavetop_kern
     if constexpr (kPrequant) {
         // Load pre-quantized ~xb bitplanes directly into LDS (0 global X re-reads, 0 RMS/floorf barriers)
         const uint32_t * nxb_in = reinterpret_cast<const uint32_t *>(x_raw);
-        const int ld_nxb    = 3 * n_words + 1;
+        const int ld_nxb    = kBits * n_words + 1;
         const int total_u32 = n_words * kR * kBits;
         for (int t = tid; t < total_u32; t += kThreads) {
             const int b  = t % kBits;
@@ -958,7 +1025,7 @@ static __global__ __launch_bounds__(256, 2) void mtp_sign_bitslice3_wavetop_kern
     const float * scale  = reinterpret_cast<const float *>(table + (size_t) n_words * V_pad);
     const int num_chunks = (V_pad + kRowsPerBlk - 1) / kRowsPerBlk;
     const int K_eff      = nw_use * 32;
-    const int K_bias     = K_eff * 7; // sum_{b=0..2} 2^b * K_eff = 7 * K_eff
+    const int K_bias     = K_eff * ((1 << kBits) - 1);
 
     for (int chunk = blockIdx.x; chunk < num_chunks; chunk += gridDim.x) {
         const int wave_global = chunk * kWavesPerBlk + wave;
@@ -969,16 +1036,17 @@ static __global__ __launch_bounds__(256, 2) void mtp_sign_bitslice3_wavetop_kern
 
         float scores[kR][kRowsPerThr];
 
-        if constexpr (kUse3Acc) {
-            // 3 separate popc accumulators per (u, r): compiles directly to fused v_bcnt_u32_b32
+        if constexpr (kUseSepAcc) {
+            // Separate per-bitplane popc accumulators per (u, r): compiles directly to fused v_bcnt_u32_b32
             int acc[kRowsPerThr][kR][kBits];
             #pragma unroll
             for (int u = 0; u < kRowsPerThr; ++u) {
                 #pragma unroll
                 for (int r = 0; r < kR; ++r) {
-                    acc[u][r][0] = 0;
-                    acc[u][r][1] = 0;
-                    acc[u][r][2] = 0;
+                    #pragma unroll
+                    for (int b = 0; b < kBits; ++b) {
+                        acc[u][r][b] = 0;
+                    }
                 }
             }
 
@@ -998,14 +1066,23 @@ static __global__ __launch_bounds__(256, 2) void mtp_sign_bitslice3_wavetop_kern
                 for (int r = 0; r < kR; ++r) {
                     const int base = (wi * kR + r) * kBits;
                     const uint32_t nxb0 = s_buf.nxb[base + 0];
-                    const uint32_t nxb1 = s_buf.nxb[base + 1];
-                    const uint32_t nxb2 = s_buf.nxb[base + 2];
+                    uint32_t nxb1 = 0u, nxb2 = 0u;
+                    if constexpr (kBits >= 2) {
+                        nxb1 = s_buf.nxb[base + 1];
+                    }
+                    if constexpr (kBits >= 3) {
+                        nxb2 = s_buf.nxb[base + 2];
+                    }
                     #pragma unroll
                     for (int u = 0; u < kRowsPerThr; ++u) {
                         const uint32_t wd = wreg[u];
                         acc[u][r][0] += __popc(wd ^ nxb0);
-                        acc[u][r][1] += __popc(wd ^ nxb1);
-                        acc[u][r][2] += __popc(wd ^ nxb2);
+                        if constexpr (kBits >= 2) {
+                            acc[u][r][1] += __popc(wd ^ nxb1);
+                        }
+                        if constexpr (kBits >= 3) {
+                            acc[u][r][2] += __popc(wd ^ nxb2);
+                        }
                     }
                 }
             }
@@ -1014,9 +1091,13 @@ static __global__ __launch_bounds__(256, 2) void mtp_sign_bitslice3_wavetop_kern
             for (int u = 0; u < kRowsPerThr; ++u) {
                 #pragma unroll
                 for (int r = 0; r < kR; ++r) {
-                    const int tot = (2 * acc[u][r][0] - K_eff)
-                                  + ((2 * acc[u][r][1] - K_eff) << 1)
-                                  + ((2 * acc[u][r][2] - K_eff) << 2);
+                    int tot = 2 * acc[u][r][0] - K_eff;
+                    if constexpr (kBits >= 2) {
+                        tot += (2 * acc[u][r][1] - K_eff) << 1;
+                    }
+                    if constexpr (kBits >= 3) {
+                        tot += (2 * acc[u][r][2] - K_eff) << 2;
+                    }
                     scores[r][u] = (float) tot;
                 }
             }
@@ -1047,14 +1128,24 @@ static __global__ __launch_bounds__(256, 2) void mtp_sign_bitslice3_wavetop_kern
                 for (int r = 0; r < kR; ++r) {
                     const int base = (wi * kR + r) * kBits;
                     const uint32_t nxb0 = s_buf.nxb[base + 0];
-                    const uint32_t nxb1 = s_buf.nxb[base + 1];
-                    const uint32_t nxb2 = s_buf.nxb[base + 2];
+                    uint32_t nxb1 = 0u, nxb2 = 0u;
+                    if constexpr (kBits >= 2) {
+                        nxb1 = s_buf.nxb[base + 1];
+                    }
+                    if constexpr (kBits >= 3) {
+                        nxb2 = s_buf.nxb[base + 2];
+                    }
                     #pragma unroll
                     for (int u = 0; u < kRowsPerThr; ++u) {
                         const uint32_t wd = wreg[u];
-                        acc[u][r] += __popc(wd ^ nxb0)
-                                   + (__popc(wd ^ nxb1) << 1)
-                                   + (__popc(wd ^ nxb2) << 2);
+                        int s = __popc(wd ^ nxb0);
+                        if constexpr (kBits >= 2) {
+                            s += (__popc(wd ^ nxb1) << 1);
+                        }
+                        if constexpr (kBits >= 3) {
+                            s += (__popc(wd ^ nxb2) << 2);
+                        }
+                        acc[u][r] += s;
                     }
                 }
             }
@@ -1129,7 +1220,7 @@ static __global__ __launch_bounds__(256, 2) void mtp_sign_bitslice3_wavetop_kern
     }
 }
 
-template <int kR, int kPerWave, bool kPrequant>
+template <int kR, int kPerWave, bool kPrequant, int kActBits = 3>
 static void dispatch_shortlist_words(
         cudaStream_t stream, int grid,
         const uint32_t * table, int V_limit, int K, int n_waves, int V_pad,
@@ -1137,58 +1228,58 @@ static void dispatch_shortlist_words(
     const int n_words = K / 32;
     switch (n_words) {
         case 64:
-            mtp_sign_bitslice3_wavetop_kernel<kR, kPerWave, 64, kPrequant><<<grid, 256, 0, stream>>>(
+            mtp_sign_bitslice3_wavetop_kernel<kR, kPerWave, 64, kPrequant, kActBits><<<grid, 256, 0, stream>>>(
                 table, V_limit, K, n_waves, V_pad, x_raw, rows, ids, ld_ids, max_active_words);
             break;
         case 72:
-            mtp_sign_bitslice3_wavetop_kernel<kR, kPerWave, 72, kPrequant><<<grid, 256, 0, stream>>>(
+            mtp_sign_bitslice3_wavetop_kernel<kR, kPerWave, 72, kPrequant, kActBits><<<grid, 256, 0, stream>>>(
                 table, V_limit, K, n_waves, V_pad, x_raw, rows, ids, ld_ids, max_active_words);
             break;
         case 128:
-            mtp_sign_bitslice3_wavetop_kernel<kR, kPerWave, 128, kPrequant><<<grid, 256, 0, stream>>>(
+            mtp_sign_bitslice3_wavetop_kernel<kR, kPerWave, 128, kPrequant, kActBits><<<grid, 256, 0, stream>>>(
                 table, V_limit, K, n_waves, V_pad, x_raw, rows, ids, ld_ids, max_active_words);
             break;
         case 160:
-            mtp_sign_bitslice3_wavetop_kernel<kR, kPerWave, 160, kPrequant><<<grid, 256, 0, stream>>>(
+            mtp_sign_bitslice3_wavetop_kernel<kR, kPerWave, 160, kPrequant, kActBits><<<grid, 256, 0, stream>>>(
                 table, V_limit, K, n_waves, V_pad, x_raw, rows, ids, ld_ids, max_active_words);
             break;
         case 176:
-            mtp_sign_bitslice3_wavetop_kernel<kR, kPerWave, 176, kPrequant><<<grid, 256, 0, stream>>>(
+            mtp_sign_bitslice3_wavetop_kernel<kR, kPerWave, 176, kPrequant, kActBits><<<grid, 256, 0, stream>>>(
                 table, V_limit, K, n_waves, V_pad, x_raw, rows, ids, ld_ids, max_active_words);
             break;
         case 208:
-            mtp_sign_bitslice3_wavetop_kernel<kR, kPerWave, 208, kPrequant><<<grid, 256, 0, stream>>>(
+            mtp_sign_bitslice3_wavetop_kernel<kR, kPerWave, 208, kPrequant, kActBits><<<grid, 256, 0, stream>>>(
                 table, V_limit, K, n_waves, V_pad, x_raw, rows, ids, ld_ids, max_active_words);
             break;
         default:
-            mtp_sign_bitslice3_wavetop_kernel<kR, kPerWave, 0, kPrequant><<<grid, 256, 0, stream>>>(
+            mtp_sign_bitslice3_wavetop_kernel<kR, kPerWave, 0, kPrequant, kActBits><<<grid, 256, 0, stream>>>(
                 table, V_limit, K, n_waves, V_pad, x_raw, rows, ids, ld_ids, max_active_words);
             break;
     }
 }
 
-template <int kPerWave, bool kPrequant>
+template <int kPerWave, bool kPrequant, int kActBits = 3>
 static void dispatch_shortlist_rows(
         cudaStream_t stream, int grid,
         const uint32_t * table, int V_limit, int K, int n_waves, int V_pad,
         const void * x_raw, int N, int32_t * ids, int ld_ids, int max_active_words) {
     const size_t x_row_bytes = kPrequant
-        ? (size_t) (3 * (K / 32) + 1) * sizeof(uint32_t)
+        ? (size_t) (kActBits * (K / 32) + 1) * sizeof(uint32_t)
         : (size_t) K * sizeof(float);
     for (int q0 = 0; q0 < N; q0 += 8) {
         const int rows = std::min(8, N - q0);
         const void * xq  = reinterpret_cast<const uint8_t *>(x_raw) + (size_t) q0 * x_row_bytes;
         int32_t * idsq   = ids + (size_t) q0 * ld_ids;
         if (rows == 1) {
-            dispatch_shortlist_words<1, kPerWave, kPrequant>(stream, grid, table, V_limit, K, n_waves, V_pad, xq, rows, idsq, ld_ids, max_active_words);
+            dispatch_shortlist_words<1, kPerWave, kPrequant, kActBits>(stream, grid, table, V_limit, K, n_waves, V_pad, xq, rows, idsq, ld_ids, max_active_words);
         } else if (rows == 2) {
-            dispatch_shortlist_words<2, kPerWave, kPrequant>(stream, grid, table, V_limit, K, n_waves, V_pad, xq, rows, idsq, ld_ids, max_active_words);
+            dispatch_shortlist_words<2, kPerWave, kPrequant, kActBits>(stream, grid, table, V_limit, K, n_waves, V_pad, xq, rows, idsq, ld_ids, max_active_words);
         } else if (rows <= 4) {
-            dispatch_shortlist_words<4, kPerWave, kPrequant>(stream, grid, table, V_limit, K, n_waves, V_pad, xq, rows, idsq, ld_ids, max_active_words);
+            dispatch_shortlist_words<4, kPerWave, kPrequant, kActBits>(stream, grid, table, V_limit, K, n_waves, V_pad, xq, rows, idsq, ld_ids, max_active_words);
         } else if (rows <= 6) {
-            dispatch_shortlist_words<6, kPerWave, kPrequant>(stream, grid, table, V_limit, K, n_waves, V_pad, xq, rows, idsq, ld_ids, max_active_words);
+            dispatch_shortlist_words<6, kPerWave, kPrequant, kActBits>(stream, grid, table, V_limit, K, n_waves, V_pad, xq, rows, idsq, ld_ids, max_active_words);
         } else {
-            dispatch_shortlist_words<8, kPerWave, kPrequant>(stream, grid, table, V_limit, K, n_waves, V_pad, xq, rows, idsq, ld_ids, max_active_words);
+            dispatch_shortlist_words<8, kPerWave, kPrequant, kActBits>(stream, grid, table, V_limit, K, n_waves, V_pad, xq, rows, idsq, ld_ids, max_active_words);
         }
     }
 }
@@ -1228,7 +1319,11 @@ bool ggml_cuda_internal_mtp_sign_shortlist_supported(const ggml_tensor * op) {
         return false;
     }
     if (is_prequant) {
-        if (x->ne[0] != 3 * n_words + 1 || max_active_words != 0) {
+        if (max_active_words != 0) {
+            return false;
+        }
+        const int64_t ne0 = x->ne[0];
+        if (ne0 != n_words + 1 && ne0 != 2 * n_words + 1 && ne0 != 3 * n_words + 1) {
             return false;
         }
     } else {
@@ -1250,7 +1345,8 @@ void ggml_cuda_internal_mtp_sign_shortlist(ggml_backend_cuda_context & ctx, ggml
     const int k_per_wave       = dst->op_params[GGML_INTERNAL_OP_PARAMS + 1];
     const int max_active_words = dst->op_params[GGML_INTERNAL_OP_PARAMS + 2];
     const bool is_prequant     = (x->type == GGML_TYPE_I32);
-    const int K                = (int) (table->ne[1] - 1) * 32;
+    const int n_words          = (int) (table->ne[1] - 1);
+    const int K                = n_words * 32;
     const int N                = (int) x->ne[1];
     const int V_pad            = (int) table->ne[0];
     const int n_waves          = V_pad / MTP_ROWS_PER_WAVE;
@@ -1261,24 +1357,34 @@ void ggml_cuda_internal_mtp_sign_shortlist(ggml_backend_cuda_context & ctx, ggml
     const int grid         = (V_pad + rows_per_blk - 1) / rows_per_blk;
 
     if (is_prequant) {
-        if (k_per_wave == 1) {
-            dispatch_shortlist_rows<1, true>(ctx.stream(), grid, (const uint32_t *) table->data,
-                                             V_limit, K, n_waves, V_pad, x->data, N,
-                                             (int32_t *) dst->data, M, 0);
-        } else {
-            dispatch_shortlist_rows<2, true>(ctx.stream(), grid, (const uint32_t *) table->data,
-                                             V_limit, K, n_waves, V_pad, x->data, N,
-                                             (int32_t *) dst->data, M, 0);
+        const int act_bits = (int) ((x->ne[0] - 1) / n_words);
+        auto launch_prequant = [&](auto tag_bits) {
+            constexpr int kAB = decltype(tag_bits)::value;
+            if (k_per_wave == 1) {
+                dispatch_shortlist_rows<1, true, kAB>(ctx.stream(), grid, (const uint32_t *) table->data,
+                                                      V_limit, K, n_waves, V_pad, x->data, N,
+                                                      (int32_t *) dst->data, M, 0);
+            } else {
+                dispatch_shortlist_rows<2, true, kAB>(ctx.stream(), grid, (const uint32_t *) table->data,
+                                                      V_limit, K, n_waves, V_pad, x->data, N,
+                                                      (int32_t *) dst->data, M, 0);
+            }
+        };
+        switch (act_bits) {
+            case 1: launch_prequant(std::integral_constant<int, 1>{}); break;
+            case 2: launch_prequant(std::integral_constant<int, 2>{}); break;
+            case 3: launch_prequant(std::integral_constant<int, 3>{}); break;
+            default: GGML_ABORT("mtp_sign_shortlist: invalid prequant act_bits=%d", act_bits);
         }
     } else {
         if (k_per_wave == 1) {
-            dispatch_shortlist_rows<1, false>(ctx.stream(), grid, (const uint32_t *) table->data,
-                                              V_limit, K, n_waves, V_pad, x->data, N,
-                                              (int32_t *) dst->data, M, max_active_words);
+            dispatch_shortlist_rows<1, false, 3>(ctx.stream(), grid, (const uint32_t *) table->data,
+                                                 V_limit, K, n_waves, V_pad, x->data, N,
+                                                 (int32_t *) dst->data, M, max_active_words);
         } else {
-            dispatch_shortlist_rows<2, false>(ctx.stream(), grid, (const uint32_t *) table->data,
-                                              V_limit, K, n_waves, V_pad, x->data, N,
-                                              (int32_t *) dst->data, M, max_active_words);
+            dispatch_shortlist_rows<2, false, 3>(ctx.stream(), grid, (const uint32_t *) table->data,
+                                                 V_limit, K, n_waves, V_pad, x->data, N,
+                                                 (int32_t *) dst->data, M, max_active_words);
         }
     }
     CUDA_CHECK(cudaGetLastError());
