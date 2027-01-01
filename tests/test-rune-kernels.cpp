@@ -579,19 +579,22 @@ static void cpu_stateless_hadamard_row(std::vector<float> & v, int64_t K) {
 }
 
 static int test_mtp_hadamard_shortlist(ggml_backend_t gpu, ggml_backend_t cpu) {
-    printf("  [6] PopSieve stateless Hadamard + fused prep_nxb + kR=6 (K=4096 & K=5632, Q8_0/Q6_K/Q4_K, r=1/2)...\n");
+    printf("  [6] PopSieve stateless Hadamard + N-adaptive 1/2/3-bit prep_nxb + kR=6/8 (K=4096 & K=5632, Q8_0/Q6_K/Q4_K, r=1/2)...\n");
     ggml_backend_dev_t gpu_dev = ggml_backend_get_device(gpu);
     ggml_backend_dev_t cpu_dev = ggml_backend_get_device(cpu);
     ggml_backend_buffer_type_t gpu_buft = ggml_backend_dev_buffer_type(gpu_dev);
 
-    struct Case { ggml_type wt; int64_t K; int N; int k_per_wave; int max_words; bool use_prequant; };
+    struct Case { ggml_type wt; int64_t K; int N; int k_per_wave; int max_words; int act_bits; }; // act_bits==0 -> F32 mtp_hadamard_x
     const Case cases[] = {
-        { GGML_TYPE_Q8_0, 4096, 6, 2,  0, true  }, // GLM-5.3 prod shape: K=4096, N=6 (kR=6 + 3-acc), prequant
-        { GGML_TYPE_Q8_0, 5632, 6, 2,  0, true  }, // NemoChonk prod shape: K=5632, N=6 (kR=6 + 3-acc), prequant
-        { GGML_TYPE_Q8_0, 5632, 6, 1,  0, true  }, // NemoChonk speed mode: K=5632, N=6, r=1, prequant
-        { GGML_TYPE_Q8_0, 5632, 4, 2, 80, false }, // Explicit dyn_x override via F32 mtp_hadamard_x
-        { GGML_TYPE_Q6_K, 5632, 6, 2,  0, true  }, // Q6_K + 2-round Hadamard + kR=6 prequant
-        { GGML_TYPE_Q4_K, 5632, 4, 2,  0, true  }, // Q4_K + 2-round Hadamard + kR=4 prequant
+        { GGML_TYPE_Q8_0, 4096, 6, 2,  0, 3 }, // GLM-5.3 prod shape: K=4096, N=6, 3-bit @ 2.40σ (kUseSepAcc)
+        { GGML_TYPE_Q8_0, 4096, 8, 2,  0, 2 }, // GLM-5.3 N-adaptive prob: K=4096, N=8 (kR=8 kUseSepAcc), 2-bit @ 1.96σ
+        { GGML_TYPE_Q8_0, 4096, 9, 2,  0, 1 }, // GLM-5.3 N-adaptive greedy + N>8 stride: K=4096, N=9, 1-bit XNOR
+        { GGML_TYPE_Q8_0, 5632, 9, 2,  0, 3 }, // NemoChonk prod + kR=8 (!kUseSepAcc) + N>8 stride: K=5632, N=9, 3-bit @ 2.40σ
+        { GGML_TYPE_Q8_0, 5632, 6, 2,  0, 2 }, // NemoChonk N-adaptive prob: K=5632, N=6, 2-bit @ 1.96σ
+        { GGML_TYPE_Q8_0, 5632, 9, 1,  0, 1 }, // NemoChonk N-adaptive greedy + N>8 stride: K=5632, N=9, r=1, 1-bit XNOR
+        { GGML_TYPE_Q8_0, 5632, 4, 2, 80, 0 }, // Explicit dyn_x override via F32 mtp_hadamard_x
+        { GGML_TYPE_Q6_K, 5632, 6, 2,  0, 2 }, // Q6_K + 2-round Hadamard + 2-bit prequant
+        { GGML_TYPE_Q4_K, 5632, 4, 2,  0, 3 }, // Q4_K + 2-round Hadamard + 3-bit prequant
     };
 
     for (const Case & tc : cases) {
@@ -652,12 +655,28 @@ static int test_mtp_hadamard_shortlist(ggml_backend_t gpu, ggml_backend_t cpu) {
         CHECK(!ggml_backend_dev_supports_op(cpu_dev, x_rot));
 
         ggml_tensor * x_s1 = x_rot;
-        if (tc.use_prequant) {
-            x_s1 = ggml_custom_4d(rctx, GGML_TYPE_I32, 3 * n_words + 1, N, 1, 1,
+        if (tc.act_bits > 0) {
+            x_s1 = ggml_custom_4d(rctx, GGML_TYPE_I32, (int64_t) tc.act_bits * n_words + 1, N, 1, 1,
                 h_args, 1, nullptr, 1, cstr_tag("ggml_internal_mtp_prep_hadamard_nxb"));
+            x_s1->op_params[GGML_INTERNAL_OP_PARAMS + 0] = tc.act_bits;
             CHECK(ggml_backend_dev_supports_op(gpu_dev, x_s1));
             CHECK(!ggml_backend_dev_supports_op(cpu_dev, x_s1));
-            // Negative support check: I32 prequant input must reject max_active_words != 0
+            // Negative support checks: invalid act_bits=4/-1, default 0->3 compat, mismatched prep ne[0], max_active_words!=0, mismatched shortlist ne[0]
+            ggml_tensor * compat_prep = ggml_custom_4d(rctx, GGML_TYPE_I32, 3 * n_words + 1, N, 1, 1,
+                h_args, 1, nullptr, 1, cstr_tag("ggml_internal_mtp_prep_hadamard_nxb"));
+            CHECK(ggml_backend_dev_supports_op(gpu_dev, compat_prep));
+            ggml_tensor * bad_prep_ab = ggml_custom_4d(rctx, GGML_TYPE_I32, 4 * n_words + 1, N, 1, 1,
+                h_args, 1, nullptr, 1, cstr_tag("ggml_internal_mtp_prep_hadamard_nxb"));
+            bad_prep_ab->op_params[GGML_INTERNAL_OP_PARAMS + 0] = 4;
+            CHECK(!ggml_backend_dev_supports_op(gpu_dev, bad_prep_ab));
+            ggml_tensor * bad_prep_neg = ggml_custom_4d(rctx, GGML_TYPE_I32, 3 * n_words + 1, N, 1, 1,
+                h_args, 1, nullptr, 1, cstr_tag("ggml_internal_mtp_prep_hadamard_nxb"));
+            bad_prep_neg->op_params[GGML_INTERNAL_OP_PARAMS + 0] = -1;
+            CHECK(!ggml_backend_dev_supports_op(gpu_dev, bad_prep_neg));
+            ggml_tensor * bad_prep_ne = ggml_custom_4d(rctx, GGML_TYPE_I32, (int64_t) tc.act_bits * n_words + 2, N, 1, 1,
+                h_args, 1, nullptr, 1, cstr_tag("ggml_internal_mtp_prep_hadamard_nxb"));
+            bad_prep_ne->op_params[GGML_INTERNAL_OP_PARAMS + 0] = tc.act_bits;
+            CHECK(!ggml_backend_dev_supports_op(gpu_dev, bad_prep_ne));
             ggml_tensor * bad_args[2] = { tbl, x_s1 };
             ggml_tensor * bad_ids = ggml_custom_4d(rctx, GGML_TYPE_I32, M, N, 1, 1,
                 bad_args, 2, nullptr, 1, cstr_tag("ggml_internal_mtp_sign_shortlist"));
@@ -665,6 +684,13 @@ static int test_mtp_hadamard_shortlist(ggml_backend_t gpu, ggml_backend_t cpu) {
             bad_ids->op_params[GGML_INTERNAL_OP_PARAMS + 1] = tc.k_per_wave;
             bad_ids->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 64;
             CHECK(!ggml_backend_dev_supports_op(gpu_dev, bad_ids));
+            ggml_tensor * bad_sl_args[2] = { tbl, bad_prep_ne };
+            ggml_tensor * bad_sl_ne = ggml_custom_4d(rctx, GGML_TYPE_I32, M, N, 1, 1,
+                bad_sl_args, 2, nullptr, 1, cstr_tag("ggml_internal_mtp_sign_shortlist"));
+            bad_sl_ne->op_params[GGML_INTERNAL_OP_PARAMS + 0] = (int32_t) V_limit;
+            bad_sl_ne->op_params[GGML_INTERNAL_OP_PARAMS + 1] = tc.k_per_wave;
+            bad_sl_ne->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 0;
+            CHECK(!ggml_backend_dev_supports_op(gpu_dev, bad_sl_ne));
         }
 
         ggml_tensor * s1_args[2] = { tbl, x_s1 };
@@ -788,7 +814,7 @@ static int test_mtp_hadamard_shortlist(ggml_backend_t gpu, ggml_backend_t cpu) {
                     CHECK(diff < tol);
                 }
             }
-            if (r < 2 || r == 4 || r == 5) {
+            if (r != 2 && r != 3) {
                 CHECK(got_i[r * k_top + 0] == (r * 193 + 31) % (int) V_limit);
             }
         }

@@ -4822,14 +4822,28 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_graph_context::build_shortlist_topk(
     const int64_t M       = n_waves * k_per_wave;
     const int64_t n_rows  = x->ne[1];
 
+    static const int32_t env_had_act_bits = []() -> int32_t {
+        if (const char * env_ab = std::getenv("LLAMA_MTP_HAD_ACT_BITS")) {
+            const int v = std::atoi(env_ab);
+            if (v >= 1 && v <= 3) {
+                return v;
+            }
+        }
+        return 0; // auto: N<=2 -> 3-bit @ 2.40σ, N>=3 prob -> 2-bit @ 1.96σ, N>=3 greedy (k_top==1) -> 1-bit XNOR
+    }();
+
     ggml_tensor * x_s1 = x;
     if (mtp_sign_hadamard) {
         ggml_tensor * had_args[1] = { x };
         if (max_active_words == 0) {
-            // Fused stateless FWHT + RMS + 3-bit @ 2.4σ bit-slicing (skips all Stage-1 prep passes)
+            // Fused stateless FWHT + N-adaptive bit-slicing (skips all Stage-1 prep passes)
+            const int32_t act_bits = (env_had_act_bits > 0)
+                ? env_had_act_bits
+                : ((n_rows <= 2) ? 3 : ((k_top == 1) ? 1 : 2));
             x_s1 = ggml_custom_4d(
-                ctx0, GGML_TYPE_I32, 3 * n_words_w + 1, n_rows, 1, 1,
+                ctx0, GGML_TYPE_I32, (int64_t) act_bits * n_words_w + 1, n_rows, 1, 1,
                 had_args, 1, nullptr, 1, const_cast<char *>("ggml_internal_mtp_prep_hadamard_nxb"));
+            x_s1->op_params[GGML_INTERNAL_OP_PARAMS + 0] = act_bits;
             ggml_set_name(x_s1, "mtp_prep_hadamard_nxb");
         } else {
             x_s1 = ggml_custom_4d(

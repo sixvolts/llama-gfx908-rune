@@ -2136,7 +2136,7 @@ void llama_context::mtp_sign_table_init() {
     const int64_t h_block   = K & (-K);
     const bool    two_round = (h_block < K);
 
-    const size_t tmp_mem = ggml_tensor_overhead() * 10 + ggml_graph_overhead();
+    const size_t tmp_mem = ggml_tensor_overhead() * 16 + ggml_graph_overhead();
     ggml_init_params tmp_params = {
         /*.mem_size   =*/ tmp_mem,
         /*.mem_buffer =*/ nullptr,
@@ -2158,12 +2158,20 @@ void llama_context::mtp_sign_table_init() {
         ggml_tensor * h_probe   = ggml_custom_4d(
             tmp_ctx.get(), GGML_TYPE_F32, K, 1, 1, 1,
             h_args, 1, nullptr, 1, const_cast<char *>("ggml_internal_mtp_hadamard_x"));
-        ggml_tensor * p_probe   = ggml_custom_4d(
-            tmp_ctx.get(), GGML_TYPE_I32, 3 * n_words + 1, 1, 1, 1,
-            h_args, 1, nullptr, 1, const_cast<char *>("ggml_internal_mtp_prep_hadamard_nxb"));
+        bool prep_ok = true;
+        for (int32_t ab = 1; ab <= 3; ++ab) {
+            ggml_tensor * p_probe = ggml_custom_4d(
+                tmp_ctx.get(), GGML_TYPE_I32, (int64_t) ab * n_words + 1, 1, 1, 1,
+                h_args, 1, nullptr, 1, const_cast<char *>("ggml_internal_mtp_prep_hadamard_nxb"));
+            p_probe->op_params[GGML_INTERNAL_OP_PARAMS + 0] = ab;
+            if (!ggml_backend_dev_supports_op(dev, p_probe)) {
+                prep_ok = false;
+                break;
+            }
+        }
         if (!ggml_backend_dev_supports_op(dev, b_probe) ||
             !ggml_backend_dev_supports_op(dev, h_probe) ||
-            !ggml_backend_dev_supports_op(dev, p_probe)) {
+            !prep_ok) {
             use_hadamard = false;
         }
     }
