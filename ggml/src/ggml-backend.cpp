@@ -2403,13 +2403,20 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     // Stage named host user inputs (and host views of user inputs under GGML_SCHED_STAGE_VIEWS=1) once per
     // (input, cur_copy) in a shared pinned buffer across all consuming GPUs, eliminating per-GPU memcpy duplication
     // and per-GPU hipHostMalloc storms while keeping async H2D in stream order.
-    static const bool stage_inputs = !(getenv("GGML_SCHED_STAGE_INPUTS") && atoi(getenv("GGML_SCHED_STAGE_INPUTS")) == 0);
+    // Auto-enabled for deep multi-stage pipelines (n_copies > 2, e.g. 9-stage HIP PP) so 2-copy Meta TP
+    // schedulers avoid per-input hipHostMalloc storms across main + decode lanes; GGML_SCHED_STAGE_INPUTS=1
+    // forces it for any n_copies > 1, and =0 disables it.
+    static const int stage_inputs_mode = [] {
+        const char * e = getenv("GGML_SCHED_STAGE_INPUTS");
+        return e ? atoi(e) : -1;
+    }();
     static const bool stage_views  = getenv("GGML_SCHED_STAGE_VIEWS") && atoi(getenv("GGML_SCHED_STAGE_VIEWS")) != 0;
+    const bool stage_inputs = (stage_inputs_mode > 0 && sched->n_copies > 1) ||
+                              (stage_inputs_mode < 0 && sched->n_copies > 2);
     const bool is_user_input = (input->flags & GGML_TENSOR_FLAG_INPUT) != 0;
     const bool is_input_view = stage_views && !is_user_input && input->view_src != nullptr &&
                                (input->view_src->flags & GGML_TENSOR_FLAG_INPUT) != 0;
     if (stage_inputs && (is_user_input || is_input_view) &&
-            sched->n_copies > 1 &&
             sched->events[split_backend_id][sched->cur_copy] != NULL &&
             ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
             input_buf != NULL && ggml_backend_buffer_is_host(input_buf) &&
