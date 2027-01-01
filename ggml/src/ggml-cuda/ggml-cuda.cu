@@ -1582,7 +1582,7 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
 }
 
 static bool ggml_cuda_d2h_kernel_copy(int device, cudaStream_t stream, void * host, const void * dev, size_t nbytes);
-static bool ggml_cuda_h2d_kernel_copy(int device, cudaStream_t stream, void * dev, const void * host, size_t nbytes);
+static bool ggml_cuda_h2d_kernel_copy(int device, cudaStream_t stream, void * dev, const void * host, size_t nbytes, const void * host_dev = nullptr);
 
 static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
@@ -2957,7 +2957,7 @@ static __global__ void ggml_cuda_d2h_copy_bytes(const uint8_t * __restrict__ src
     }
     __threadfence_system();
 }
-static bool ggml_cuda_h2d_kernel_copy(int device, cudaStream_t stream, void * dev, const void * host, size_t nbytes) {
+static bool ggml_cuda_h2d_kernel_copy(int device, cudaStream_t stream, void * dev, const void * host, size_t nbytes, const void * host_dev) {
 #if defined(GGML_USE_HIP)
     static const bool on = !(getenv("GGML_CUDA_H2D_KERNEL") && atoi(getenv("GGML_CUDA_H2D_KERNEL")) == 0);
 #else
@@ -2966,10 +2966,14 @@ static bool ggml_cuda_h2d_kernel_copy(int device, cudaStream_t stream, void * de
     if (!on || nbytes == 0) {
         return false;
     }
-    void * hd = nullptr;
-    if (cudaHostGetDevicePointer(&hd, const_cast<void *>(host), 0) != cudaSuccess || hd == nullptr) {
-        (void) cudaGetLastError();
-        return false;
+    const void * hd = host_dev;
+    if (hd == nullptr) {
+        void * hd_tmp = nullptr;
+        if (cudaHostGetDevicePointer(&hd_tmp, const_cast<void *>(host), 0) != cudaSuccess || hd_tmp == nullptr) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        hd = hd_tmp;
     }
     ggml_cuda_set_device(device);
     if ((nbytes % 4) == 0 && ((uintptr_t) dev % 4) == 0 && ((uintptr_t) hd % 4) == 0) {
@@ -3217,18 +3221,19 @@ static bool ggml_cuda_cpy_host_staged(
 }
 
 struct ggml_cuda_h2d_stage_ring {
-    static constexpr int    N_SMALL      = 16;
-    static constexpr int    MAX_LARGE    = 4;
-    static constexpr size_t SMALL_THRESH = 512 << 10;
+    // Single 16 MiB pinned slab per GPU carved into 128 x 128 KiB slots: eliminates per-slot hipHostMalloc
+    // storms while keeping 6+ concurrent decode lanes (~72 small H2D inputs/step) completely wrap-free.
+    static constexpr int    N_SMALL      = 128;
+    static constexpr size_t SMALL_SLOT   = 128 << 10; // 128 KiB
+    static constexpr int    MAX_LARGE    = 8;
     std::mutex           mtx;
+    void *               small_slab     = nullptr;
+    void *               small_slab_dev = nullptr;
     ggml_cuda_stage_slot small_slots[N_SMALL];
     ggml_cuda_stage_slot large_slots[MAX_LARGE];
+    void *               large_dev[MAX_LARGE] = {};
     uint32_t next_small = 0;
     uint32_t next_large = 0;
-
-    static int n_large() {
-        return MAX_LARGE;
-    }
 };
 
 static bool ggml_cuda_host_to_dev_staged(
@@ -3240,11 +3245,11 @@ static bool ggml_cuda_host_to_dev_staged(
     static ggml_cuda_h2d_stage_ring rings[GGML_CUDA_MAX_DEVICES];
     ggml_cuda_h2d_stage_ring & r = rings[ctx_dst->device];
     std::lock_guard<std::mutex> lock(r.mtx);
-    const bool is_small = (nbytes <= ggml_cuda_h2d_stage_ring::SMALL_THRESH);
-    const int n_large = ggml_cuda_h2d_stage_ring::n_large();
-    ggml_cuda_stage_slot & s = is_small
-        ? r.small_slots[r.next_small++ % ggml_cuda_h2d_stage_ring::N_SMALL]
-        : r.large_slots[r.next_large++ % n_large];
+    const bool is_small = (nbytes <= ggml_cuda_h2d_stage_ring::SMALL_SLOT);
+    const uint32_t slot_idx = is_small
+        ? (r.next_small++ % ggml_cuda_h2d_stage_ring::N_SMALL)
+        : (r.next_large++ % ggml_cuda_h2d_stage_ring::MAX_LARGE);
+    ggml_cuda_stage_slot & s = is_small ? r.small_slots[slot_idx] : r.large_slots[slot_idx];
 
     if (s.used) {
         CUDA_CHECK(cudaEventSynchronize(s.h2d_done));
@@ -3253,22 +3258,43 @@ static bool ggml_cuda_host_to_dev_staged(
         ggml_cuda_set_device(ctx_dst->device);
         CUDA_CHECK(cudaEventCreateWithFlags(&s.h2d_done, cudaEventDisableTiming));
     }
-    if (s.size < nbytes) {
-        const size_t min_cap = is_small ? ((size_t) 64 << 10) : ((size_t) 4 << 20);
-        const size_t new_cap = std::max(min_cap, std::max(nbytes, s.size + s.size / 2));
+    if (is_small) {
+        if (r.small_slab == nullptr) {
+            ggml_cuda_set_device(ctx_dst->device);
+            CUDA_CHECK(cudaMallocHost(&r.small_slab, (size_t) ggml_cuda_h2d_stage_ring::N_SMALL * ggml_cuda_h2d_stage_ring::SMALL_SLOT));
+            if (cudaHostGetDevicePointer(&r.small_slab_dev, r.small_slab, 0) != cudaSuccess || r.small_slab_dev == nullptr) {
+                (void) cudaGetLastError();
+                r.small_slab_dev = nullptr;
+                GGML_LOG_WARN("%s: cudaHostGetDevicePointer failed for H2D small_slab on device %d; falling back to cudaMemcpyAsync\n", __func__, ctx_dst->device);
+            }
+            for (int i = 0; i < ggml_cuda_h2d_stage_ring::N_SMALL; ++i) {
+                r.small_slots[i].buf  = (char *) r.small_slab + (size_t) i * ggml_cuda_h2d_stage_ring::SMALL_SLOT;
+                r.small_slots[i].size = ggml_cuda_h2d_stage_ring::SMALL_SLOT;
+            }
+        }
+    } else if (s.size < nbytes) {
+        const size_t new_cap = std::max((size_t) 4 << 20, std::max(nbytes, s.size + s.size / 2));
         if (s.buf != nullptr) {
             CUDA_CHECK(cudaFreeHost(s.buf));
             s.buf  = nullptr;
             s.size = 0;
+            r.large_dev[slot_idx] = nullptr;
         }
         ggml_cuda_set_device(ctx_dst->device);
         CUDA_CHECK(cudaMallocHost(&s.buf, new_cap));
         s.size = new_cap;
+        if (cudaHostGetDevicePointer(&r.large_dev[slot_idx], s.buf, 0) != cudaSuccess || r.large_dev[slot_idx] == nullptr) {
+            (void) cudaGetLastError();
+            r.large_dev[slot_idx] = nullptr;
+        }
     }
 
     memcpy(s.buf, src, nbytes);
     ggml_cuda_set_device(ctx_dst->device);
-    if (!ggml_cuda_h2d_kernel_copy(ctx_dst->device, ctx_dst->stream(), dst, s.buf, nbytes)) {
+    const void * host_dev = is_small
+        ? (r.small_slab_dev ? (const char *) r.small_slab_dev + (size_t) slot_idx * ggml_cuda_h2d_stage_ring::SMALL_SLOT : nullptr)
+        : r.large_dev[slot_idx];
+    if (!host_dev || !ggml_cuda_h2d_kernel_copy(ctx_dst->device, ctx_dst->stream(), dst, s.buf, nbytes, host_dev)) {
         CUDA_CHECK(cudaMemcpyAsync(dst, s.buf, nbytes, cudaMemcpyHostToDevice, ctx_dst->stream()));
     }
     CUDA_CHECK(cudaEventRecord(s.h2d_done, ctx_dst->stream()));

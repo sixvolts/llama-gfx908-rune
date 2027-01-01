@@ -2653,11 +2653,19 @@ bool llama_context::decode_lane_swap(uint32_t lane) {
             r.reset(new llm_graph_result(decode_lane_nodes));
         }
         l.res_active = nullptr;
-        // Decode lanes run single-stream / small decode graphs with captured HIP graphs: n_copies = 1 avoids
-        // 4x copy rotation, HIP graph key churn, and 4x split-input VRAM overhead.
+        // Decode lanes on non-Meta pipelines (e.g. GLM-5.3 9-stage HIP) run 1-copy schedulers to avoid
+        // 8x copy rotation, HIP graph key churn, and split-input VRAM overhead. Meta TP backends keep
+        // cparams.pipeline_parallel (e.g. n_copies=2) so split input copies retain INPUT|OUTPUT flags.
+        bool has_meta = false;
+        for (ggml_backend_t be : backend_ptrs) {
+            if (ggml_backend_is_meta(be)) {
+                has_meta = true;
+                break;
+            }
+        }
         l.sched.reset(ggml_backend_sched_new(
             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
-            decode_lane_nodes, /*parallel=*/ false, cparams.op_offload));
+            decode_lane_nodes, /*parallel=*/ has_meta ? cparams.pipeline_parallel : false, cparams.op_offload));
         if (!l.sched) {
             for (auto & r : l.res) {
                 r.reset();
@@ -3393,6 +3401,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // on first use, so n groups cost n - 1 extra schedulers (compute buffers sized by the decode graphs they ran)
     static const bool decode_lanes_on = !(getenv("LLAMA_DECODE_LANES") && atoi(getenv("LLAMA_DECODE_LANES")) == 0);
     const uint32_t n_groups_active = decode_lanes_on ? balloc->get_decode_groups_active() : 0;
+    bool has_meta = false;
+    if (decode_lanes_on && cparams.pipeline_parallel) {
+        for (ggml_backend_t be : backend_ptrs) {
+            if (ggml_backend_is_meta(be)) {
+                has_meta = true;
+                break;
+            }
+        }
+    }
     uint32_t i_ubatch = 0;
 
     do {
@@ -3415,20 +3432,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         // swap the lane in for this ubatch (graph, compute, output copies) and back at the end of the iteration:
-        //  - pipeline-parallel single-seq decode (n_tokens <= 32): dedicated 1-copy lane keyed by seq_id
+        //  - non-Meta pipeline-parallel single-seq decode (n_tokens <= 32): dedicated 1-copy lane keyed by seq_id
         //    (isolates decode from main prefill sched and prevents lane shifts as concurrent slots finish)
-        //  - pipeline-parallel multi-seq decode groups fallback: positional lane offset past n_seq_max
+        //  - Meta TP pipelines & multi-seq decode groups: positional lane for ubatch g > 0
         struct lane_guard {
             llama_context * ctx; uint32_t lane; bool on = false;
             ~lane_guard() { if (on) { ctx->decode_lane_swap(lane); } }
         } lane_g = { this, 0 };
         if (decode_lanes_on && cparams.pipeline_parallel) {
-            if (ubatch.n_seqs == 1 && ubatch.n_tokens <= 32 && ubatch.seq_id && ubatch.seq_id[0] &&
+            if (!has_meta && ubatch.n_seqs == 1 && ubatch.n_tokens <= 32 && ubatch.seq_id && ubatch.seq_id[0] &&
                 ubatch.seq_id[0][0] >= 0 && (uint32_t) ubatch.seq_id[0][0] < cparams.n_seq_max) {
                 lane_g.lane = (uint32_t) ubatch.seq_id[0][0];
                 lane_g.on   = decode_lane_swap(lane_g.lane);
             } else if (n_groups_active > 1 && i_ubatch > 0 && i_ubatch < n_groups_active) {
-                lane_g.lane = cparams.n_seq_max + i_ubatch - 1;
+                lane_g.lane = has_meta ? (i_ubatch - 1) : (cparams.n_seq_max + i_ubatch - 1);
                 lane_g.on   = decode_lane_swap(lane_g.lane);
             }
         }
@@ -3613,7 +3630,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             embd_batch_idxs.insert(embd_batch_idxs.end(), batch_idxs.begin(), batch_idxs.end());
         }
 
-        if (has_samplers) {
+        if (has_samplers && n_outputs > 0) {
             const auto stride = n_vocab;
 
             // async copy the sampling data from the backend to the host
