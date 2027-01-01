@@ -297,10 +297,15 @@ llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::bui
     auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
 
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
+    ggml_set_name(inp->k_idxs, "kpool_k_idxs");
     inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
     inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
     inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
     inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
+    ggml_set_name(inp->pool_cells, "kpool_pool_cells");
+    ggml_set_name(inp->pool_idxs,  "kpool_pool_idxs");
+    ggml_set_name(inp->pool_mask,  "kpool_pool_mask");
+    ggml_set_name(inp->tail_idxs,  "kpool_tail_idxs");
     ggml_set_input(inp->pool_cells);
     ggml_set_input(inp->pool_idxs);
     ggml_set_input(inp->pool_mask);
@@ -322,6 +327,7 @@ llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::bui
         // the scatter maps the dead slots of this mask to dump rows; fused sparse_attn also reads sel_mask directly
         if (!cparams.fused_top_k_mask || (!cparams.flash_attn && glm5_next_sparse_attn_enabled())) {
             inp->sel_mask = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, n_sel, 1, 1, n_tokens);
+            ggml_set_name(inp->sel_mask, "kpool_sel_mask");
             ggml_set_input(inp->sel_mask);
             // set_input_kpool always fills the mask, so it stays allocated in every graph
             ggml_build_forward_expand(gf, inp->sel_mask);
@@ -331,9 +337,11 @@ llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::bui
     inp->n_new = n_new;
 
     inp->new_pool_idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, kpool*n_new);
+    ggml_set_name(inp->new_pool_idxs, "kpool_new_pool_idxs");
     ggml_set_input(inp->new_pool_idxs);
     // one scatter row per new pool, each a distinct rep row (see kpool_build_state)
     inp->new_pool_rep = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_new);
+    ggml_set_name(inp->new_pool_rep, "kpool_new_pool_rep");
     ggml_set_input(inp->new_pool_rep);
 
     return (llm_graph_input_kpool *) res->add_input(std::move(inp));

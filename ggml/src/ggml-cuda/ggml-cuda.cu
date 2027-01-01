@@ -3217,8 +3217,8 @@ static bool ggml_cuda_cpy_host_staged(
 }
 
 struct ggml_cuda_h2d_stage_ring {
-    static constexpr int    N_SMALL      = 128;
-    static constexpr int    MAX_LARGE    = 32;
+    static constexpr int    N_SMALL      = 16;
+    static constexpr int    MAX_LARGE    = 4;
     static constexpr size_t SMALL_THRESH = 512 << 10;
     std::mutex           mtx;
     ggml_cuda_stage_slot small_slots[N_SMALL];
@@ -3227,8 +3227,7 @@ struct ggml_cuda_h2d_stage_ring {
     uint32_t next_large = 0;
 
     static int n_large() {
-        static const int n = std::min(MAX_LARGE, std::max(16, 2 * ggml_cuda_stage_ring::n_large()));
-        return n;
+        return MAX_LARGE;
     }
 };
 
@@ -3255,11 +3254,7 @@ static bool ggml_cuda_host_to_dev_staged(
         CUDA_CHECK(cudaEventCreateWithFlags(&s.h2d_done, cudaEventDisableTiming));
     }
     if (s.size < nbytes) {
-        static const size_t min_large_bytes = [] {
-            const char * e = getenv("GGML_CUDA_STAGE_RING_MIN_MB");
-            return e ? (size_t) std::max(1, atoi(e)) << 20 : (size_t) 16 << 20;
-        }();
-        const size_t min_cap = is_small ? ((size_t) 64 << 10) : min_large_bytes;
+        const size_t min_cap = is_small ? ((size_t) 64 << 10) : ((size_t) 4 << 20);
         const size_t new_cap = std::max(min_cap, std::max(nbytes, s.size + s.size / 2));
         if (s.buf != nullptr) {
             CUDA_CHECK(cudaFreeHost(s.buf));
