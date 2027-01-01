@@ -1103,6 +1103,7 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_host_add",     ggml_cuda_internal_host_add_supported,     ggml_cuda_internal_host_add     },
 #endif
     { "ggml_internal_mtp_sign_build",         ggml_cuda_internal_mtp_sign_build_supported,         ggml_cuda_internal_mtp_sign_build         },
+    { "ggml_internal_mtp_hadamard_x",         ggml_cuda_internal_mtp_hadamard_x_supported,         ggml_cuda_internal_mtp_hadamard_x         },
     { "ggml_internal_mtp_sign_shortlist",     ggml_cuda_internal_mtp_sign_shortlist_supported,     ggml_cuda_internal_mtp_sign_shortlist     },
     { "ggml_internal_mtp_gather_gemv",        ggml_cuda_internal_mtp_gather_gemv_supported,        ggml_cuda_internal_mtp_gather_gemv        },
     { "ggml_internal_mtp_shortlist_topk",     ggml_cuda_internal_mtp_shortlist_topk_supported,     ggml_cuda_internal_mtp_shortlist_topk     },

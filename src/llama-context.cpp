@@ -2040,7 +2040,8 @@ bool llama_context::supports_state_row() const {
 }
 
 void llama_context::mtp_sign_table_init() {
-    mtp_sign_table = nullptr;
+    mtp_sign_table    = nullptr;
+    mtp_hadamard_meta = nullptr;
     buf_mtp_sign.reset();
     ctx_mtp_sign.reset();
     dspark_markov_sign_table = nullptr;
@@ -2130,7 +2131,13 @@ void llama_context::mtp_sign_table_init() {
     const int64_t V_pad   = n_waves * 256;
     const int64_t n_words = K / 32;
 
-    const size_t tmp_mem = ggml_tensor_overhead() * 4 + ggml_graph_overhead();
+    const char * env_had = std::getenv("LLAMA_MTP_HADAMARD");
+    bool use_hadamard = (env_had == nullptr || std::strcmp(env_had, "0") != 0);
+    const int64_t h_block    = K & (-K);
+    const bool    two_round  = (h_block < K);
+    const int64_t meta_rows  = two_round ? 3 : 1;
+
+    const size_t tmp_mem = ggml_tensor_overhead() * 10 + ggml_graph_overhead();
     ggml_init_params tmp_params = {
         /*.mem_size   =*/ tmp_mem,
         /*.mem_buffer =*/ nullptr,
@@ -2140,12 +2147,31 @@ void llama_context::mtp_sign_table_init() {
     if (!tmp_ctx) {
         return;
     }
-    ggml_tensor * build_args[1] = { w_out };
-    ggml_tensor * build_op = ggml_custom_4d(
-        tmp_ctx.get(), GGML_TYPE_I32, V_pad, n_words + 1, 1, 1,
-        build_args, 1, nullptr, 1, const_cast<char *>("ggml_internal_mtp_sign_build"));
-    if (!ggml_backend_dev_supports_op(dev, build_op)) {
-        return;
+
+    if (use_hadamard) {
+        ggml_tensor * meta_probe = ggml_new_tensor_2d(tmp_ctx.get(), GGML_TYPE_I32, K, meta_rows);
+        ggml_tensor * x_probe    = ggml_new_tensor_2d(tmp_ctx.get(), GGML_TYPE_F32, K, 1);
+        ggml_tensor * b_args[2]  = { w_out, meta_probe };
+        ggml_tensor * b_probe    = ggml_custom_4d(
+            tmp_ctx.get(), GGML_TYPE_I32, V_pad, n_words + 1, 1, 1,
+            b_args, 2, nullptr, 1, const_cast<char *>("ggml_internal_mtp_sign_build"));
+        ggml_tensor * h_args[2]  = { x_probe, meta_probe };
+        ggml_tensor * h_probe    = ggml_custom_4d(
+            tmp_ctx.get(), GGML_TYPE_F32, K, 1, 1, 1,
+            h_args, 2, nullptr, 1, const_cast<char *>("ggml_internal_mtp_hadamard_x"));
+        if (!ggml_backend_dev_supports_op(dev, b_probe) || !ggml_backend_dev_supports_op(dev, h_probe)) {
+            use_hadamard = false;
+        }
+    }
+
+    if (!use_hadamard) {
+        ggml_tensor * b_args[1] = { w_out };
+        ggml_tensor * b_probe   = ggml_custom_4d(
+            tmp_ctx.get(), GGML_TYPE_I32, V_pad, n_words + 1, 1, 1,
+            b_args, 1, nullptr, 1, const_cast<char *>("ggml_internal_mtp_sign_build"));
+        if (!ggml_backend_dev_supports_op(dev, b_probe)) {
+            return;
+        }
     }
 
     ggml_context_ptr mtmp_ctx;
@@ -2202,7 +2228,7 @@ void llama_context::mtp_sign_table_init() {
     }
 
     ggml_init_params tbl_params = {
-        /*.mem_size   =*/ ggml_tensor_overhead() * 2,
+        /*.mem_size   =*/ ggml_tensor_overhead() * 4,
         /*.mem_buffer =*/ nullptr,
         /*.no_alloc   =*/ true,
     };
@@ -2212,17 +2238,60 @@ void llama_context::mtp_sign_table_init() {
     }
     mtp_sign_table = ggml_new_tensor_2d(ctx_mtp_sign.get(), GGML_TYPE_I32, V_pad, n_words + 1);
     ggml_set_name(mtp_sign_table, "mtp_sign_table");
+    if (use_hadamard) {
+        mtp_hadamard_meta = ggml_new_tensor_2d(ctx_mtp_sign.get(), GGML_TYPE_I32, K, meta_rows);
+        ggml_set_name(mtp_hadamard_meta, "mtp_hadamard_meta");
+    }
 
     buf_mtp_sign.reset(ggml_backend_alloc_ctx_tensors_from_buft(
         ctx_mtp_sign.get(), ggml_backend_dev_buffer_type(dev)));
     if (!buf_mtp_sign) {
         LLAMA_LOG_WARN("%s: cannot allocate MTP sign shortlist table (%.1f MiB), falling back to full LM head\n",
                 __func__, (double) ggml_nbytes(mtp_sign_table) / (1024.0 * 1024.0));
-        mtp_sign_table = nullptr;
+        mtp_sign_table    = nullptr;
+        mtp_hadamard_meta = nullptr;
         ctx_mtp_sign.reset();
         return;
     }
 
+    if (use_hadamard) {
+        auto splitmix64 = [](uint64_t & state) -> uint64_t {
+            uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            return z ^ (z >> 31);
+        };
+        auto f32_to_i32 = [](float v) -> int32_t {
+            int32_t u = 0;
+            std::memcpy(&u, &v, sizeof(u));
+            return u;
+        };
+        uint64_t prng = 0x504F505349455645ULL; // "POPSIEVE"
+        std::vector<int32_t> h_meta((size_t) K * (size_t) meta_rows);
+        for (int64_t j = 0; j < K; ++j) {
+            h_meta[j] = f32_to_i32((splitmix64(prng) & 1ULL) ? 1.0f : -1.0f);
+        }
+        if (two_round) {
+            int32_t * perm = h_meta.data() + K;
+            int32_t * d2   = h_meta.data() + 2 * K;
+            for (int64_t j = 0; j < K; ++j) {
+                perm[j] = (int32_t) j;
+            }
+            for (int64_t i = K - 1; i > 0; --i) {
+                const int64_t j = (int64_t) (splitmix64(prng) % (uint64_t) (i + 1));
+                std::swap(perm[i], perm[j]);
+            }
+            for (int64_t j = 0; j < K; ++j) {
+                d2[j] = f32_to_i32((splitmix64(prng) & 1ULL) ? 1.0f : -1.0f);
+            }
+        }
+        ggml_backend_tensor_set(mtp_hadamard_meta, h_meta.data(), 0, h_meta.size() * sizeof(int32_t));
+    }
+
+    ggml_tensor * build_args[2] = { w_out, mtp_hadamard_meta };
+    ggml_tensor * build_op = ggml_custom_4d(
+        tmp_ctx.get(), GGML_TYPE_I32, V_pad, n_words + 1, 1, 1,
+        build_args, use_hadamard ? 2 : 1, nullptr, 1, const_cast<char *>("ggml_internal_mtp_sign_build"));
     build_op->data   = mtp_sign_table->data;
     build_op->buffer = mtp_sign_table->buffer;
     ggml_cgraph * gf = ggml_new_graph(tmp_ctx.get());
@@ -2236,21 +2305,32 @@ void llama_context::mtp_sign_table_init() {
     if (st != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_WARN("%s: failed to build MTP sign shortlist table (status=%d), falling back to full LM head\n",
                 __func__, (int) st);
-        mtp_sign_table = nullptr;
+        mtp_sign_table    = nullptr;
+        mtp_hadamard_meta = nullptr;
         buf_mtp_sign.reset();
         ctx_mtp_sign.reset();
         return;
     }
 
-    LLAMA_LOG_INFO("%s: built MTP 1-bit sign shortlist table [%" PRId64 ", %" PRId64 "] (%.1f MiB) on %s in %.2f ms\n",
-            __func__, V_pad, n_words + 1,
-            (double) ggml_nbytes(mtp_sign_table) / (1024.0 * 1024.0),
-            ggml_backend_dev_name(dev),
-            (double) (t1 - t0) / 1000.0);
+    if (use_hadamard) {
+        LLAMA_LOG_INFO("%s: built MTP PopSieve 1-bit sign shortlist table [%" PRId64 ", %" PRId64 "] (%.1f MiB, hadamard=block%" PRId64 "x%d) on %s in %.2f ms\n",
+                __func__, V_pad, n_words + 1,
+                (double) ggml_nbytes(mtp_sign_table) / (1024.0 * 1024.0),
+                h_block, two_round ? 2 : 1,
+                ggml_backend_dev_name(dev),
+                (double) (t1 - t0) / 1000.0);
+    } else {
+        LLAMA_LOG_INFO("%s: built MTP 1-bit sign shortlist table [%" PRId64 ", %" PRId64 "] (%.1f MiB, hadamard=off) on %s in %.2f ms\n",
+                __func__, V_pad, n_words + 1,
+                (double) ggml_nbytes(mtp_sign_table) / (1024.0 * 1024.0),
+                ggml_backend_dev_name(dev),
+                (double) (t1 - t0) / 1000.0);
+    }
 
     if (is_dspark) {
         auto drop_both = [&]() {
-            mtp_sign_table = nullptr;
+            mtp_sign_table    = nullptr;
+            mtp_hadamard_meta = nullptr;
             buf_mtp_sign.reset();
             ctx_mtp_sign.reset();
             dspark_markov_sign_table = nullptr;
@@ -4124,6 +4204,7 @@ llm_graph_params llama_context::graph_params(
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.mtp_sign_table =*/ mtp_sign_table,
+        /*.mtp_hadamard_meta =*/ mtp_hadamard_meta,
         /*.dspark_markov_sign_table =*/ dspark_markov_sign_table,
         /*.w_scales    =*/ &model.w_scales,
         /*.samplers    =*/ sampling.samplers,

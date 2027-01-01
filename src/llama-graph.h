@@ -909,7 +909,8 @@ struct llm_graph_params {
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
-    ggml_tensor * mtp_sign_table = nullptr;           // MTP/DFlash/DSpark 1-bit sign shortlist table (read)
+    ggml_tensor * mtp_sign_table    = nullptr;        // MTP/DFlash/DSpark 1-bit sign shortlist table (read)
+    ggml_tensor * mtp_hadamard_meta = nullptr;        // PopSieve Hadamard metadata (optional, read)
     ggml_tensor * dspark_markov_sign_table = nullptr; // DSpark 2-bit markov_w2 shortlist table (read)
     const llama_weight_scales * w_scales = nullptr;
 
@@ -1011,6 +1012,7 @@ struct llm_graph_params {
             h_nextn_dev   == other.h_nextn_dev   &&
             h_nextn_src   == other.h_nextn_src   &&
             mtp_sign_table == other.mtp_sign_table &&
+            mtp_hadamard_meta == other.mtp_hadamard_meta &&
             dspark_markov_sign_table == other.dspark_markov_sign_table &&
             model == other.model &&
             gtype == other.gtype &&
@@ -1196,6 +1198,7 @@ struct llm_graph_context {
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
     ggml_tensor * mtp_sign_table;
+    ggml_tensor * mtp_hadamard_meta;
     ggml_tensor * dspark_markov_sign_table;
     const llama_weight_scales * w_scales;
 
