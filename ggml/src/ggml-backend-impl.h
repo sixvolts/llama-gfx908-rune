@@ -307,6 +307,10 @@ extern "C" {
 #    define GGML_BACKEND_DL_SCORE_IMPL(score_fn)
 #endif
 
+    // Thread-local hint set by ggml_backend_sched during rotated multi-copy splits when the destination
+    // copy slot was already synchronized for cur_copy (safe to skip dst->src P2P stall on dst's current stream).
+    GGML_API bool ggml_backend_sched_cpy_dst_free(void);
+
 #ifdef  __cplusplus
 }
 #endif

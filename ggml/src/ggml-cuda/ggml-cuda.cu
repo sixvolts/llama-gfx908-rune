@@ -3216,19 +3216,35 @@ static bool ggml_cuda_cpy_host_staged(
     return true;
 }
 
+struct ggml_cuda_h2d_stage_ring {
+    static constexpr int    N_SMALL      = 128;
+    static constexpr int    MAX_LARGE    = 32;
+    static constexpr size_t SMALL_THRESH = 512 << 10;
+    std::mutex           mtx;
+    ggml_cuda_stage_slot small_slots[N_SMALL];
+    ggml_cuda_stage_slot large_slots[MAX_LARGE];
+    uint32_t next_small = 0;
+    uint32_t next_large = 0;
+
+    static int n_large() {
+        static const int n = std::min(MAX_LARGE, std::max(16, 2 * ggml_cuda_stage_ring::n_large()));
+        return n;
+    }
+};
+
 static bool ggml_cuda_host_to_dev_staged(
         ggml_backend_cuda_context * ctx_dst,
         void * dst, const void * src, const size_t nbytes) {
     if (nbytes == 0) {
         return true;
     }
-    static ggml_cuda_stage_ring rings[GGML_CUDA_MAX_DEVICES];
-    ggml_cuda_stage_ring & r = rings[ctx_dst->device];
+    static ggml_cuda_h2d_stage_ring rings[GGML_CUDA_MAX_DEVICES];
+    ggml_cuda_h2d_stage_ring & r = rings[ctx_dst->device];
     std::lock_guard<std::mutex> lock(r.mtx);
-    const bool is_small = (nbytes <= ggml_cuda_stage_ring::SMALL_THRESH);
-    const int n_large = ggml_cuda_stage_ring::n_large();
+    const bool is_small = (nbytes <= ggml_cuda_h2d_stage_ring::SMALL_THRESH);
+    const int n_large = ggml_cuda_h2d_stage_ring::n_large();
     ggml_cuda_stage_slot & s = is_small
-        ? r.small_slots[r.next_small++ % ggml_cuda_stage_ring::N_SMALL]
+        ? r.small_slots[r.next_small++ % ggml_cuda_h2d_stage_ring::N_SMALL]
         : r.large_slots[r.next_large++ % n_large];
 
     if (s.used) {
@@ -3241,9 +3257,9 @@ static bool ggml_cuda_host_to_dev_staged(
     if (s.size < nbytes) {
         static const size_t min_large_bytes = [] {
             const char * e = getenv("GGML_CUDA_STAGE_RING_MIN_MB");
-            return e ? (size_t) std::max(1, atoi(e)) << 20 : (size_t) 128 << 20;
+            return e ? (size_t) std::max(1, atoi(e)) << 20 : (size_t) 16 << 20;
         }();
-        const size_t min_cap = is_small ? ggml_cuda_stage_ring::SMALL_THRESH : min_large_bytes;
+        const size_t min_cap = is_small ? ((size_t) 64 << 10) : min_large_bytes;
         const size_t new_cap = std::max(min_cap, std::max(nbytes, s.size + s.size / 2));
         if (s.buf != nullptr) {
             CUDA_CHECK(cudaFreeHost(s.buf));
@@ -3338,15 +3354,22 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
             return ggml_cuda_cpy_host_staged(cuda_ctx_src, cuda_ctx_dst, dst->data, src->data, ggml_nbytes(dst));
         }
 
-        // the copy runs on the src stream, so it must wait for the work queued on the dst stream that still reads dst
-        ggml_cuda_set_device(cuda_ctx_dst->device);
-        if (!cuda_ctx_dst->copy_event) {
-            CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx_dst->copy_event, cudaEventDisableTiming));
-        }
-        CUDA_CHECK(cudaEventRecord(cuda_ctx_dst->copy_event, cuda_ctx_dst->stream()));
+        // When ggml_backend_sched rotates multi-copy pipeline stages and already synchronized cur_copy,
+        // dst belongs to the free cur_copy slot (not dst's current in-flight ubatch), so skip the
+        // dst->src stream wait that would otherwise serialize adjacent pipeline stages in lockstep.
+        if (!ggml_backend_sched_cpy_dst_free()) {
+            // the copy runs on the src stream, so it must wait for the work queued on the dst stream that still reads dst
+            ggml_cuda_set_device(cuda_ctx_dst->device);
+            if (!cuda_ctx_dst->copy_event) {
+                CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx_dst->copy_event, cudaEventDisableTiming));
+            }
+            CUDA_CHECK(cudaEventRecord(cuda_ctx_dst->copy_event, cuda_ctx_dst->stream()));
 
-        ggml_cuda_set_device(cuda_ctx_src->device);
-        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx_src->stream(), cuda_ctx_dst->copy_event, 0));
+            ggml_cuda_set_device(cuda_ctx_src->device);
+            CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx_src->stream(), cuda_ctx_dst->copy_event, 0));
+        } else {
+            ggml_cuda_set_device(cuda_ctx_src->device);
+        }
 
         // copy on src stream
         if (src_physical == dst_physical) {

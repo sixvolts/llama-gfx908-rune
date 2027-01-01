@@ -390,6 +390,9 @@ void llm_graph_input_out_ids::set_input(const llama_ubatch * ubatch) {
             data[n_outputs++] = i;
         }
     }
+    for (uint32_t i = (uint32_t) n_outputs; i < this->n_outputs; ++i) {
+        data[i] = 0;
+    }
 }
 
 bool llm_graph_input_out_ids::can_reuse(const llm_graph_params & params) {

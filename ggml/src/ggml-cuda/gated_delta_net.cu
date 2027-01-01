@@ -720,6 +720,314 @@ gated_delta_net_cuda_w64_s128_r3_pro(
     }
 }
 
+static __device__ __forceinline__ float gdn_sum16(float x) {
+    return warp_reduce_sum<16>(x);
+}
+
+// rune gfx908: precompute exp(g) once per element for KDA prefill. GGML_GDN_EXPG=0 disables.
+static __global__ void gdn_expg_f32(const float * __restrict__ g, float * __restrict__ eg, const int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        eg[i] = expf(g[i]);
+    }
+}
+
+// rune gfx908 KDA prefill, LDS-shared token ring (GGML_GDN_LDS, default on; =0 disables).
+template <int S_v, bool keep_rs_t, int TB>
+__global__ void __launch_bounds__(256, 2)
+gated_delta_net_lds_cuda(const float * q, const float * k, const float * v, const float * eg, const float * beta,
+                         const float * curr_state, float * dst, float * state,
+                         int64_t H, int64_t n_tokens, int64_t sq1, int64_t sq2, int64_t sq3,
+                         int64_t sv1, int64_t sv2, int64_t sv3, int64_t sb1, int64_t sb2, int64_t sb3,
+                         const uint3 neqk1_magic, const uint3 rq3_magic, float scale, int64_t state_slot_stride, int K) {
+    constexpr int LPC  = 16;
+    constexpr int NT   = 256;
+    constexpr int COLS = NT / LPC;
+    constexpr int RPL  = S_v / LPC;
+    constexpr int V4   = S_v / 4;
+    constexpr int OFF_Q = TB*S_v, OFF_G = 2*TB*S_v, OFF_V = 3*TB*S_v, OFF_B = 3*TB*S_v + TB*COLS;
+    constexpr int STAGE = OFF_B + 4*((TB + 3)/4);
+    constexpr int NLD4  = 3*TB*V4 + TB*COLS/4;
+    constexpr int NSLOT = (NLD4 + NT - 1) / NT;
+    static_assert(S_v % LPC == 0 && RPL % 4 == 0 && COLS % 4 == 0, "unsupported S_v");
+
+    __shared__ __align__(16) float ring[2][STAGE];
+
+    const uint32_t h_idx    = blockIdx.x;
+    const uint32_t sequence = blockIdx.y;
+    const int      tid      = threadIdx.x;
+    const int      sub      = tid % LPC;
+    const int      colb     = blockIdx.z * COLS;
+    const int      cl       = tid / LPC;
+    const int      col      = colb + cl;
+    const int      row0     = sub * RPL;
+
+    const uint32_t iq1 = fastmodulo(h_idx, neqk1_magic);
+    const uint32_t iq3 = fastdiv(sequence, rq3_magic);
+
+    const int64_t state_in_offset  = sequence * H * S_v * S_v + h_idx * S_v * S_v;
+    const int64_t state_out_offset = (sequence * H + h_idx) * S_v * S_v;
+    state      += state_out_offset;
+    curr_state += state_in_offset + col * S_v;
+    float * attn_data = dst + (sequence * n_tokens * H + h_idx) * S_v;
+
+    float s[RPL];
+#pragma unroll
+    for (int r = 0; r < RPL; r++) {
+        s[r] = curr_state[row0 + r];
+    }
+
+    const float * kbase = k + iq3 * sq3 + iq1 * sq1;
+    const float * qbase = q + iq3 * sq3 + iq1 * sq1;
+    const float * vbase = v + sequence * sv3 + h_idx * sv1 + colb;
+    const float * bbase = beta + sequence * sb3 + h_idx * sb1;
+    const float * gbase = eg + (sequence * sb3 + h_idx * sb1) * S_v;
+
+    static_assert(NSLOT <= 2, "more than 2 load slots per thread");
+    struct slot { const float * src; int64_t str; int tok; int dst; };
+    auto make_slot = [&](const int i) -> slot {
+        const int seg = i < TB*V4 ? 0 : i < 2*TB*V4 ? 1 : i < 3*TB*V4 ? 2 : i < NLD4 ? 3 : 4;
+        const int j   = i - (seg < 3 ? seg : 3)*TB*V4;
+        const int per = seg < 3 ? V4 : COLS/4;
+        const int tok = seg < 4 ? j / per : -1;
+        const int f4  = seg < 4 ? j % per : 0;
+        slot sl;
+        sl.src = seg == 0 ? kbase + 4*f4 : seg == 1 ? qbase + 4*f4 : seg == 2 ? gbase + 4*f4 : seg == 3 ? vbase + 4*f4 : kbase;
+        sl.str = seg < 2 ? sq2 : seg == 2 ? sb2*S_v : seg == 3 ? sv2 : 0;
+        sl.tok = tok;
+        sl.dst = seg < 3 ? seg*TB*S_v + tok*S_v + 4*f4 : seg == 3 ? OFF_V + tok*COLS + 4*f4 : 0;
+        return sl;
+    };
+    const slot sl0 = make_slot(tid);
+    const slot sl1 = make_slot(NT + tid);
+    float4 lr0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f), lr1 = lr0;
+    float  breg = 0.0f;
+    auto load_stage = [&](const int c) {
+        if (sl0.tok >= 0) {
+            lr0 = *(const float4 *) (sl0.src + min(c*TB + sl0.tok, (int) n_tokens - 1)*sl0.str);
+        }
+        if (NSLOT > 1 && sl1.tok >= 0) {
+            lr1 = *(const float4 *) (sl1.src + min(c*TB + sl1.tok, (int) n_tokens - 1)*sl1.str);
+        }
+        if (tid < TB) {
+            const int t = min(c*TB + tid, (int) n_tokens - 1);
+            breg = bbase[t * sb2];
+        }
+    };
+    auto store_stage = [&](const int buf) {
+        if (sl0.tok >= 0) {
+            *(float4 *) &ring[buf][sl0.dst] = lr0;
+        }
+        if (NSLOT > 1 && sl1.tok >= 0) {
+            *(float4 *) &ring[buf][sl1.dst] = lr1;
+        }
+        if (tid < TB) {
+            ring[buf][OFF_B + tid] = breg;
+        }
+    };
+
+    auto step = [&](const int t, const float * st, const int d, const bool do_store) {
+        float kr[RPL], qr[RPL], ge[RPL];
+#pragma unroll
+        for (int r = 0; r < RPL; r += 4) {
+            const float4 k4 = *(const float4 *) (st +         d*S_v + row0 + r);
+            const float4 q4 = *(const float4 *) (st + OFF_Q + d*S_v + row0 + r);
+            const float4 g4 = *(const float4 *) (st + OFF_G + d*S_v + row0 + r);
+            kr[r+0] = k4.x; kr[r+1] = k4.y; kr[r+2] = k4.z; kr[r+3] = k4.w;
+            qr[r+0] = q4.x; qr[r+1] = q4.y; qr[r+2] = q4.z; qr[r+3] = q4.w;
+            ge[r+0] = g4.x; ge[r+1] = g4.y; ge[r+2] = g4.z; ge[r+3] = g4.w;
+        }
+        const float v_col    = st[OFF_V + d*COLS + cl];
+        const float beta_val = st[OFF_B + d];
+
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPL; r++) {
+            kv += ge[r] * s[r] * kr[r];
+        }
+        kv = gdn_sum16(kv);
+
+        const float delta_col = (v_col - kv) * beta_val;
+
+        float attn = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPL; r++) {
+            s[r] = ge[r] * s[r] + kr[r] * delta_col;
+            attn += s[r] * qr[r];
+        }
+        attn = gdn_sum16(attn);
+        if (sub == 0) {
+            attn_data[(int64_t) t * S_v * H + col] = attn * scale;
+        }
+
+        if (keep_rs_t && do_store) {
+            const int target_slot = (int) n_tokens - 1 - t;
+            if (target_slot >= 0 && target_slot < K) {
+                float * sp = state + target_slot * state_slot_stride + col * S_v + row0;
+#pragma unroll
+                for (int r = 0; r < RPL; r++) {
+                    sp[r] = s[r];
+                }
+            }
+        }
+    };
+
+    const int nstage = ((int) n_tokens + TB - 1) / TB;
+    load_stage(0);
+    store_stage(0);
+    __syncthreads();
+
+    const int n_main = keep_rs_t ? (int) n_tokens - K : (int) n_tokens;
+    for (int c = 0; c < nstage; ++c) {
+        const int buf = c & 1;
+        const bool next = c + 1 < nstage;
+        if (next) {
+            load_stage(c + 1);
+        }
+        const float * st0 = ring[buf];
+        const int t0 = c*TB;
+        if (t0 + TB <= n_main) {
+#pragma unroll
+            for (int d = 0; d < TB; d++) {
+                step(t0 + d, st0, d, false);
+            }
+        } else {
+#pragma unroll
+            for (int d = 0; d < TB; d++) {
+                if (t0 + d < n_tokens) {
+                    step(t0 + d, st0, d, true);
+                }
+            }
+        }
+        if (next) {
+            store_stage(buf ^ 1);
+        }
+        __syncthreads();
+    }
+
+    if constexpr (!keep_rs_t) {
+#pragma unroll
+        for (int r = 0; r < RPL; r++) {
+            state[col * S_v + row0 + r] = s[r];
+        }
+    }
+}
+
+// Decode-shaped KDA step (1..4 tokens, any n_seqs >= 1): CPW columns per wave64 shares q/k/expf(g) CPW-way (bit-exact).
+template <int S_v, bool keep_rs_t, int CPW>
+__global__ void __launch_bounds__(64 * 4, 2)
+gated_delta_net_kda_dec_cuda(const float * q, const float * k, const float * v, const float * g, const float * beta,
+        const float * curr_state, float * dst, float * state, int64_t H, int64_t n_tokens, int64_t n_seqs,
+        int64_t sq1, int64_t sq2, int64_t sq3, int64_t sv1, int64_t sv2, int64_t sv3, int64_t sb1, int64_t sb2, int64_t sb3,
+        const uint3 neqk1_magic, const uint3 rq3_magic, float scale, int64_t state_slot_stride, int K) {
+    GGML_UNUSED_VARS(n_seqs);
+    constexpr int warp_size     = 64;
+    constexpr int rows_per_lane = S_v / warp_size;
+    static_assert(S_v % warp_size == 0, "S_v must be a multiple of 64");
+
+    const uint32_t h_idx    = blockIdx.x;
+    const uint32_t sequence = blockIdx.y;
+    const int      lane     = threadIdx.x;
+    const int      col0     = (blockIdx.z * blockDim.y + threadIdx.y) * CPW;
+
+    const uint32_t iq1 = fastmodulo(h_idx, neqk1_magic);
+    const uint32_t iq3 = fastdiv(sequence, rq3_magic);
+
+    const int64_t state_in_offset  = sequence * H * S_v * S_v + h_idx * S_v * S_v;
+    const int64_t state_out_offset = (sequence * H + h_idx) * S_v * S_v;
+    state      += state_out_offset;
+    curr_state += state_in_offset;
+    float * attn_data = dst + (sequence * n_tokens * H + h_idx) * S_v;
+
+    ggml_cuda_pdl_sync();
+    float s_shard[CPW][rows_per_lane];
+#pragma unroll
+    for (int c = 0; c < CPW; c++) {
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; r++) {
+            s_shard[c][r] = curr_state[(col0 + c) * S_v + r * warp_size + lane];
+        }
+    }
+
+    for (int t = 0; t < n_tokens; t++) {
+        const float * q_t = q + iq3 * sq3 + t * sq2 + iq1 * sq1;
+        const float * k_t = k + iq3 * sq3 + t * sq2 + iq1 * sq1;
+        const float * v_t = v + sequence * sv3 + t * sv2 + h_idx * sv1;
+        const int64_t gb_offset = sequence * sb3 + t * sb2 + h_idx * sb1;
+        const float beta_val = beta[gb_offset];
+        const float * g_t = g + gb_offset * S_v;
+
+        float k_reg[rows_per_lane], q_reg[rows_per_lane], eg[rows_per_lane];
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; r++) {
+            const int i = r * warp_size + lane;
+            k_reg[r] = k_t[i];
+            q_reg[r] = q_t[i];
+            eg[r]    = expf(g_t[i]);
+        }
+        float v_col[CPW];
+#pragma unroll
+        for (int c = 0; c < CPW; c++) {
+            v_col[c] = v_t[col0 + c];
+        }
+
+        float kv_col[CPW];
+#pragma unroll
+        for (int c = 0; c < CPW; c++) {
+            float kv_shard = 0.0f;
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                kv_shard += eg[r] * s_shard[c][r] * k_reg[r];
+            }
+            kv_col[c] = warp_reduce_sum<warp_size>(kv_shard);
+        }
+
+        float attn_col[CPW];
+#pragma unroll
+        for (int c = 0; c < CPW; c++) {
+            const float delta_col = (v_col[c] - kv_col[c]) * beta_val;
+            float attn_partial = 0.0f;
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                s_shard[c][r] = eg[r] * s_shard[c][r] + k_reg[r] * delta_col;
+                attn_partial += s_shard[c][r] * q_reg[r];
+            }
+            attn_col[c] = warp_reduce_sum<warp_size>(attn_partial);
+        }
+        if (lane == 0) {
+#pragma unroll
+            for (int c = 0; c < CPW; c++) {
+                attn_data[col0 + c] = attn_col[c] * scale;
+            }
+        }
+        attn_data += S_v * H;
+
+        if constexpr (keep_rs_t) {
+            const int target_slot = (int) n_tokens - 1 - t;
+            if (target_slot >= 0 && target_slot < K) {
+                float * cs = state + target_slot * state_slot_stride;
+#pragma unroll
+                for (int c = 0; c < CPW; c++) {
+#pragma unroll
+                    for (int r = 0; r < rows_per_lane; r++) {
+                        cs[(col0 + c) * S_v + r * warp_size + lane] = s_shard[c][r];
+                    }
+                }
+            }
+        }
+    }
+
+    if constexpr (!keep_rs_t) {
+#pragma unroll
+        for (int c = 0; c < CPW; c++) {
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                state[(col0 + c) * S_v + r * warp_size + lane] = s_shard[c][r];
+            }
+        }
+    }
+}
+
 template <typename T, bool KDA, bool keep_rs_t, bool replay = false>
 static void launch_gated_delta_net(
         const T *     q_d, const T *     k_d, const T *     v_d,
@@ -730,9 +1038,68 @@ static void launch_gated_delta_net(
         int64_t sv1,   int64_t sv2, int64_t sv3,
         int64_t sb1,   int64_t sb2, int64_t sb3,
         int64_t neqk1, int64_t rq3,
-        float scale, int64_t state_slot_stride, int K, const gdn_replay_args & rep, cudaStream_t stream, bool prologue = false) {
+        float scale, int64_t state_slot_stride, int K, const gdn_replay_args & rep, cudaStream_t stream,
+        bool prologue = false, ggml_cuda_pool * pool = nullptr) {
     //TODO: Add chunked kernel for even faster pre-fill
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+    // Fast CDNA KDA paths (S_k == S_v == 128, F32, !replay): LDS token-ring prefill & CPW=4 decode (bit-exact)
+    if constexpr (std::is_same_v<T, float> && KDA && !replay) {
+        if (!prologue && warp_size == 64 && S_k == 128 && S_v == 128) {
+            static const bool expg_on = !getenv("GGML_GDN_EXPG") || atoi(getenv("GGML_GDN_EXPG")) != 0;
+            static const bool lds_on  = !getenv("GGML_GDN_LDS")  || atoi(getenv("GGML_GDN_LDS"))  != 0;
+            static const int  lds_min = getenv("GGML_GDN_LPC_MIN") ? atoi(getenv("GGML_GDN_LPC_MIN")) : 8;
+            if (expg_on && lds_on && pool != nullptr && n_tokens >= std::max(1, lds_min)) {
+                bool capturing = false;
+#if defined(GGML_USE_HIP)
+                hipStreamCaptureStatus cap_status = hipStreamCaptureStatusNone;
+                capturing = (hipStreamIsCapturing(stream, &cap_status) == hipSuccess && cap_status != hipStreamCaptureStatusNone);
+#else
+                cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+                capturing = (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone);
+#endif
+                const bool v_vec = !capturing &&
+                                   sv1 % 4 == 0 && sv2 % 4 == 0 && sv3 % 4 == 0 && (uintptr_t) v_d % 16 == 0 &&
+                                   sq1 % 4 == 0 && sq2 % 4 == 0 && sq3 % 4 == 0 && (uintptr_t) q_d % 16 == 0 && (uintptr_t) k_d % 16 == 0;
+                if (v_vec) {
+                    const int64_t n = 128 * H * n_tokens * n_seqs;
+                    ggml_cuda_pool_alloc<float> eg(*pool, n);
+                    gdn_expg_f32<<<(n + 255) / 256, 256, 0, stream>>>(g_d, eg.get(), n);
+                    const dim3 grid_lds(H, n_seqs, 128 / 16);
+                    const uint3 neqk1_m = init_fastdiv_values(neqk1);
+                    const uint3 rq3_m   = init_fastdiv_values(rq3);
+                    gated_delta_net_lds_cuda<128, keep_rs_t, 4><<<grid_lds, 256, 0, stream>>>(
+                        q_d, k_d, v_d, (const float *) eg.get(), b_d, s_d, dst_d, state_d, H, n_tokens,
+                        sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_m, rq3_m, scale, state_slot_stride, K);
+                    CUDA_CHECK(cudaGetLastError());
+                    return;
+                }
+            }
+            static const bool dec_on  = !getenv("GGML_GDN_DEC") || atoi(getenv("GGML_GDN_DEC")) != 0;
+            static const int  dec_cpw = getenv("GGML_GDN_DEC_CPW") ? atoi(getenv("GGML_GDN_DEC_CPW")) : 4;
+            if (dec_on && n_tokens >= 1 && n_tokens <= 4) {
+                const int cpw = dec_cpw == 2 ? 2 : dec_cpw == 8 ? 8 : 4;
+                const dim3 grid_dec(H, n_seqs, 128 / (4 * cpw));
+                const dim3 block_dec(64, 4, 1);
+                const uint3 neqk1_m = init_fastdiv_values(neqk1);
+                const uint3 rq3_m   = init_fastdiv_values(rq3);
+                const ggml_cuda_kernel_launch_params lp_dec(grid_dec, block_dec, 0, stream);
+                if (cpw == 2) {
+                    ggml_cuda_kernel_launch(gated_delta_net_kda_dec_cuda<128, keep_rs_t, 2>, lp_dec,
+                        q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs,
+                        sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_m, rq3_m, scale, state_slot_stride, K);
+                } else if (cpw == 8) {
+                    ggml_cuda_kernel_launch(gated_delta_net_kda_dec_cuda<128, keep_rs_t, 8>, lp_dec,
+                        q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs,
+                        sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_m, rq3_m, scale, state_slot_stride, K);
+                } else {
+                    ggml_cuda_kernel_launch(gated_delta_net_kda_dec_cuda<128, keep_rs_t, 4>, lp_dec,
+                        q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs,
+                        sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_m, rq3_m, scale, state_slot_stride, K);
+                }
+                return;
+            }
+        }
+    }
     // Fast wave64 path for S_k == 128 on CDNA (MI100+): float2 loads, DPP + readlane(63), 8-way MLP batching for prefill
     if constexpr (!KDA && !keep_rs_t) {
         const bool aligned_f2 = !std::is_same_v<T, float> || (
@@ -1000,7 +1367,7 @@ static void ggml_cuda_op_gated_delta_net_t(
 #define GDN_LAUNCH_N(KDA, KEEP, REPLAY, N_TOKENS, REP) \
     launch_gated_delta_net<T, KDA, KEEP, REPLAY>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, \
         S_k, S_v, H, N_TOKENS, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, \
-        sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, REP, stream)
+        sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, REP, stream, false, &ctx.pool())
 #define GDN_LAUNCH(KDA, KEEP, REPLAY) GDN_LAUNCH_N(KDA, KEEP, REPLAY, n_tokens, rep)
 
     if (pro) {

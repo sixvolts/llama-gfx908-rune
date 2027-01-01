@@ -2262,8 +2262,14 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     return true;
 }
 
+static thread_local bool g_sched_cpy_dst_free = false;
+
+bool ggml_backend_sched_cpy_dst_free(void) {
+    return g_sched_cpy_dst_free;
+}
+
 // returns true if the copy is reading asynchronously from host memory, to safely write to the memory a synchronization on the split backend is then needed
-static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, int input_id) {
+static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, int input_id, bool dst_copy_free) {
     const int split_backend_id = split->backend_id;
     ggml_backend_t split_backend = sched->backends[split_backend_id];
     struct ggml_tensor * input = split->inputs[input_id].tensor;
@@ -2325,7 +2331,18 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
 
     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
     // TODO: add public function to facilitate this, since applications do not have direct access to the backend interface
-    if (!split_backend->iface.cpy_tensor_async || !split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
+    bool cpy_async_ok = false;
+    if (split_backend->iface.cpy_tensor_async) {
+        struct cpy_dst_free_guard {
+            bool prev;
+            explicit cpy_dst_free_guard(bool enable) : prev(g_sched_cpy_dst_free) {
+                if (enable) { g_sched_cpy_dst_free = true; }
+            }
+            ~cpy_dst_free_guard() { g_sched_cpy_dst_free = prev; }
+        } dst_free_guard(dst_copy_free && sched->n_copies > 1 && input_backend != split_backend && !split->inputs[input_id].is_split_copy);
+        cpy_async_ok = split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy);
+    }
+    if (!cpy_async_ok) {
         ggml_backend_synchronize(input_backend);
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
@@ -2403,6 +2420,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     struct ggml_backend_sched_split * splits = sched->splits;
 
     static const bool rotate_wait = !(getenv("GGML_SCHED_ROTATE_WAIT") && atoi(getenv("GGML_SCHED_ROTATE_WAIT")) == 0);
+    bool rot_waited_cur = false;
     if (sched->rot_wait_pending) {
         sched->rot_wait_pending = false;
         if (rotate_wait) {
@@ -2413,6 +2431,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     ggml_backend_synchronize(sched->backends[b]);
                 }
             }
+            rot_waited_cur = true;
         }
     }
 
@@ -2439,7 +2458,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id].tensor;
             if (!ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
-                host_read_pending |= ggml_backend_sched_copy_input(sched, split, input_id);
+                host_read_pending |= ggml_backend_sched_copy_input(sched, split, input_id, rot_waited_cur);
             }
         }
         // the host data of async copies can be overwritten by later splits or by the user after this function returns
@@ -2452,7 +2471,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id].tensor;
             if (ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
-                ggml_backend_sched_copy_input(sched, split, input_id);
+                ggml_backend_sched_copy_input(sched, split, input_id, rot_waited_cur);
             }
         }
 

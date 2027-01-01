@@ -3398,17 +3398,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     do {
         const auto & ubatch = mctx->get_ubatch();
 
-        // swap the lane in for this ubatch (graph, compute, output copies) and back at the end of the iteration
-        struct lane_guard {
-            llama_context * ctx; uint32_t lane; bool on = false;
-            ~lane_guard() { if (on) { ctx->decode_lane_swap(lane); } }
-        } lane_g = { this, 0 };
-        if (n_groups_active > 1 && i_ubatch > 0 && i_ubatch < n_groups_active) {
-            lane_g.lane = i_ubatch - 1;
-            lane_g.on   = decode_lane_swap(lane_g.lane);
-        }
-        i_ubatch++;
-
         // count the outputs in this ubatch
         {
             int32_t n_outputs_new = 0;
@@ -3425,9 +3414,39 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             n_outputs = n_outputs_new;
         }
 
+        // swap the lane in for this ubatch (graph, compute, output copies) and back at the end of the iteration:
+        //  - pipeline-parallel single-seq decode (n_tokens <= 32): dedicated 1-copy lane keyed by seq_id
+        //    (isolates decode from main prefill sched and prevents lane shifts as concurrent slots finish)
+        //  - pipeline-parallel multi-seq decode groups fallback: positional lane offset past n_seq_max
+        struct lane_guard {
+            llama_context * ctx; uint32_t lane; bool on = false;
+            ~lane_guard() { if (on) { ctx->decode_lane_swap(lane); } }
+        } lane_g = { this, 0 };
+        if (decode_lanes_on && cparams.pipeline_parallel) {
+            if (ubatch.n_seqs == 1 && ubatch.n_tokens <= 32 && ubatch.seq_id && ubatch.seq_id[0] &&
+                ubatch.seq_id[0][0] >= 0 && (uint32_t) ubatch.seq_id[0][0] < cparams.n_seq_max) {
+                lane_g.lane = (uint32_t) ubatch.seq_id[0][0];
+                lane_g.on   = decode_lane_swap(lane_g.lane);
+            } else if (n_groups_active > 1 && i_ubatch > 0 && i_ubatch < n_groups_active) {
+                lane_g.lane = cparams.n_seq_max + i_ubatch - 1;
+                lane_g.on   = decode_lane_swap(lane_g.lane);
+            }
+        }
+        i_ubatch++;
+
+        // A zero-output prompt ubatch would shrink the last layer's tail to 0 rows, changing the scheduler's
+        // split layout vs the final output-bearing ubatch. Build with one discarded output row under pipeline
+        // parallelism and restore the real count before output extraction.
+        const int32_t n_outputs_real = n_outputs;
+        if (n_outputs == 0 && cparams.pipeline_parallel && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
+            n_outputs = 1;
+        }
+
         ggml_status status;
 
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+
+        n_outputs = n_outputs_real;
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
