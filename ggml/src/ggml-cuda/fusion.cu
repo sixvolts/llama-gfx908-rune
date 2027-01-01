@@ -2312,7 +2312,7 @@ static int ggml_cuda_try_fuse_gdn_r3_prologue(ggml_backend_cuda_context * cuda_c
         return 0;
     }
     const int64_t r = 1 + qp_p[4];
-    if (n_steps % r != 0) {
+    if (r < 2 || r > 4 || n_steps % r != 0) {
         return 0;
     }
     const int64_t n_seq_tokens = n_steps / r;

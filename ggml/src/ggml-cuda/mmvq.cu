@@ -11,6 +11,7 @@
 #include "fusion.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
+#include "mmvq-moe-mxfp4.cuh"
 
 #include <algorithm>
 #include <cstdint>
@@ -2215,6 +2216,17 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t stride_channel_y   = ids ? s11  : s12;
 
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
+
+#if defined(GGML_USE_HIP)
+    if (src0->type == GGML_TYPE_MXFP4 && ids != nullptr &&
+            mmvq_mxfp4_grouped_cdna_try_launch(
+                ctx, src0->data, src1_q8_1_d, ids_d, fusion_local, dst_d, dst->type,
+                ne00, ne01, ncols_dst, s01, stride_col_y, stride_col_dst,
+                ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
+                ne03, ne3, ids_stride, cc, stream)) {
+        return;
+    }
+#endif
 
     mul_mat_vec_q_switch_type(
         src0->data, src0->type, src1_q8_1_d, ids_d, fusion_local, dst_d, dst->type, ne00,

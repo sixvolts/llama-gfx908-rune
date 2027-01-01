@@ -827,6 +827,112 @@ static int test_mtp_hadamard_shortlist(ggml_backend_t gpu, ggml_backend_t cpu) {
     return 0;
 }
 
+static int test_mxfp4_moe_grouped(ggml_backend_t gpu, ggml_backend_t cpu) {
+    printf("  [test] mxfp4 grouped MoE MUL_MAT_ID (N=2..32, dupes, neg-id, nchannels_y=1/n_used, odd M)...\n");
+    ggml_backend_dev_t gpu_dev = ggml_backend_get_device(gpu);
+    ggml_backend_buffer_type_t gpu_buft = ggml_backend_dev_buffer_type(gpu_dev);
+    ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
+
+    struct Case {
+        int K, M, n_exp, n_used, N, nch_y;
+        bool with_neg_id;
+        bool heavy_dupes;
+    };
+    const Case cases[] = {
+        {   32,    1, 1024,  4,  6,  1, true,  true  }, // K=32 (1 block), M=1, max n_exp=1024 (n_buckets=1025), neg IDs
+        {   64,   63,    8,  4,  2,  1, true,  true  }, // small K (< 16 blocks), odd M, neg IDs
+        { 1536, 1791,   32, 10,  4,  1, false, true  }, // NemoChonk TP4 up K=1536, odd M=1791, N=4
+        { 1536,   65,  512, 10, 24,  1, true,  true  }, // NemoChonk 512 experts, N=24, heavy dupes (cnt > 4) + neg IDs
+        { 1792,   67,  256, 10, 24, 10, true,  true  }, // NemoChonk TP4 down K=1792 (nchannels_y == n_used), odd M, N=24
+        {  512,  128,  128,  8, 32,  8, false, true  }, // max N=32, nchannels_y == n_used
+    };
+
+    std::mt19937 rng(20260701);
+    for (const auto & tc : cases) {
+        std::vector<float> h_w_f32((size_t) tc.K * tc.M * tc.n_exp);
+        std::uniform_real_distribution<float> udist(-1.0f, 1.0f);
+        for (float & v : h_w_f32) v = udist(rng);
+
+        std::vector<uint8_t> h_w_q(ggml_row_size(GGML_TYPE_MXFP4, tc.K) * (size_t) tc.M * tc.n_exp);
+        ggml_quantize_chunk(GGML_TYPE_MXFP4, h_w_f32.data(), h_w_q.data(),
+            0, (int64_t) tc.M * tc.n_exp, tc.K, nullptr);
+
+        std::vector<float> h_y((size_t) tc.K * tc.nch_y * tc.N);
+        for (float & v : h_y) v = udist(rng);
+
+        std::vector<int32_t> h_ids((size_t) tc.n_used * tc.N);
+        for (int t = 0; t < tc.N; ++t) {
+            for (int s = 0; s < tc.n_used; ++s) {
+                if (tc.with_neg_id && ((t + s) % 9 == 0)) {
+                    h_ids[(size_t) t * tc.n_used + s] = -1;
+                } else if (tc.heavy_dupes && s < 3) {
+                    // Force > 4 tokens onto the same expert so multi-group splitting is exercised
+                    h_ids[(size_t) t * tc.n_used + s] = s;
+                } else {
+                    h_ids[(size_t) t * tc.n_used + s] = (int32_t)((t * 7 + s * 13 + 3) % tc.n_exp);
+                }
+            }
+        }
+
+        auto run_on = [&](ggml_backend_t backend, ggml_backend_buffer_type_t buft, std::vector<float> & out) {
+            ggml_init_params p = { 32u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(p);
+            ggml_tensor * w   = ggml_new_tensor_3d(ctx, GGML_TYPE_MXFP4, tc.K, tc.M, tc.n_exp);
+            ggml_tensor * y   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32,   tc.K, tc.nch_y, tc.N);
+            ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32,   tc.n_used, tc.N);
+            ggml_tensor * dst = ggml_mul_mat_id(ctx, w, y, ids);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+            ggml_backend_tensor_set(w,   h_w_q.data(), 0, h_w_q.size());
+            ggml_backend_tensor_set(y,   h_y.data(),   0, h_y.size() * sizeof(float));
+            ggml_backend_tensor_set(ids, h_ids.data(), 0, h_ids.size() * sizeof(int32_t));
+            // Pre-fill dst with a non-zero sentinel (12345.0f) so negative-id zeroing is strictly verified.
+            std::vector<float> sentinel((size_t) tc.M * tc.n_used * tc.N, 12345.0f);
+            ggml_backend_tensor_set(dst, sentinel.data(), 0, sentinel.size() * sizeof(float));
+
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, dst);
+            CHECK(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_synchronize(backend);
+
+            out.resize((size_t) tc.M * tc.n_used * tc.N);
+            ggml_backend_tensor_get(dst, out.data(), 0, out.size() * sizeof(float));
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return 0;
+        };
+
+        std::vector<float> ref_out, gpu_out;
+        CHECK(run_on(cpu, cpu_buft, ref_out) == 0);
+        CHECK(run_on(gpu, gpu_buft, gpu_out) == 0);
+
+        double max_abs = 0.0;
+        for (int t = 0; t < tc.N; ++t) {
+            for (int s = 0; s < tc.n_used; ++s) {
+                const int id = h_ids[(size_t) t * tc.n_used + s];
+                for (int r = 0; r < tc.M; ++r) {
+                    const size_t idx = ((size_t) t * tc.n_used + s) * tc.M + r;
+                    const float gv = gpu_out[idx];
+                    const float rv = ref_out[idx];
+                    CHECK(std::isfinite(gv));
+                    if (id < 0) {
+                        CHECK(gv == 0.0f);
+                    } else {
+                        const double d = std::fabs((double) gv - (double) rv);
+                        max_abs = std::max(max_abs, d);
+                        const double tol = 0.08 + 0.02 * std::fabs((double) rv);
+                        if (d > tol) {
+                            fprintf(stderr, "MXFP4 grouped mismatch K=%d M=%d N=%d nch_y=%d (t=%d s=%d r=%d id=%d): gpu=%g ref=%g diff=%g\n",
+                                tc.K, tc.M, tc.N, tc.nch_y, t, s, r, id, gv, rv, d);
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 int main() {
     ggml_backend_load_all();
     ggml_backend_t cpu = ggml_backend_cpu_init();
@@ -844,6 +950,7 @@ int main() {
     CHECK(test_mmq_few_and_cpu_hint(gpu, cpu) == 0);
     CHECK(test_nonsquare_gdn_and_li_nh8(gpu, cpu) == 0);
     CHECK(test_mtp_hadamard_shortlist(gpu, cpu) == 0);
+    CHECK(test_mxfp4_moe_grouped(gpu, cpu) == 0);
     printf("test-rune-kernels (NemoChonk): ALL PASS\n");
     ggml_backend_free(gpu);
     ggml_backend_free(cpu);

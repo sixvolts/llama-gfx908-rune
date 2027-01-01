@@ -310,7 +310,17 @@ struct ggml_cuda_ar_host_mapping {
 static constexpr int    GGML_CUDA_P2P_MAX_RANKS    = 8;
 static constexpr int    GGML_CUDA_P2P_SMALL_SLOTS  = 8;
 static constexpr size_t GGML_CUDA_P2P_SMALL_ELEMS  = 163840;         // 640 KB F32 (covers up to 29 tokens @ n_embd=5632, incl. c6 n_max=3)
-static constexpr int    GGML_CUDA_P2P_MED_BLOCKS   = 16;             // multi-block graph-capturable F32 P2P AR for ne > 16384
+static constexpr int    GGML_CUDA_P2P_MED_BLOCKS   = 64;             // max multi-block graph-capturable F32 P2P AR blocks (16/32/64 by ne)
+
+static inline int ggml_cuda_p2p_med_blocks(int64_t ne) {
+    if (ne >= 65536) {
+        return GGML_CUDA_P2P_MED_BLOCKS;
+    }
+    if (ne >= 16384) {
+        return 32;
+    }
+    return 16;
+}
 static constexpr int    GGML_CUDA_P2P_LARGE_SLOTS  = 2;
 static constexpr int    GGML_CUDA_P2P_LARGE_BLOCKS = 120;
 static constexpr size_t GGML_CUDA_P2P_LARGE_ELEMS  = 6 * 1024 * 1024; // 24 MB F32 -> 12 MB BF16 per chunk (1 chunk @ ub=1024)
@@ -602,7 +612,7 @@ static __global__ void ggml_cuda_p2p_ar_med_f32_kernel(
 }
 
 // Multi-block HIP/CUDA-graph-capturable F32 P2P AllReduce (ne >= 4096 && ne <= GGML_CUDA_P2P_SMALL_ELEMS).
-// Uses per-block device counters & per-block flags so concurrent decode (e.g. c6 n=18/24) spreads across 16 CUs
+// Uses per-block device counters & per-block flags so concurrent decode spreads across 16/32/64 CUs
 // with exact F32 summation order and zero host sync.
 template <int N_RANKS>
 static __global__ void ggml_cuda_p2p_ar_med_f32_graph_kernel(
@@ -655,6 +665,9 @@ static __global__ void ggml_cuda_p2p_ar_med_f32_graph_kernel(
                 }
             }
         }
+    } else if (bid == 0 && tid >= nb && tid < GGML_CUDA_P2P_MED_BLOCKS) {
+        // Keep unused block counters in lockstep when nb < GGML_CUDA_P2P_MED_BLOCKS.
+        my_counters[tid] = token;
     }
     __syncthreads();
     __threadfence_system();
@@ -941,8 +954,8 @@ struct ggml_cuda_ar_pipeline {
     uint32_t * p2p_large_flag1[GGML_CUDA_P2P_MAX_RANKS];// [LARGE_SLOTS * LARGE_BLOCKS * FLAG_STRIDE] uncached
     uint32_t * p2p_large_flag2[GGML_CUDA_P2P_MAX_RANKS];// [LARGE_SLOTS * LARGE_BLOCKS * FLAG_STRIDE] uncached
     float    * p2p_graph_in[GGML_CUDA_P2P_MAX_RANKS];   // [SMALL_SLOTS * SMALL_ELEMS] uncached (whole-graph mode)
-    uint32_t * p2p_graph_flag[GGML_CUDA_P2P_MAX_RANKS]; // [SMALL_SLOTS * FLAG_STRIDE] uncached (whole-graph mode)
-    uint32_t * p2p_dev_counter[GGML_CUDA_P2P_MAX_RANKS];// [1] per-rank monotonic device counter (whole-graph mode)
+    uint32_t * p2p_graph_flag[GGML_CUDA_P2P_MAX_RANKS]; // [SMALL_SLOTS * MED_BLOCKS * FLAG_STRIDE] uncached (whole-graph mode)
+    uint32_t * p2p_dev_counter[GGML_CUDA_P2P_MAX_RANKS];// [MED_BLOCKS] per-rank monotonic device counters (whole-graph mode)
 
     struct p2p_batch_chunk {
         int64_t            off;
@@ -1576,7 +1589,7 @@ static bool ggml_cuda_ar_allreduce_p2p(
             cudaStream_t stream = cuda_ctx->stream();
             float * data = static_cast<float *>(tensors[i]->data);
             if (ne >= 4096) {
-                const int nb = GGML_CUDA_P2P_MED_BLOCKS;
+                const int nb = ggml_cuda_p2p_med_blocks(ne);
                 const int nt = (ne >= 16384) ? 256 : 128;
                 switch (n) {
                     case 2:
@@ -1762,7 +1775,7 @@ bool ggml_cuda_ar_p2p_launch_rank(
     if (op.is_small) {
         const auto & ch = p->p2p_batch_chunks[op.chunk_start];
         if (ch.chunk_ne >= 4096) {
-            const int nb = GGML_CUDA_P2P_MED_BLOCKS;
+            const int nb = ggml_cuda_p2p_med_blocks(ch.chunk_ne);
             const int nt = (ch.chunk_ne >= 16384) ? 256 : 128;
             switch (n) {
                 case 2:
@@ -1870,7 +1883,7 @@ bool ggml_cuda_ar_p2p_launch_graph_node(
     const int my_active = (tensor->flags & GGML_TENSOR_FLAG_COMPUTE) ? 1 : 0;
     float * data = static_cast<float *>(tensor->data);
     if (ne >= 4096) {
-        const int nb = GGML_CUDA_P2P_MED_BLOCKS;
+        const int nb = ggml_cuda_p2p_med_blocks(ne);
         const int nt = (ne >= 16384) ? 256 : 128;
         switch (n) {
             case 2:

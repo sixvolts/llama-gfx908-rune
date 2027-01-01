@@ -14,7 +14,7 @@ echo "================================================================"
 
 echo "[1/5] HIP Register Spill Gate (gfx908)..."
 python3 "$ROOT/scripts/check_hip_spills.py" "$BUILD" \
-    argsort.cu dsv4-hc.cu top-k.cu allreduce.cu
+    argsort.cu dsv4-hc.cu top-k.cu allreduce.cu mmvq.cu
 python3 "$ROOT/scripts/check_hip_spills.py" --vgpr-only "$BUILD" \
     mtp-shortlist.cu gated_delta_net.cu
 
