@@ -12,6 +12,7 @@
 #include "unary.cuh"
 #include "vecdotq.cuh"
 #include "mmvq-moe-mxfp4.cuh"
+#include "mmvq-moe.cuh"
 
 #include <algorithm>
 #include <cstdint>
@@ -1581,6 +1582,14 @@ static void mul_mat_vec_q_switch_ncols_dst(
 
         return idle * 8 <= iters_wide * 2;
     };
+
+    // MUL_MAT_ID with 1..8 tokens: expert-deduplicated few-token kernel for Q4_K/Q5_K/Q6_K/Q5_1 (mmvq-moe.cu)
+    if (has_ids && type_dst == GGML_TYPE_F32 && nrows_x == nrows_dst && nsamples_x == 1 && nsamples_dst == 1 &&
+            ggml_cuda_mmvq_moe_dedup(type, vx, vy, ids, fusion, (float *) dst, ncols_x, nrows_x, nchannels_x, nchannels_y,
+                stride_row_x, stride_col_y, stride_col_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                ncols_dst, nchannels_dst, ids_stride, stream)) {
+        return;
+    }
 
     if (has_ids && ncols_dst > 1) {
         // Multi-token MUL_MAT_ID path - dedicated MoE kernel

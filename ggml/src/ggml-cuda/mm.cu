@@ -10,6 +10,8 @@
 #include "mmvf.cuh"
 #include "mmvq.cuh"
 #include "mm-small-k.cuh"
+#include "mm-thin-f16.cuh"
+#include "f16-weight-cache.cuh"
 #include "draft-head.cuh"
 
 #include <cctype>
@@ -138,17 +140,27 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     if (src0->type == compute_type) {
         src0_ptr = (const cuda_t *) src0->data;
     } else {
-        src0_alloc.alloc(ggml_nelements(src0));
-
         if (ggml_is_contiguously_allocated(src0)) {
             const auto convert_func = traits::convert(src0->type);
             GGML_ASSERT(convert_func != nullptr);
-            convert_func(src0->data, src0_alloc.get(), ggml_nelements(src0), main_stream);
+            const cuda_t * cached_ptr = nullptr;
+            if constexpr (compute_type == GGML_TYPE_F16) {
+                cached_ptr = (const cuda_t *) ggml_cuda_f16_weight_cache_lookup_or_populate(
+                    ctx.device, src0, convert_func, main_stream);
+            }
+            if (cached_ptr != nullptr) {
+                src0_ptr = cached_ptr;
+            } else {
+                src0_alloc.alloc(ggml_nelements(src0));
+                convert_func(src0->data, src0_alloc.get(), ggml_nelements(src0), main_stream);
+                src0_ptr = src0_alloc.get();
+            }
             const size_t src0_bs = ggml_blck_size(src0->type);
             s01 *= src0_bs;
             s02 *= src0_bs;
             s03 *= src0_bs;
         } else {
+            src0_alloc.alloc(ggml_nelements(src0));
             const auto convert_func = traits::convert_nc(src0->type);
             GGML_ASSERT(convert_func != nullptr);
             convert_func(src0->data, src0_alloc.get(), ne00, ne01, ne02, ne03, s01, s02, s03, main_stream);
@@ -156,8 +168,8 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
             s02 = ne01*s01;
             s03 = ne02*s02;
             is_src0_cont_2 = true;
+            src0_ptr = src0_alloc.get();
         }
-        src0_ptr = src0_alloc.get();
     }
 
     if (src1->type == compute_type) {
@@ -499,6 +511,11 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_vec_f(ctx, src1, src0, nullptr, &dst_vec);
         return false;
     }
+    // gfx908 prefill: thin F32 x F32 projections (e.g. MoE router) on pure FP32 MFMA
+    if (ggml_cuda_mm_thin_f32_supported(src0, src1, dst, cc)) {
+        ggml_cuda_mm_thin_f32(ctx, src0, src1, dst);
+        return false;
+    }
     if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
         if (dst->type != GGML_TYPE_F32) {
             // MMF writes only F32
@@ -522,6 +539,11 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
         return scale_fold;
+    }
+    // gfx908 prefill: thin Q8_0 (M <= 512) and short-K (K <= 128) projections on F16 MFMA with F32 accumulation
+    if (ggml_cuda_mm_thin_f16_supported(src0, src1, dst, cc)) {
+        ggml_cuda_mm_thin_f16(ctx, src0, src1, dst);
+        return false;
     }
     if (src0->type == GGML_TYPE_F8_E4M3 && ggml_prec_get_acc(dst) != GGML_PREC_F32) {
         const ggml_tensor * w_scale      = ggml_get_src_scale(dst, 0);

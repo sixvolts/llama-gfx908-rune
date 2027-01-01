@@ -29,6 +29,7 @@
 #include "ggml-cuda/cumsum.cuh"
 #include "ggml-cuda/diag.cuh"
 #include "ggml-cuda/draft-head.cuh"
+#include "ggml-cuda/f16-weight-cache.cuh"
 #include "ggml-cuda/fattn.cuh"
 #include "ggml-cuda/fusion.cuh"
 #include "ggml-cuda/fwht.cuh"
@@ -1237,8 +1238,289 @@ struct ggml_backend_cuda_buffer_context {
     }
 };
 
+// Persistent F16 weight side-cache for rocBLAS Q8_0 prefill GEMMs (Wave 3B).
+struct ggml_cuda_f16_weight_key {
+    const void * src_ptr;
+    int64_t      nelements;
+    ggml_type    src_type;
+
+    bool operator<(const ggml_cuda_f16_weight_key & o) const {
+        if (src_ptr != o.src_ptr) return src_ptr < o.src_ptr;
+        if (nelements != o.nelements) return nelements < o.nelements;
+        return src_type < o.src_type;
+    }
+};
+
+struct ggml_cuda_f16_weight_entry {
+    half * ptr;
+    size_t nbytes;
+    size_t src_nbytes;
+};
+
+struct ggml_cuda_f16_weight_cache_dev {
+    std::mutex mutex;
+    std::atomic<bool> has_entries{false};
+    std::atomic<int> in_flight_populate{0};
+    std::atomic<int> active_capture{0};
+    std::atomic<uint64_t> evict_epoch{0};
+    uint64_t invalidate_gen = 0;
+    size_t used_bytes = 0;
+    std::map<ggml_cuda_f16_weight_key, ggml_cuda_f16_weight_entry> entries;
+    std::vector<half *> deferred_free;
+};
+
+static bool ggml_backend_buffer_is_cuda(ggml_backend_buffer_t buffer);
+
+static ggml_cuda_f16_weight_cache_dev * ggml_cuda_f16_weight_cache() {
+    static auto * cache = new ggml_cuda_f16_weight_cache_dev[GGML_CUDA_MAX_DEVICES];
+    return cache;
+}
+
+uint64_t ggml_cuda_f16_weight_cache_evict_epoch(int device) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return 0;
+    }
+    return ggml_cuda_f16_weight_cache()[device].evict_epoch.load(std::memory_order_acquire);
+}
+
+void ggml_cuda_f16_weight_cache_evict_range(int device, const void * base, size_t size) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || base == nullptr || size == 0) {
+        return;
+    }
+    auto & dev = ggml_cuda_f16_weight_cache()[device];
+    if (dev.in_flight_populate.load(std::memory_order_acquire) == 0 &&
+        !dev.has_entries.load(std::memory_order_acquire)) {
+        return;
+    }
+    const uintptr_t lo = (uintptr_t) base;
+    const uintptr_t hi = (lo + size >= lo) ? (lo + size) : UINTPTR_MAX;
+    std::vector<half *> to_free;
+    {
+        std::lock_guard<std::mutex> lock(dev.mutex);
+        if (!dev.deferred_free.empty()) {
+            to_free.swap(dev.deferred_free);
+        }
+        bool evicted_any = false;
+        for (auto it = dev.entries.begin(); it != dev.entries.end(); ) {
+            const uintptr_t p = (uintptr_t) it->first.src_ptr;
+            const uintptr_t p_hi = (p + it->second.src_nbytes >= p) ? (p + it->second.src_nbytes) : UINTPTR_MAX;
+            if (p < hi && p_hi > lo) {
+                to_free.push_back(it->second.ptr);
+                dev.used_bytes -= it->second.nbytes;
+                it = dev.entries.erase(it);
+                evicted_any = true;
+            } else {
+                ++it;
+            }
+        }
+        if (evicted_any || dev.in_flight_populate.load(std::memory_order_relaxed) > 0) {
+            dev.invalidate_gen++;
+        }
+        if (evicted_any) {
+            dev.evict_epoch.fetch_add(1, std::memory_order_release);
+        }
+        // If graph capture is currently active on this device, defer freeing until capture completes
+        // so chunk launches during capture cannot dereference a freed cached F16 pointer.
+        if (!to_free.empty() && dev.active_capture.load(std::memory_order_acquire) > 0) {
+            dev.deferred_free.insert(dev.deferred_free.end(), to_free.begin(), to_free.end());
+            to_free.clear();
+        }
+        if (dev.entries.empty() && dev.deferred_free.empty()) {
+            dev.has_entries.store(false, std::memory_order_release);
+        } else {
+            dev.has_entries.store(true, std::memory_order_release);
+        }
+    }
+    if (!to_free.empty()) {
+        int prev_dev = -1;
+        (void) cudaGetDevice(&prev_dev);
+        ggml_cuda_set_device(device);
+        const cudaError_t sync_err = cudaDeviceSynchronize();
+        if (sync_err == cudaSuccess) {
+            for (half * p : to_free) {
+                (void) cudaFree(p);
+            }
+        } else {
+            GGML_LOG_WARN("%s: cudaDeviceSynchronize failed on dev%d (%d); deferring free of %zu cached F16 buffer(s)\n",
+                __func__, device, (int) sync_err, to_free.size());
+            (void) cudaGetLastError();
+            std::lock_guard<std::mutex> lock(dev.mutex);
+            dev.deferred_free.insert(dev.deferred_free.end(), to_free.begin(), to_free.end());
+            dev.has_entries.store(true, std::memory_order_release);
+        }
+        if (prev_dev >= 0 && prev_dev != device) {
+            ggml_cuda_set_device(prev_dev);
+        }
+    }
+}
+
+static void ggml_cuda_f16_weight_cache_drain_deferred(int device) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return;
+    }
+    auto & dev = ggml_cuda_f16_weight_cache()[device];
+    if (!dev.has_entries.load(std::memory_order_acquire) || dev.active_capture.load(std::memory_order_acquire) > 0) {
+        return;
+    }
+    std::vector<half *> to_free;
+    {
+        std::lock_guard<std::mutex> lock(dev.mutex);
+        if (dev.deferred_free.empty() || dev.active_capture.load(std::memory_order_acquire) > 0) {
+            return;
+        }
+        to_free.swap(dev.deferred_free);
+        if (dev.entries.empty()) {
+            dev.has_entries.store(false, std::memory_order_release);
+        }
+    }
+    int prev_dev = -1;
+    (void) cudaGetDevice(&prev_dev);
+    ggml_cuda_set_device(device);
+    const cudaError_t sync_err = cudaDeviceSynchronize();
+    if (sync_err == cudaSuccess) {
+        for (half * p : to_free) {
+            (void) cudaFree(p);
+        }
+    } else {
+        (void) cudaGetLastError();
+        std::lock_guard<std::mutex> lock(dev.mutex);
+        dev.deferred_free.insert(dev.deferred_free.end(), to_free.begin(), to_free.end());
+        dev.has_entries.store(true, std::memory_order_release);
+    }
+    if (prev_dev >= 0 && prev_dev != device) {
+        ggml_cuda_set_device(prev_dev);
+    }
+}
+
+const half * ggml_cuda_f16_weight_cache_lookup_or_populate(
+        int device,
+        const ggml_tensor * src0,
+        to_fp16_cuda_t convert_func,
+        cudaStream_t main_stream) {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_F16_WEIGHT_CACHE");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    if (!enabled || device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return nullptr;
+    }
+    if (src0->type != GGML_TYPE_Q8_0 || src0->data == nullptr) {
+        return nullptr;
+    }
+    ggml_backend_buffer_t buf = src0->view_src ? src0->view_src->buffer : src0->buffer;
+    if (buf == nullptr || !ggml_backend_buffer_is_cuda(buf) ||
+            ggml_backend_buffer_get_usage(buf) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+            ((const ggml_backend_cuda_buffer_context *) buf->context)->device != device) {
+        return nullptr;
+    }
+
+    const int64_t ne = ggml_nelements(src0);
+    if (ne <= 0) {
+        return nullptr;
+    }
+
+    static const size_t max_tensor_bytes = [] {
+        const char * e = getenv("GGML_CUDA_F16_WEIGHT_CACHE_MAX_TENSOR_MB");
+        const size_t mb = e ? (size_t) std::max(0, atoi(e)) : 128u;
+        return mb * 1024u * 1024u;
+    }();
+    static const size_t max_dev_bytes = [] {
+        const char * e = getenv("GGML_CUDA_F16_WEIGHT_CACHE_MB");
+        const size_t mb = e ? (size_t) std::max(0, atoi(e)) : 1024u;
+        return mb * 1024u * 1024u;
+    }();
+    static const size_t reserve_bytes = [] {
+        const char * e = getenv("GGML_CUDA_F16_WEIGHT_CACHE_RESERVE_MB");
+        const size_t mb = e ? (size_t) std::max(0, atoi(e)) : 1536u;
+        return mb * 1024u * 1024u;
+    }();
+
+    if ((uint64_t) ne > max_tensor_bytes / sizeof(half) || (uint64_t) ne > max_dev_bytes / sizeof(half)) {
+        return nullptr;
+    }
+    const size_t f16_bytes = (size_t) ne * sizeof(half);
+
+    const ggml_cuda_f16_weight_key key{ src0->data, ne, src0->type };
+    auto & dev = ggml_cuda_f16_weight_cache()[device];
+
+    uint64_t gen0 = 0;
+    {
+        std::lock_guard<std::mutex> lock(dev.mutex);
+        auto it = dev.entries.find(key);
+        if (it != dev.entries.end()) {
+            return it->second.ptr;
+        }
+        if (dev.used_bytes + f16_bytes > max_dev_bytes) {
+            return nullptr;
+        }
+        gen0 = dev.invalidate_gen;
+        dev.in_flight_populate.fetch_add(1, std::memory_order_acq_rel);
+    }
+    struct populate_guard {
+        std::atomic<int> & cnt;
+        ~populate_guard() { cnt.fetch_sub(1, std::memory_order_acq_rel); }
+    } guard{ dev.in_flight_populate };
+
+    // Never allocate during HIP/CUDA stream capture (the warmup call runs eagerly and populates the cache).
+#ifdef GGML_USE_HIP
+    hipStreamCaptureStatus cap_status = hipStreamCaptureStatusNone;
+    if (hipStreamIsCapturing(main_stream, &cap_status) != hipSuccess || cap_status != hipStreamCaptureStatusNone) {
+        return nullptr;
+    }
+#else
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(main_stream, &cap_status) != cudaSuccess || cap_status != cudaStreamCaptureStatusNone) {
+        return nullptr;
+    }
+#endif
+
+    size_t mem_free = 0, mem_total = 0;
+    if (cudaMemGetInfo(&mem_free, &mem_total) != cudaSuccess || mem_free < f16_bytes + reserve_bytes) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+
+    void * raw_ptr = nullptr;
+    if (cudaMalloc(&raw_ptr, f16_bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    half * f16_ptr = (half *) raw_ptr;
+
+    convert_func(src0->data, f16_ptr, ne, main_stream);
+    CUDA_CHECK(cudaStreamSynchronize(main_stream));
+
+    half * free_after_unlock = nullptr;
+    const half * ret_ptr = f16_ptr;
+    {
+        std::lock_guard<std::mutex> lock(dev.mutex);
+        if (dev.invalidate_gen != gen0) {
+            free_after_unlock = f16_ptr;
+            ret_ptr = nullptr;
+        } else {
+            auto it = dev.entries.find(key);
+            if (it != dev.entries.end()) {
+                free_after_unlock = f16_ptr;
+                ret_ptr = it->second.ptr;
+            } else if (dev.used_bytes + f16_bytes > max_dev_bytes) {
+                free_after_unlock = f16_ptr;
+                ret_ptr = nullptr;
+            } else {
+                dev.entries.emplace(key, ggml_cuda_f16_weight_entry{ f16_ptr, f16_bytes, ggml_nbytes(src0) });
+                dev.used_bytes += f16_bytes;
+                dev.has_entries.store(true, std::memory_order_release);
+            }
+        }
+    }
+    if (free_after_unlock != nullptr) {
+        (void) cudaFree(free_after_unlock);
+    }
+    return ret_ptr;
+}
+
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    ggml_cuda_f16_weight_cache_evict_range(ctx->device, ctx->dev_ptr, buffer->size);
     delete ctx;
 }
 
@@ -1275,6 +1557,7 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
 
 static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    ggml_cuda_f16_weight_cache_evict_range(ctx->device, (const char *) tensor->data + offset, size);
 
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemsetAsync((char *) tensor->data + offset, value, size, cudaStreamPerThread));
@@ -1283,6 +1566,7 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
 
 static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    ggml_cuda_f16_weight_cache_evict_range(ctx->device, (const char *) tensor->data + offset, size);
 
     ggml_cuda_set_device(ctx->device);
 #ifdef GGML_USE_HIP
@@ -1313,6 +1597,9 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
 static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    if (n_copies > 0 && size > 0) {
+        ggml_cuda_f16_weight_cache_evict_range(ctx->device, (const char *) tensor->data + offset, (n_copies - 1) * stride_tensor + size);
+    }
 
     ggml_cuda_set_device(ctx->device);
 #ifdef GGML_USE_HIP
@@ -1340,6 +1627,11 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
 
 static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, struct ggml_tensor * const * tensors, const void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    for (size_t i = 0; i < n_tensors; i++) {
+        if (sizes[i] > 0) {
+            ggml_cuda_f16_weight_cache_evict_range(ctx->device, (const char *) tensors[i]->data + offsets[i], sizes[i]);
+        }
+    }
 
     ggml_cuda_set_device(ctx->device);
 
@@ -1392,6 +1684,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
     if (ggml_backend_buffer_is_cuda(src->buffer)) {
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
+        ggml_cuda_f16_weight_cache_evict_range(dst_ctx->device, dst->data, ggml_nbytes(src));
         // compare the backing physical devices: distinct virtual devices may share one physical GPU,
         // in which case a same-device copy (not a peer copy) is required
         const int src_physical = ggml_cuda_get_physical_device(src_ctx->device);
@@ -1451,6 +1744,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
         ggml_backend_buffer_t dst_buf = dsts[i]->view_src ? dsts[i]->view_src->buffer : dsts[i]->buffer;
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src_buf->context;
         ggml_backend_cuda_buffer_context * dst_ctx_i = (ggml_backend_cuda_buffer_context *)dst_buf->context;
+        ggml_cuda_f16_weight_cache_evict_range(dst_ctx_i->device, dsts[i]->data, ggml_nbytes(srcs[i]));
         const int src_physical = ggml_cuda_get_physical_device(src_ctx->device);
         const int dst_physical = ggml_cuda_get_physical_device(dst_ctx_i->device);
         if (src_physical == dst_physical) {
@@ -1470,6 +1764,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
 
 static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    ggml_cuda_f16_weight_cache_evict_range(ctx->device, ctx->dev_ptr, buffer->size);
 
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemsetAsync(ctx->dev_ptr, value, buffer->size, cudaStreamPerThread));
@@ -2576,6 +2871,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+    ggml_cuda_f16_weight_cache_evict_range(cuda_ctx->device, (const char *) tensor->data + offset, size);
 
     if (!ggml_cuda_h2d_kernel_copy(cuda_ctx->device, cuda_ctx->stream(), (char *) tensor->data + offset, data, size)) {
         CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
@@ -2599,6 +2895,9 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+    if (n_copies > 0 && size > 0) {
+        ggml_cuda_f16_weight_cache_evict_range(cuda_ctx->device, (const char *) tensor->data + offset, (n_copies - 1) * stride_tensor + size);
+    }
 
     CUDA_CHECK(cudaMemcpy2DAsync(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cuda_ctx->stream()));
@@ -2957,6 +3256,7 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
         }
         ggml_backend_synchronize(backend_src);
         ggml_backend_cuda_context * ctx_dst = (ggml_backend_cuda_context *) backend_dst->context;
+        ggml_cuda_f16_weight_cache_evict_range(ctx_dst->device, dst->data, ggml_nbytes(dst));
         return ggml_cuda_host_to_dev_staged(ctx_dst, dst->data, src->data, ggml_nbytes(dst));
     }
     if (ggml_backend_is_meta(backend_src)) {
@@ -2996,6 +3296,8 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
 #endif // NDEBUG
         return false;
     }
+
+    ggml_cuda_f16_weight_cache_evict_range(cuda_ctx_dst->device, dst->data, ggml_nbytes(dst));
 
     if (backend_src != backend_dst) {
         // compare the backing physical devices: distinct virtual devices may share one physical GPU,
@@ -3168,7 +3470,13 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
     const void * graph_key = ggml_cuda_graph_get_key(cgraph);
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
-    if (cgraph->uid != 0 &&
+    const uint64_t f16_evict_epoch = ggml_cuda_f16_weight_cache_evict_epoch(cuda_ctx->device);
+    if (f16_evict_epoch != graph->f16_cache_evict_epoch) {
+        graph->f16_cache_evict_epoch = f16_evict_epoch;
+        res = true;
+    }
+
+    if (!res && cgraph->uid != 0 &&
         cgraph->uid == graph->uid) {
         if (ggml_cuda_graph_debug_enabled()) {
             GGML_LOG_DEBUG("CUDA Graph id %zu reused\n", cgraph->uid);
@@ -3338,6 +3646,21 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     const int         chunk_size = ggml_cuda_graph_chunk_size();
     int               chunk_end  = chunk_size;
     size_t            n_chunks   = 0;
+    const uint64_t    f16_evict_before = use_cuda_graph ? ggml_cuda_f16_weight_cache_evict_epoch(cuda_ctx->device) : 0;
+    struct f16_capture_guard {
+        int device = -1;
+        bool active = false;
+        f16_capture_guard(int dev, bool on) : device(dev), active(on && dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
+            if (active) {
+                ggml_cuda_f16_weight_cache()[device].active_capture.fetch_add(1, std::memory_order_acq_rel);
+            }
+        }
+        ~f16_capture_guard() {
+            if (active && ggml_cuda_f16_weight_cache()[device].active_capture.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                ggml_cuda_f16_weight_cache_drain_deferred(device);
+            }
+        }
+    } f16_cap_guard(cuda_ctx->device, use_cuda_graph && cuda_graph_update_required);
 #endif // USE_CUDA_GRAPH
 
     const auto try_launch_concurrent_event = [&](const ggml_tensor * node) {
@@ -3553,6 +3876,20 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
                 graph->instances.resize(n_chunks);
             }
+            const uint64_t f16_evict_after = ggml_cuda_f16_weight_cache_evict_epoch(cuda_ctx->device);
+            if (f16_evict_after != f16_evict_before) {
+                GGML_LOG_WARN("cuda graph dev%d: F16 weight-cache evicted during capture, invalidating cached graph\n", cuda_ctx->device);
+#ifdef GGML_USE_HIP
+                std::lock_guard<std::mutex> hip_graph_lock(ggml_hip_graph_compile_mtx);
+#endif
+                for (cudaGraphExec_t instance : graph->instances) {
+                    CUDA_CHECK(cudaGraphExecDestroy(instance));
+                }
+                graph->instances.clear();
+                graph->warmup_complete = false;
+                graph->warmup_runs = 0;
+            }
+            graph->f16_cache_evict_epoch = f16_evict_after;
             graph_evaluated_or_captured = true; // CUDA graph has been captured
 
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
@@ -3714,7 +4051,8 @@ static bool ggml_backend_cuda_comm_p2p_whole_graph_prepare(
         uint64_t sum = 0;
         for (int dev : ctx->dev_ids) {
             if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
-                sum += g_cuda_pool_inval_epoch[dev].load(std::memory_order_relaxed);
+                sum += g_cuda_pool_inval_epoch[dev].load(std::memory_order_relaxed)
+                     + ggml_cuda_f16_weight_cache_evict_epoch(dev);
             }
         }
         return sum;
@@ -3987,7 +4325,8 @@ static bool ggml_backend_cuda_comm_p2p_whole_graph_try_uid(void * comm_ctx_v, ui
         uint64_t sum = 0;
         for (int dev : ctx->dev_ids) {
             if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES) {
-                sum += g_cuda_pool_inval_epoch[dev].load(std::memory_order_relaxed);
+                sum += g_cuda_pool_inval_epoch[dev].load(std::memory_order_relaxed)
+                     + ggml_cuda_f16_weight_cache_evict_epoch(dev);
             }
         }
         return sum;

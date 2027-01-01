@@ -1020,6 +1020,229 @@ static int test_sparse_attn(ggml_backend_t gpu, ggml_backend_t cpu) {
     return 0;
 }
 
+static int test_glm53_moe_and_thin_mm(ggml_backend_t gpu, ggml_backend_t cpu) {
+    printf("  [test] GLM-5.3 mmvq-moe (Q4_K/Q6_K dedup + SwiGLU) & mm-thin-f16/f32 router...\n");
+    ggml_backend_dev_t gpu_dev = ggml_backend_get_device(gpu);
+    ggml_backend_buffer_type_t gpu_buft = ggml_backend_dev_buffer_type(gpu_dev);
+    ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
+
+    std::mt19937 rng(20260716);
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+
+    // Part A: mmvq-moe Q4_K (K=4096 SwiGLU up+gate and K=2048 down) & Q6_K (K=2048 down), N=1 and N=6 with expert dupes
+    struct MoeCase {
+        ggml_type wt;
+        int K, M, n_exp, n_used, N, nch_y;
+        bool fused_swiglu;
+        bool with_neg_id;
+    };
+    const MoeCase moe_cases[] = {
+        { GGML_TYPE_Q4_K, 4096, 128, 32, 8, 1, 1, true,  false }, // GLM-5.3 gate+up SwiGLU N=1
+        { GGML_TYPE_Q4_K, 4096, 128, 32, 8, 6, 1, true,  true  }, // GLM-5.3 gate+up SwiGLU N=6 (dedup + neg IDs)
+        { GGML_TYPE_Q4_K, 2048, 128, 32, 8, 6, 8, false, true  }, // GLM-5.3 down Q4_K K=2048 N=6 + neg IDs
+        { GGML_TYPE_Q5_K, 2048, 128, 32, 8, 6, 8, false, false }, // GLM-5.3 down Q5_K K=2048 N=6
+        { GGML_TYPE_Q6_K, 4096, 128, 32, 8, 4, 1, true,  false }, // GLM-5.3 gate+up Q6_K SwiGLU N=4
+        { GGML_TYPE_Q6_K, 2048, 128, 32, 8, 6, 8, false, true  }, // GLM-5.3 down Q6_K K=2048 N=6 + neg IDs
+    };
+
+    for (const auto & tc : moe_cases) {
+        std::vector<float> w_up_f32, w_gate_f32;
+        auto w_up_q = quantize_random(tc.wt, tc.K, (int64_t) tc.M * tc.n_exp, 300 + (uint32_t) tc.K + tc.N + (uint32_t) tc.wt, w_up_f32);
+        std::vector<uint8_t> w_gate_q;
+        if (tc.fused_swiglu) {
+            w_gate_q = quantize_random(tc.wt, tc.K, (int64_t) tc.M * tc.n_exp, 500 + (uint32_t) tc.K + tc.N + (uint32_t) tc.wt, w_gate_f32);
+        }
+        std::normal_distribution<float> y_nd(0.0f, 2.0f / std::sqrt((float) tc.K));
+        std::vector<float> h_y((size_t) tc.K * tc.nch_y * tc.N);
+        for (float & v : h_y) v = y_nd(rng);
+
+        // Distinct experts per token (top-k invariant), with overlap across tokens to exercise dedup, plus optional -1
+        std::vector<int32_t> h_ids((size_t) tc.n_used * tc.N);
+        for (int t = 0; t < tc.N; ++t) {
+            for (int s = 0; s < tc.n_used; ++s) {
+                if (tc.with_neg_id && (t == tc.N - 1 && s == tc.n_used - 1)) {
+                    h_ids[(size_t) t * tc.n_used + s] = -1;
+                } else {
+                    h_ids[(size_t) t * tc.n_used + s] = (s < 3) ? s : ((3 + t * 2 + s) % tc.n_exp);
+                }
+            }
+        }
+
+        auto run_moe = [&](ggml_backend_t backend, ggml_backend_buffer_type_t buft, std::vector<float> & out) {
+            ggml_init_params p = { 32u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(p);
+            ggml_tensor * w_up = ggml_new_tensor_3d(ctx, tc.wt, tc.K, tc.M, tc.n_exp);
+            ggml_tensor * w_gate = tc.fused_swiglu ? ggml_new_tensor_3d(ctx, tc.wt, tc.K, tc.M, tc.n_exp) : nullptr;
+            ggml_tensor * y   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, tc.K, tc.nch_y, tc.N);
+            ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, tc.n_used, tc.N);
+            ggml_tensor * dst = ggml_mul_mat_id(ctx, w_up, y, ids);
+            if (tc.fused_swiglu) {
+                ggml_tensor * g = ggml_mul_mat_id(ctx, w_gate, y, ids);
+                dst = ggml_swiglu_split(ctx, g, dst);
+            }
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+            ggml_backend_tensor_set(w_up, w_up_q.data(), 0, w_up_q.size());
+            if (tc.fused_swiglu) {
+                ggml_backend_tensor_set(w_gate, w_gate_q.data(), 0, w_gate_q.size());
+            }
+            ggml_backend_tensor_set(y,   h_y.data(),   0, h_y.size() * sizeof(float));
+            ggml_backend_tensor_set(ids, h_ids.data(), 0, h_ids.size() * sizeof(int32_t));
+            std::vector<float> sentinel((size_t) tc.M * tc.n_used * tc.N, 12345.0f);
+            ggml_backend_tensor_set(dst, sentinel.data(), 0, sentinel.size() * sizeof(float));
+
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, dst);
+            CHECK(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_synchronize(backend);
+
+            out.resize((size_t) tc.M * tc.n_used * tc.N);
+            ggml_backend_tensor_get(dst, out.data(), 0, out.size() * sizeof(float));
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return 0;
+        };
+
+        std::vector<float> ref_out, gpu_out;
+        CHECK(run_moe(cpu, cpu_buft, ref_out) == 0);
+        CHECK(run_moe(gpu, gpu_buft, gpu_out) == 0);
+        for (size_t i = 0; i < ref_out.size(); ++i) {
+            CHECK(std::isfinite(gpu_out[i]));
+            const float diff = fabsf(gpu_out[i] - ref_out[i]);
+            const float tol  = 0.15f + 0.03f * fabsf(ref_out[i]);
+            if (diff > tol) {
+                fprintf(stderr, "mmvq-moe mismatch wt=%d K=%d N=%d swiglu=%d idx=%zu: gpu=%g ref=%g diff=%g\n",
+                    (int) tc.wt, tc.K, tc.N, (int) tc.fused_swiglu, i, gpu_out[i], ref_out[i], diff);
+                return 1;
+            }
+        }
+    }
+
+    // Part B: mm-thin-f16 (Q8_0 thin M=24, M=512, short-K K=128) & mm-thin-f32 (F32 router M=288 K=4096)
+    struct ThinCase {
+        ggml_type wt;
+        int K, M, N, B;
+    };
+    const ThinCase thin_cases[] = {
+        { GGML_TYPE_Q8_0, 4096,  24, 160, 1 }, // hc_*_fn thin M
+        { GGML_TYPE_Q8_0, 1024, 512, 160, 1 }, // kv_a thin M=512
+        { GGML_TYPE_Q8_0,  128, 768, 160, 1 }, // short-K K=128
+        { GGML_TYPE_Q8_0,  128, 512, 160, 4 }, // batched DSA k_b/v_b
+        { GGML_TYPE_F32,  4096, 288, 128, 1 }, // GLM-5.3 MoE F32 router MFMA
+    };
+
+    for (const auto & tc : thin_cases) {
+        std::vector<float> w_f32;
+        std::vector<uint8_t> w_q;
+        if (tc.wt == GGML_TYPE_Q8_0) {
+            w_q = quantize_random(GGML_TYPE_Q8_0, tc.K, (int64_t) tc.M * tc.B, 700 + (uint32_t) tc.M + tc.K, w_f32);
+        } else {
+            w_f32.resize((size_t) tc.K * tc.M * tc.B);
+            for (float & v : w_f32) v = nd(rng);
+        }
+        std::normal_distribution<float> x_nd(0.0f, 2.0f / std::sqrt((float) tc.K));
+        std::vector<float> h_x((size_t) tc.K * tc.N * tc.B);
+        for (float & v : h_x) v = x_nd(rng);
+
+        auto run_thin = [&](ggml_backend_t backend, ggml_backend_buffer_type_t buft, std::vector<float> & out) {
+            ggml_init_params p = { 32u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(p);
+            ggml_tensor * w = ggml_new_tensor_3d(ctx, tc.wt, tc.K, tc.M, tc.B);
+            ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, tc.K, tc.N, tc.B);
+            ggml_tensor * dst = ggml_mul_mat(ctx, w, x);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+            if (tc.wt == GGML_TYPE_Q8_0) {
+                ggml_backend_tensor_set(w, w_q.data(), 0, w_q.size());
+            } else {
+                ggml_backend_tensor_set(w, w_f32.data(), 0, w_f32.size() * sizeof(float));
+            }
+            ggml_backend_tensor_set(x, h_x.data(), 0, h_x.size() * sizeof(float));
+
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, dst);
+            CHECK(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_synchronize(backend);
+
+            out.resize((size_t) tc.M * tc.N * tc.B);
+            ggml_backend_tensor_get(dst, out.data(), 0, out.size() * sizeof(float));
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return 0;
+        };
+
+        std::vector<float> ref_out, gpu_out;
+        CHECK(run_thin(cpu, cpu_buft, ref_out) == 0);
+        CHECK(run_thin(gpu, gpu_buft, gpu_out) == 0);
+        for (size_t i = 0; i < ref_out.size(); ++i) {
+            CHECK(std::isfinite(gpu_out[i]));
+            const float diff = fabsf(gpu_out[i] - ref_out[i]);
+            const float tol  = (tc.wt == GGML_TYPE_F32) ? (2e-3f + 2e-3f * fabsf(ref_out[i]))
+                                                        : (0.05f + 0.01f * fabsf(ref_out[i]));
+            if (diff > tol) {
+                fprintf(stderr, "mm-thin mismatch wt=%d K=%d M=%d N=%d B=%d idx=%zu: gpu=%g ref=%g diff=%g\n",
+                    (int) tc.wt, tc.K, tc.M, tc.N, tc.B, i, gpu_out[i], ref_out[i], diff);
+                return 1;
+            }
+        }
+    }
+
+    // Part C: GGML_CUDA_F16_WEIGHT_CACHE hit + overwrite eviction (USAGE_WEIGHTS Q8_0 rocBLAS path, M=1024 K=512 N=160)
+    {
+        const int K = 512, M = 1024, N = 160;
+        std::vector<float> w1_f32, w2_f32;
+        auto w1_q = quantize_random(GGML_TYPE_Q8_0, K, M, 901, w1_f32);
+        auto w2_q = quantize_random(GGML_TYPE_Q8_0, K, M, 902, w2_f32);
+        std::normal_distribution<float> x_nd(0.0f, 2.0f / std::sqrt((float) K));
+        std::vector<float> h_x((size_t) K * N);
+        for (float & v : h_x) v = x_nd(rng);
+
+        ggml_init_params p = { 32u * 1024u * 1024u, nullptr, true };
+        ggml_context * wctx = ggml_init(p);
+        ggml_tensor * w = ggml_new_tensor_2d(wctx, GGML_TYPE_Q8_0, K, M);
+        ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors_from_buft(wctx, gpu_buft);
+        ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        ggml_context * cctx = ggml_init(p);
+        ggml_tensor * x = ggml_new_tensor_2d(cctx, GGML_TYPE_F32, K, N);
+        ggml_tensor * dst = ggml_mul_mat(cctx, w, x);
+        ggml_backend_buffer_t cbuf = ggml_backend_alloc_ctx_tensors_from_buft(cctx, gpu_buft);
+        ggml_backend_tensor_set(x, h_x.data(), 0, h_x.size() * sizeof(float));
+
+        ggml_cgraph * gf = ggml_new_graph(cctx);
+        ggml_build_forward_expand(gf, dst);
+
+        // Run 1 (populate cache) & Run 2 (cache hit) on w1
+        ggml_backend_tensor_set(w, w1_q.data(), 0, w1_q.size());
+        CHECK(ggml_backend_graph_compute(gpu, gf) == GGML_STATUS_SUCCESS);
+        ggml_backend_synchronize(gpu);
+        std::vector<float> out1a((size_t) M * N), out1b((size_t) M * N), out2((size_t) M * N);
+        ggml_backend_tensor_get(dst, out1a.data(), 0, out1a.size() * sizeof(float));
+        CHECK(ggml_backend_graph_compute(gpu, gf) == GGML_STATUS_SUCCESS);
+        ggml_backend_synchronize(gpu);
+        ggml_backend_tensor_get(dst, out1b.data(), 0, out1b.size() * sizeof(float));
+        for (size_t i = 0; i < out1a.size(); ++i) {
+            CHECK(out1a[i] == out1b[i]);
+        }
+
+        // Overwrite w with w2 -> must evict cached F16 copy and match w2 output (NOT stale w1!)
+        ggml_backend_tensor_set(w, w2_q.data(), 0, w2_q.size());
+        CHECK(ggml_backend_graph_compute(gpu, gf) == GGML_STATUS_SUCCESS);
+        ggml_backend_synchronize(gpu);
+        ggml_backend_tensor_get(dst, out2.data(), 0, out2.size() * sizeof(float));
+
+        double max_diff_w1_w2 = 0.0;
+        for (size_t i = 0; i < out2.size(); ++i) {
+            max_diff_w1_w2 = std::max(max_diff_w1_w2, (double) fabsf(out2[i] - out1a[i]));
+        }
+        CHECK(max_diff_w1_w2 > 0.5);
+
+        ggml_backend_buffer_free(cbuf);
+        ggml_free(cctx);
+        ggml_backend_buffer_free(wbuf);
+        ggml_free(wctx);
+    }
+    return 0;
+}
+
 int main() {
     ggml_backend_load_all();
     ggml_backend_t cpu = ggml_backend_cpu_init();
@@ -1039,6 +1262,7 @@ int main() {
     CHECK(test_mtp_hadamard_shortlist(gpu, cpu) == 0);
     CHECK(test_mxfp4_moe_grouped(gpu, cpu) == 0);
     CHECK(test_sparse_attn(gpu, cpu) == 0);
+    CHECK(test_glm53_moe_and_thin_mm(gpu, cpu) == 0);
     printf("test-rune-kernels (unified): ALL PASS\n");
     ggml_backend_free(gpu);
     ggml_backend_free(cpu);
