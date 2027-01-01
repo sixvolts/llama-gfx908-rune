@@ -570,11 +570,11 @@ private:
     bool ev_h_nextn_read_recorded    = false;
 
     // MTP/DFlash/DSpark 1-bit sign shortlist table on model.dev_output(): I32 [V_pad, K/32 + 1]
-    // plus optional PopSieve Hadamard metadata: I32 [K, 1] (pow2 K) or [K, 3] (2-round FWHT)
+    // plus stateless PopSieve Hadamard rotation flag (0 bytes VRAM metadata)
     ggml_context_ptr        ctx_mtp_sign;
     ggml_backend_buffer_ptr buf_mtp_sign;
     ggml_tensor *           mtp_sign_table    = nullptr;
-    ggml_tensor *           mtp_hadamard_meta = nullptr;
+    bool                    mtp_sign_hadamard = false;
 
     // DSpark 2-bit {-3,-1,+1,+3} markov_w2 shortlist table on same device: I32 [V_pad, 2*(R/32) + 3]
     ggml_context_ptr        ctx_dspark_markov;
