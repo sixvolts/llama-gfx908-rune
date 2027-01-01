@@ -438,6 +438,8 @@ extern "C" {
 
         GGML_OP_SIGMOID_BACK,
 
+        GGML_OP_SPARSE_ATTN,
+
         GGML_OP_COUNT,
     };
 
@@ -2550,6 +2552,21 @@ extern "C" {
             struct ggml_tensor  * k,
             struct ggml_tensor  * weights,
             struct ggml_tensor  * mask);
+
+    // Sparse attention over per-query selected KV cell indices (DSA over absorbed MLA):
+    //   q:    [D,     n_head, n_q,  n_stream] F32 contiguous
+    //   k:    [D,     1,      n_kv, n_stream] F16/F32 (V is the D_v prefix of K)
+    //   idx:  [n_sel, n_q,    n_stream]       I32 contiguous (cell indices into k->ne[2])
+    //   mask: [n_sel, n_q,    n_stream]       F32 contiguous (0 for live, -inf for masked)
+    //   res:  [D_v,   n_head, n_q,  n_stream] F32
+    GGML_API struct ggml_tensor * ggml_sparse_attn(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * idx,
+            struct ggml_tensor  * mask,
+            int64_t               D_v,
+            float                 scale);
 
     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
     // In short these operations are replacements for the original residual connection (x = transformer(x) + x)

@@ -755,6 +755,10 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
 };
 
 static projector_type projector_type_from_string(const std::string & str) {
+    if (str == "glm5next") {
+        // Read-only compatibility alias for legacy rune-bridged Swift-1.5-GLM-5.3 mmproj GGUFs
+        return PROJECTOR_TYPE_GLM5V;
+    }
     for (const auto & pair : PROJECTOR_TYPE_NAMES) {
         if (pair.second == str) {
             return pair.first;

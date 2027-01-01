@@ -227,6 +227,13 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_conv1d(
 }
 
 
+// LLAMA_DSA_SPARSE (default on when !flash_attn; =0 disables): run GGML_OP_SPARSE_ATTN directly over
+// the indexer's selected cells instead of scattering a dense [n_kv, n_tokens] mask.
+static bool glm5_next_sparse_attn_enabled() {
+    const char * e = getenv("LLAMA_DSA_SPARSE");
+    return e == nullptr || atoi(e) != 0;
+}
+
 // K-pool indexer inputs
 class llama_model_glm5_next::llm_graph_input_kpool : public llm_graph_input_i {
 public:
@@ -312,8 +319,8 @@ llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::bui
         const int64_t n_sel      = kpool*n_top_pool + (hparams.indexer_kpool_select_tail ? kpool - 1 : 0);
         inp->n_sel = (uint32_t) n_sel;
 
-        // the scatter maps the dead slots of this mask to dump rows, the fused mask op reads liveness from the scores instead
-        if (!cparams.fused_top_k_mask) {
+        // the scatter maps the dead slots of this mask to dump rows; fused sparse_attn also reads sel_mask directly
+        if (!cparams.fused_top_k_mask || (!cparams.flash_attn && glm5_next_sparse_attn_enabled())) {
             inp->sel_mask = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, n_sel, 1, 1, n_tokens);
             ggml_set_input(inp->sel_mask);
             // set_input_kpool always fills the mask, so it stays allocated in every graph
@@ -872,7 +879,8 @@ ggml_tensor * llama_model_glm5_next::graph::build_kda_layer(
 
 ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
         ggml_tensor * cur, ggml_tensor * qr, const llama_layer & layer,
-        const llama_memory_hybrid_idx_context * mctx_hyb, llm_graph_input_kpool * inp_kpool, int il) {
+        const llama_memory_hybrid_idx_context * mctx_hyb, llm_graph_input_kpool * inp_kpool,
+        bool sparse_idx_only, int il) {
 
     const auto * mctx_lid = mctx_hyb->get_idx();
 
@@ -945,7 +953,7 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
 
         // keep the cells of the live picked pools and the tail, -inf elsewhere
         // all retained cells are in the token's sequence, so the kq_mask is not needed
-        if (cparams.fused_top_k_mask) {
+        if (!sparse_idx_only && cparams.fused_top_k_mask) {
             ggml_tensor * tail = hparams.indexer_kpool_select_tail ? inp_kpool->tail_idxs : nullptr;
             GGML_ASSERT(kpool*n_top_pool + (tail ? tail->ne[0] : 0) == (int64_t) inp_kpool->n_sel);
 
@@ -978,6 +986,11 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
     }
     const int64_t n_sel = sel_idx->ne[0];
     GGML_ASSERT(n_sel == (int64_t) inp_kpool->n_sel);
+
+    if (sparse_idx_only) {
+        cb(sel_idx, "indexer_sel_idx", il);
+        return sel_idx;
+    }
 
     ggml_build_forward_expand(gf, sel_idx);
 
@@ -1045,28 +1058,95 @@ llama_model_glm5_next::graph::build_dsa_layer(
     cb(q_absorbed, "q_absorbed", il);
 
     ggml_tensor * k = mctx_mla->get_k(ctx0, il);
-    ggml_tensor * v = ggml_view_4d(ctx0, k, kv_lora_rank, k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
+
+    auto k_dev_supports_sparse_attn = [&]() -> bool {
+        ggml_backend_buffer_t kbuf = k->buffer ? k->buffer : (k->view_src ? k->view_src->buffer : nullptr);
+        if (kbuf == nullptr) {
+            return false;
+        }
+        ggml_backend_dev_t kdev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(kbuf));
+        if (kdev == nullptr) {
+            return false;
+        }
+        const int64_t n_stream = std::max<int64_t>(1, k->ne[3]);
+        const int64_t n_tps    = std::max<int64_t>(1, n_tokens / n_stream);
+        const int64_t n_sel    = std::max<int64_t>(1, (int64_t) inp_kpool->n_sel);
+        auto make_contig = [](ggml_type type, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3) {
+            ggml_tensor t{};
+            t.type  = type;
+            t.ne[0] = ne0; t.ne[1] = ne1; t.ne[2] = ne2; t.ne[3] = ne3;
+            t.nb[0] = ggml_type_size(type);
+            t.nb[1] = t.nb[0] * (size_t) ne0;
+            t.nb[2] = t.nb[1] * (size_t) ne1;
+            t.nb[3] = t.nb[2] * (size_t) ne2;
+            return t;
+        };
+        ggml_tensor pq    = make_contig(GGML_TYPE_F32, kv_lora_rank, n_head, n_tps, n_stream);
+        ggml_tensor pk    = *k;
+        ggml_tensor pidx  = make_contig(GGML_TYPE_I32, n_sel, n_tps, n_stream, 1);
+        ggml_tensor pmask = make_contig(GGML_TYPE_F32, n_sel, n_tps, n_stream, 1);
+        ggml_tensor pdst  = make_contig(GGML_TYPE_F32, kv_lora_rank, n_head, n_tps, n_stream);
+        pdst.op     = GGML_OP_SPARSE_ATTN;
+        pdst.src[0] = &pq;
+        pdst.src[1] = &pk;
+        pdst.src[2] = &pidx;
+        pdst.src[3] = &pmask;
+        return ggml_backend_dev_supports_op(kdev, &pdst);
+    };
+
+    const bool use_sparse_attn = !cparams.flash_attn && glm5_next_sparse_attn_enabled() &&
+                                 inp_kpool->sel_mask != nullptr &&
+                                 k->type == GGML_TYPE_F16 &&
+                                 kv_lora_rank == 512 &&
+                                 (n_head % 16 == 0) &&
+                                 k_dev_supports_sparse_attn();
 
     ggml_tensor * sel = prev_sel;
     if (il >= (int) hparams.n_layer() || hparams.is_indexer_full(il)) { // the NextN block always has a full indexer
-        sel = build_kpool_select(cur, qr, layer, mctx_hyb, inp_kpool, il);
+        sel = build_kpool_select(cur, qr, layer, mctx_hyb, inp_kpool, use_sparse_attn, il);
 
-        // the selection replaces the kq_mask: split it into the streams of the K view
-        const int64_t n_stream = k->ne[3];
-        GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
-        sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
+        if (!use_sparse_attn) {
+            // the selection replaces the kq_mask: split it into the streams of the K view
+            const int64_t n_stream = k->ne[3];
+            GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
+            sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
+        }
     } else {
         GGML_ASSERT(sel != nullptr && "shared indexer layer must follow a full indexer layer");
+        GGML_ASSERT((sel->type == GGML_TYPE_I32) == use_sparse_attn);
     }
 
     ggml_build_forward_expand(gf, q_absorbed);
     ggml_build_forward_expand(gf, kv_cmpr);
     ggml_build_forward_expand(gf, mctx_mla->cpy_k(ctx0, kv_cmpr, inp_attn->get_k_idxs(), il));
 
-    cb(sel, "kq_mask_dsa", il);
+    ggml_tensor * out = nullptr;
+    if (use_sparse_attn) {
+        const int64_t n_stream = k->ne[3];
+        GGML_ASSERT(n_tokens % n_stream == 0);
+        const int64_t n_tps = n_tokens / n_stream;
+        const int64_t n_sel = inp_kpool->n_sel;
 
-    ggml_tensor * out = build_attn_mha(q_absorbed, k, v, sel, nullptr, nullptr, nullptr, nullptr, layer.wv_b, inp_kpool->n_sel, kq_scale, il);
-    cb(out, "kqv_out", il);
+        ggml_tensor * q4   = ggml_cont_4d(ctx0, q_absorbed, kv_lora_rank, n_head, n_tps, n_stream);
+        ggml_tensor * idx3 = ggml_reshape_3d(ctx0, sel, n_sel, n_tps, n_stream);
+        ggml_tensor * msk3 = ggml_reshape_3d(ctx0, inp_kpool->sel_mask, n_sel, n_tps, n_stream);
+
+        out = ggml_sparse_attn(ctx0, q4, k, idx3, msk3, kv_lora_rank, kq_scale);
+        cb(out, "sparse_kqv", il);
+
+        out = ggml_permute(ctx0, out, 0, 2, 1, 3);
+        out = build_lora_mm(layer.wv_b, out);
+        cb(out, "sparse_mla", il);
+        out = ggml_permute(ctx0, out, 0, 2, 1, 3);
+        out = ggml_cont(ctx0, out);
+        out = ggml_reshape_2d(ctx0, out, out->ne[0]*out->ne[1], out->ne[2]*out->ne[3]);
+        cb(out, "kqv_out", il);
+    } else {
+        ggml_tensor * v = ggml_view_4d(ctx0, k, kv_lora_rank, k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
+        cb(sel, "kq_mask_dsa", il);
+        out = build_attn_mha(q_absorbed, k, v, sel, nullptr, nullptr, nullptr, nullptr, layer.wv_b, inp_kpool->n_sel, kq_scale, il);
+        cb(out, "kqv_out", il);
+    }
 
     out = build_lora_mm(layer.wo, out);
     cb(out, "attn_out", il);

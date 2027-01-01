@@ -1210,6 +1210,16 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             case GGML_OP_SIGMOID_BACK: {
                 split_state = handle_generic(src_ss, /*scalar_only =*/ false);
             } break;
+            case GGML_OP_SPARSE_ATTN: {
+                if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_1 &&
+                        src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED &&
+                        src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED &&
+                        src_ss[3].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+                    split_state = src_ss[0];
+                } else {
+                    split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+                }
+            } break;
             case GGML_OP_NORM:
             case GGML_OP_RMS_NORM:
             case GGML_OP_RMS_NORM_BACK:

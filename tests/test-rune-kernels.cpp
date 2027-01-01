@@ -933,6 +933,93 @@ static int test_mxfp4_moe_grouped(ggml_backend_t gpu, ggml_backend_t cpu) {
     return 0;
 }
 
+static int test_sparse_attn(ggml_backend_t gpu, ggml_backend_t cpu) {
+    printf("  [test] GGML_OP_SPARSE_ATTN (D=512/576, split, hg2, multi-stream, all-masked)...\n");
+    ggml_backend_dev_t gpu_dev = ggml_backend_get_device(gpu);
+    ggml_backend_buffer_type_t gpu_buft = ggml_backend_dev_buffer_type(gpu_dev);
+    ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
+
+    struct Case {
+        int D, DV, n_head, n_q, n_ns, n_kv, n_sel;
+        bool all_masked_q0;
+    };
+    const Case cases[] = {
+        { 512, 512, 64,  1, 1, 512, 256, false }, // decode split path (n_split > 1)
+        { 512, 512, 64, 64, 1, 256, 130, false }, // prefill hg2 path (n_split == 1), odd n_sel
+        { 512, 512, 16,  1, 1, 128, 4160, false }, // n_split > 64 (exercises combine non-smem fallback / high split)
+        { 576, 512, 64,  2, 2, 300, 192, false }, // GLM-5.3 D=576/DV=512, multi-stream n_ns=2, split
+        { 576, 512, 16,  2, 1, 128,  64, true  }, // all-masked query 0 (must produce finite 0)
+    };
+
+    std::mt19937 rng(20260715);
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+
+    for (const auto & tc : cases) {
+        const int n_tok = tc.n_q * tc.n_ns;
+        std::vector<float> h_q((size_t) tc.D * tc.n_head * n_tok);
+        for (float & v : h_q) v = nd(rng);
+
+        std::vector<float> h_k_f32((size_t) tc.D * tc.n_kv * tc.n_ns);
+        for (float & v : h_k_f32) v = nd(rng);
+        std::vector<ggml_fp16_t> h_k(h_k_f32.size());
+        ggml_fp32_to_fp16_row(h_k_f32.data(), h_k.data(), (int64_t) h_k_f32.size());
+
+        std::vector<int32_t> h_idx((size_t) tc.n_sel * n_tok);
+        std::vector<float>   h_mask((size_t) tc.n_sel * n_tok);
+        for (int tok = 0; tok < n_tok; ++tok) {
+            for (int j = 0; j < tc.n_sel; ++j) {
+                bool masked = (tc.all_masked_q0 && tok == 0) || ((j % 11) == 0 && j > 0);
+                // Exercise sentinel idx == n_kv on masked slots (matches glm5-next dead pool/tail slots)
+                h_idx[(size_t) tok * tc.n_sel + j] = (masked && (j % 2 == 0)) ? tc.n_kv : ((tok * 17 + j * 3) % tc.n_kv);
+                h_mask[(size_t) tok * tc.n_sel + j] = masked ? -INFINITY : 0.0f;
+            }
+        }
+        const float scale = 1.0f / std::sqrt((float) tc.D);
+
+        auto run_on = [&](ggml_backend_t backend, ggml_backend_buffer_type_t buft, std::vector<float> & out) {
+            ggml_init_params p = { 32u * 1024u * 1024u, nullptr, true };
+            ggml_context * ctx = ggml_init(p);
+            ggml_tensor * q    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, tc.D, tc.n_head, tc.n_q, tc.n_ns);
+            ggml_tensor * k    = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, tc.D, 1, tc.n_kv, tc.n_ns);
+            ggml_tensor * idx  = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, tc.n_sel, tc.n_q, tc.n_ns);
+            ggml_tensor * mask = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, tc.n_sel, tc.n_q, tc.n_ns);
+            ggml_tensor * dst  = ggml_sparse_attn(ctx, q, k, idx, mask, tc.DV, scale);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+            ggml_backend_tensor_set(q,    h_q.data(),    0, h_q.size() * sizeof(float));
+            ggml_backend_tensor_set(k,    h_k.data(),    0, h_k.size() * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(idx,  h_idx.data(),  0, h_idx.size() * sizeof(int32_t));
+            ggml_backend_tensor_set(mask, h_mask.data(), 0, h_mask.size() * sizeof(float));
+
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, dst);
+            CHECK(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+            ggml_backend_synchronize(backend);
+
+            out.resize((size_t) tc.DV * tc.n_head * n_tok);
+            ggml_backend_tensor_get(dst, out.data(), 0, out.size() * sizeof(float));
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return 0;
+        };
+
+        std::vector<float> ref_out, gpu_out;
+        CHECK(run_on(cpu, cpu_buft, ref_out) == 0);
+        CHECK(run_on(gpu, gpu_buft, gpu_out) == 0);
+
+        for (size_t i = 0; i < ref_out.size(); ++i) {
+            CHECK(std::isfinite(gpu_out[i]));
+            const float diff = fabsf(gpu_out[i] - ref_out[i]);
+            const float tol  = 2e-3f + 2e-3f * fabsf(ref_out[i]);
+            if (diff > tol) {
+                fprintf(stderr, "SPARSE_ATTN mismatch D=%d n_head=%d n_q=%d n_ns=%d n_sel=%d idx=%zu: gpu=%g ref=%g diff=%g\n",
+                    tc.D, tc.n_head, tc.n_q, tc.n_ns, tc.n_sel, i, gpu_out[i], ref_out[i], diff);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 int main() {
     ggml_backend_load_all();
     ggml_backend_t cpu = ggml_backend_cpu_init();
@@ -943,7 +1030,7 @@ int main() {
         ggml_backend_free(cpu);
         return 0;
     }
-    printf("Running NemoChonk rune kernel regression gate on %s...\n", ggml_backend_name(gpu));
+    printf("Running unified rune kernel regression gate on %s...\n", ggml_backend_name(gpu));
     CHECK(test_mtp_and_dspark_shortlist(gpu, cpu) == 0);
     CHECK(test_dsv4_hc_broadcast(gpu, cpu) == 0);
     CHECK(test_argsort_wide(gpu) == 0);
@@ -951,7 +1038,8 @@ int main() {
     CHECK(test_nonsquare_gdn_and_li_nh8(gpu, cpu) == 0);
     CHECK(test_mtp_hadamard_shortlist(gpu, cpu) == 0);
     CHECK(test_mxfp4_moe_grouped(gpu, cpu) == 0);
-    printf("test-rune-kernels (NemoChonk): ALL PASS\n");
+    CHECK(test_sparse_attn(gpu, cpu) == 0);
+    printf("test-rune-kernels (unified): ALL PASS\n");
     ggml_backend_free(gpu);
     ggml_backend_free(cpu);
     return 0;

@@ -963,7 +963,13 @@ struct mtmd_model_loader {
                         hparams.n_merge = 2;
                         hparams.image_resize_algo = RESIZE_ALGO_BICUBIC;
                         get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
-                        get_f32(KEY_SWIGLU_CLAMP, hparams.swiglu_clamp, true);
+                        if (gguf_find_key(ctx_gguf.get(), KEY_SWIGLU_CLAMP) >= 0) {
+                            get_f32(KEY_SWIGLU_CLAMP, hparams.swiglu_clamp, true);
+                        } else if (gguf_find_key(ctx_gguf.get(), "clip.vision.swiglu_limit") >= 0) {
+                            get_f32("clip.vision.swiglu_limit", hparams.swiglu_clamp, true);
+                        } else {
+                            get_f32(KEY_SWIGLU_CLAMP, hparams.swiglu_clamp, true);
+                        }
                         get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels);
                         get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels);
                         hparams.set_limit_image_tokens();

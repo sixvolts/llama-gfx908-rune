@@ -996,10 +996,11 @@ enum llm_tensor_layer {
 };
 
 struct LLM_KV {
-    LLM_KV(llm_arch arch, const char * suffix = nullptr);
+    LLM_KV(llm_arch arch, const char * suffix = nullptr, const char * arch_prefix = nullptr);
 
     llm_arch arch;
     const char * suffix;
+    const char * arch_prefix;
 
     std::string operator()(llm_kv kv) const;
 };
