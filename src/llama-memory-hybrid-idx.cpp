@@ -367,6 +367,7 @@ struct llama_memory_hybrid_idx_context::kpool_state {
     uint32_t n_pool_ub   = 0; // pools of the ubatch's sequences, the only ones the indexer scores
     uint32_t n_new       = 0;
     uint32_t n_new_g     = 1; // graph size of the new pool list, stable across decode steps
+    bool     is_prompt   = false;
 };
 
 namespace {
@@ -658,6 +659,12 @@ void llama_memory_hybrid_idx_context::set_n_kv_min(uint32_t n) {
             ctx_idx->set_n_kv_min(m);
         }
     }
+    if (mem && ctx_idx && mem->get_kpool() > 0) {
+        const uint32_t eff_kv = get_idx()->get_n_kv();
+        const uint32_t n_strm = std::max<uint32_t>(1u, mem->get_mem_idx()->get_n_stream());
+        kpool_min = (n == 0) ? 0u : (uint32_t) std::min<uint64_t>(
+            mem->kpool_n_max(), (uint64_t) (eff_kv / mem->get_kpool()) * n_strm);
+    }
 }
 
 bool llama_memory_hybrid_idx_context::kpool_track() const {
@@ -821,7 +828,8 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     // as the count moves; reserve sizes the list for every pool the cache can hold, so never pad past n_pool_max
     const uint32_t n_pool_max = mem->kpool_n_max();
     const uint32_t bound = ubatch.n_tokens/kpool + ubatch.n_seqs_unq;
-    st.n_new_g = std::max({st.n_new, 1u, std::min({bound, kpool_pad(st.n_pool_real) - 1, n_pool_max})});
+    st.n_new_g   = std::max({st.n_new, 1u, std::min({bound, kpool_pad(st.n_pool_real) - 1, n_pool_max})});
+    st.is_prompt = ubatch.n_seqs_unq > 0 && (ubatch.n_tokens / ubatch.n_seqs_unq) > 32;
 }
 
 const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_context::kpool_cur() const {
@@ -831,7 +839,30 @@ const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_con
 }
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
-    return kpool_pad(kpool_cur().n_pool_ub);
+    const auto & st = kpool_cur();
+    const uint32_t kpool = mem ? mem->get_kpool() : 1u;
+    const uint32_t n_max_pad = mem ? kpool_pad(mem->kpool_n_max()) : UINT32_MAX;
+    const uint32_t need = std::max(st.n_pool_ub, kpool_min);
+    uint32_t step = 64u;
+    if (st.is_prompt || kpool_min > 0) {
+        static const uint32_t kv_pad_pp = [] {
+            const char * e = getenv("LLAMA_KV_PAD_PREFILL");
+            return e ? (uint32_t) std::max(0, atoi(e)) : 0u;
+        }();
+        if (kv_pad_pp > 0 && kpool > 0) {
+            step = std::max<uint32_t>(64u, GGML_PAD(kv_pad_pp / kpool, 64u));
+        }
+    } else {
+        static const uint32_t kv_pad_dec = [] {
+            const char * e = getenv("LLAMA_KV_PAD_DECODE");
+            return e ? (uint32_t) std::max(0, atoi(e)) : 0u;
+        }();
+        if (kv_pad_dec > 0 && kpool > 0) {
+            step = std::max<uint32_t>(64u, GGML_PAD(kv_pad_dec / kpool, 64u));
+        }
+    }
+    const uint32_t padded = std::max<uint32_t>(64u, GGML_PAD(need + 1, step));
+    return std::min(padded, n_max_pad);
 }
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
@@ -861,7 +892,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     const bool by_order = mem->get_kpool_by_order();
 
-    GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub));
+    GGML_ASSERT(n_pool == get_n_kpool());
     GGML_ASSERT(st.is_new.size() == st.n_pool_real);
     GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);

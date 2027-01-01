@@ -832,6 +832,23 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             GGML_ABORT("fatal error");
         }
     } else if (n_embd == 128 && n_head == 32) {
+#if defined(GGML_USE_HIP)
+        if (GGML_CUDA_CC_IS_CDNA(cc) && amd_mfma_available(cc) && n_batch >= 64 && lightning_indexer_use_mfma_f32()) {
+            constexpr int P = 2;
+            dim3 block(256, 1, 1);
+            dim3 grid((n_kv + P*li_mfma::BP - 1) / (P*li_mfma::BP), (n_batch + 4*li_mfma::BQ - 1) / (4*li_mfma::BQ), n_stream);
+            LIGHTNING_INDEXER_MFMA_CASE(32, P, k, GGML_TYPE_Q8_0)
+            LIGHTNING_INDEXER_MFMA_CASE(32, P, k, GGML_TYPE_F16)
+            LIGHTNING_INDEXER_MFMA_CASE(32, P, k, GGML_TYPE_BF16)
+            LIGHTNING_INDEXER_MFMA_CASE(32, P, k, GGML_TYPE_F32)
+            LIGHTNING_INDEXER_MFMA_CASE(32, P, k, GGML_TYPE_Q4_0)
+            LIGHTNING_INDEXER_MFMA_CASE(32, P, k, GGML_TYPE_Q4_1)
+            LIGHTNING_INDEXER_MFMA_CASE(32, P, k, GGML_TYPE_Q5_0)
+            LIGHTNING_INDEXER_MFMA_CASE(32, P, k, GGML_TYPE_Q5_1)
+            LIGHTNING_INDEXER_MFMA_CASE(32, P, k, GGML_TYPE_F8_E4M3)
+            GGML_ABORT("fatal error");
+        }
+#endif // defined(GGML_USE_HIP)
         if ((turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) && k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16) {
             constexpr int K_VECS_PER_BLOCK = 32;
             constexpr int WARPS_PER_BLOCK  = 4;

@@ -609,13 +609,18 @@ llama_context::llama_context(
 
         // TODO: move these checks to ggml_backend_sched
         // enabling pipeline parallelism in the scheduler increases memory usage, so it is only done when necessary
+        static const bool force_pp = getenv("LLAMA_PIPELINE_PARALLEL") && atoi(getenv("LLAMA_PIPELINE_PARALLEL")) == 1;
         bool pipeline_parallel =
             model.n_devices() > 1 &&
             model.n_gpu_layers() > model.hparams.n_layer_all &&
             model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
             cparams.offload_kqv &&
-            !model.has_tensor_overrides() &&
+            (!model.has_tensor_overrides() || force_pp) &&
             cparams.moe_cache_size == 0; // not supported by the MoE cache
+
+        if (pipeline_parallel && force_pp && model.has_tensor_overrides()) {
+            LLAMA_LOG_WARN("%s: LLAMA_PIPELINE_PARALLEL=1 forcing pipeline parallelism despite tensor overrides\n", __func__);
+        }
 
         // pipeline parallelism requires support for async compute and events in all devices
         if (pipeline_parallel) {
@@ -2648,9 +2653,11 @@ bool llama_context::decode_lane_swap(uint32_t lane) {
             r.reset(new llm_graph_result(decode_lane_nodes));
         }
         l.res_active = nullptr;
+        // Decode lanes run single-stream / small decode graphs with captured HIP graphs: n_copies = 1 avoids
+        // 4x copy rotation, HIP graph key churn, and 4x split-input VRAM overhead.
         l.sched.reset(ggml_backend_sched_new(
             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
-            decode_lane_nodes, cparams.pipeline_parallel, cparams.op_offload));
+            decode_lane_nodes, /*parallel=*/ false, cparams.op_offload));
         if (!l.sched) {
             for (auto & r : l.res) {
                 r.reset();
@@ -2744,6 +2751,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
+
+        // Rotate pipeline copy on reused prompt graphs so multi-stage GPUs stay overlapped (otherwise cur_copy
+        // only advances in alloc_graph and effective pipeline depth collapses to 1). Decode graphs keep copy 0.
+        if (ggml_backend_sched_get_n_copies(sched.get()) > 1) {
+            static const int rotate_min = getenv("LLAMA_PP_ROTATE_MIN") ? atoi(getenv("LLAMA_PP_ROTATE_MIN")) : 64;
+            if (rotate_min > 0 && (int) ubatch.n_tokens >= rotate_min) {
+                ggml_backend_sched_rotate_copy(sched.get());
+            }
+        }
 
         n_reused++;
     } else {

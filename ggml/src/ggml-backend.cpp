@@ -1188,6 +1188,11 @@ static bool ggml_is_view_op(enum ggml_op op) {
 #define GGML_SCHED_MAX_COPIES 4
 #endif
 
+// runtime override cap for GGML_SCHED_COPIES (2..GGML_SCHED_COPIES_CAP) without recompiling ggml
+#ifndef GGML_SCHED_COPIES_CAP
+#define GGML_SCHED_COPIES_CAP (GGML_SCHED_MAX_COPIES > 16 ? GGML_SCHED_MAX_COPIES : 16)
+#endif
+
 struct ggml_backend_sched_split_input {
     struct ggml_tensor * tensor;
     struct ggml_tensor * copy; // copy of tensor when n_copies == 1, a host weight can have a copy in each split
@@ -1241,7 +1246,14 @@ struct ggml_backend_sched {
     int cur_copy;
     int next_copy;
     int64_t n_reserves;
-    ggml_backend_event_t events[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_MAX_COPIES];
+    ggml_backend_event_t events[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_COPIES_CAP];
+    struct ggml_sched_rot_patch { struct ggml_tensor * node; int j; size_t id; int backend_id; } * rot_patches;
+    int        n_rot_patches;
+    int        rot_patches_capacity;
+    bool       rot_valid;
+    uint64_t * rot_uids; // [n_splits][n_copies]
+    int        rot_uids_capacity;
+    bool       rot_wait_pending;
     struct ggml_tensor ** graph_inputs;
     int n_graph_inputs;
     int graph_inputs_capacity;
@@ -2390,6 +2402,20 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
 
+    static const bool rotate_wait = !(getenv("GGML_SCHED_ROTATE_WAIT") && atoi(getenv("GGML_SCHED_ROTATE_WAIT")) == 0);
+    if (sched->rot_wait_pending) {
+        sched->rot_wait_pending = false;
+        if (rotate_wait) {
+            for (int b = 0; b < sched->n_backends; b++) {
+                if (sched->events[b][sched->cur_copy] != NULL) {
+                    ggml_backend_event_synchronize(sched->events[b][sched->cur_copy]);
+                } else {
+                    ggml_backend_synchronize(sched->backends[b]);
+                }
+            }
+        }
+    }
+
     int prev_backend_id = -1;
 
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
@@ -2572,7 +2598,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
     if (parallel) {
         const char * env_copies = getenv("GGML_SCHED_COPIES");
         int n_copies = env_copies ? atoi(env_copies) : GGML_SCHED_MAX_COPIES;
-        sched->n_copies = std::max(1, std::min(GGML_SCHED_MAX_COPIES, n_copies));
+        sched->n_copies = std::max(1, std::min((int) GGML_SCHED_COPIES_CAP, n_copies));
     } else {
         sched->n_copies = 1;
     }
@@ -2598,7 +2624,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
         ggml_backend_dev_get_props(ggml_backend_get_device(backends[b]), &props);
         sched->fast_async_host_input[b] = props.caps.fast_async_host_input && backends[b]->iface.set_tensor_async != NULL && !ggml_backend_is_meta(backends[b]);
 
-        if (sched->n_copies > 1) {
+        if (sched->n_copies > 1 || sched->n_backends > 1) {
             for (int c = 0; c < sched->n_copies; c++) {
                 sched->events[b][c] = ggml_backend_event_new(backends[b]->device);
             }
@@ -2629,6 +2655,8 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     for (int i = 0; i < sched->splits_capacity; i++) {
         free(sched->splits[i].inputs);
     }
+    free(sched->rot_patches);
+    free(sched->rot_uids);
     free(sched->splits);
     free(sched->graph_inputs);
     free(sched->hv_tensor_backend_ids);
@@ -2654,6 +2682,8 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
         memset(sched->hv_tensor_requires_copy, 0, sched->hash_set.size * sizeof(sched->hv_tensor_requires_copy[0]));
         sched->is_reset = true;
     }
+    sched->rot_valid = false;
+    sched->rot_wait_pending = false;
     sched->is_alloc = false;
 }
 
@@ -2724,6 +2754,8 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
     sched->cur_copy = sched->next_copy;
     sched->next_copy = (sched->next_copy + 1) % sched->n_copies;
+    sched->rot_valid = false;
+    sched->rot_wait_pending = false;
 
     ggml_backend_sched_split_graph(sched, graph);
 
@@ -2801,6 +2833,78 @@ int ggml_backend_sched_get_n_copies(ggml_backend_sched_t sched) {
 int64_t ggml_backend_sched_get_n_reserves(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     return sched->n_reserves;
+}
+
+void ggml_backend_sched_rotate_copy(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    if (sched->n_copies <= 1 || !sched->is_alloc) {
+        return;
+    }
+    if (!sched->rot_valid) {
+        std::unordered_map<const ggml_tensor *, std::pair<size_t, int>> copies;
+        for (int i = 0; i < sched->n_splits; i++) {
+            const struct ggml_backend_sched_split * split = &sched->splits[i];
+            for (int k = 0; k < split->n_inputs; k++) {
+                if (split->inputs[k].is_split_copy) {
+                    continue;
+                }
+                const size_t id = hash_id(split->inputs[k].tensor);
+                for (int c = 0; c < sched->n_copies; c++) {
+                    const ggml_tensor * t = tensor_id_copy(id, split->backend_id, c);
+                    if (t) {
+                        copies[t] = { id, split->backend_id };
+                    }
+                }
+            }
+        }
+        sched->n_rot_patches = 0;
+        for (int i = 0; i < sched->graph.n_nodes; i++) {
+            struct ggml_tensor * node = sched->graph.nodes[i];
+            for (int j = 0; j < GGML_MAX_SRC; j++) {
+                if (node->src[j] == NULL) {
+                    continue;
+                }
+                auto it = copies.find(node->src[j]);
+                if (it == copies.end()) {
+                    continue;
+                }
+                if (sched->n_rot_patches >= sched->rot_patches_capacity) {
+                    sched->rot_patches_capacity = std::max(256, 2*sched->rot_patches_capacity);
+                    sched->rot_patches = (struct ggml_backend_sched::ggml_sched_rot_patch *) realloc(sched->rot_patches,
+                        sched->rot_patches_capacity * sizeof(sched->rot_patches[0]));
+                    GGML_ASSERT(sched->rot_patches != NULL);
+                }
+                sched->rot_patches[sched->n_rot_patches++] = { node, j, it->second.first, it->second.second };
+            }
+        }
+        const int n_uids = sched->n_splits * sched->n_copies;
+        if (n_uids > sched->rot_uids_capacity) {
+            sched->rot_uids_capacity = n_uids;
+            sched->rot_uids = (uint64_t *) realloc(sched->rot_uids, n_uids * sizeof(uint64_t));
+            GGML_ASSERT(sched->rot_uids != NULL);
+        }
+        memset(sched->rot_uids, 0, n_uids * sizeof(uint64_t));
+        for (int i = 0; i < sched->n_splits; i++) {
+            sched->rot_uids[i*sched->n_copies + sched->cur_copy] = sched->splits[i].graph.uid;
+        }
+        sched->rot_valid = true;
+    }
+
+    sched->cur_copy  = sched->next_copy;
+    sched->next_copy = (sched->next_copy + 1) % sched->n_copies;
+    sched->rot_wait_pending = true;
+
+    for (int p = 0; p < sched->n_rot_patches; p++) {
+        const auto & rp = sched->rot_patches[p];
+        rp.node->src[rp.j] = tensor_id_copy(rp.id, rp.backend_id, sched->cur_copy);
+    }
+    for (int i = 0; i < sched->n_splits; i++) {
+        uint64_t & uid = sched->rot_uids[i*sched->n_copies + sched->cur_copy];
+        if (uid == 0) {
+            uid = ggml_graph_next_uid();
+        }
+        sched->splits[i].graph.uid = uid;
+    }
 }
 
 int ggml_backend_sched_get_n_backends(ggml_backend_sched_t sched) {

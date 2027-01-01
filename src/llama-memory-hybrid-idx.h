@@ -250,6 +250,9 @@ private:
     // The ubatch kpool_st was built for, guards against reads before apply.
     size_t i_kpool = SIZE_MAX;
 
+    // Minimum pool count forced by set_n_kv_min (e.g. LLAMA_PP_RESERVE_FULL pre-reserve).
+    uint32_t kpool_min = 0;
+
     // Whether this context tracks k-pool states.
     bool kpool_track() const;
 

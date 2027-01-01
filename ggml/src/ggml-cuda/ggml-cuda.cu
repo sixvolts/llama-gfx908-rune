@@ -2924,13 +2924,21 @@ struct ggml_cuda_stage_slot {
 
 struct ggml_cuda_stage_ring {
     static constexpr int    N_SMALL      = 24;
-    static constexpr int    N_LARGE      = 5;
+    static constexpr int    MAX_LARGE    = 16;
     static constexpr size_t SMALL_THRESH = 512 << 10; // 512 KiB (covers 4-row 3-stream decode crossings = 270 KiB)
     std::mutex           mtx;
     ggml_cuda_stage_slot small_slots[N_SMALL];
-    ggml_cuda_stage_slot large_slots[N_LARGE];
-    int next_small = 0;
-    int next_large = 0;
+    ggml_cuda_stage_slot large_slots[MAX_LARGE];
+    uint32_t next_small = 0;
+    uint32_t next_large = 0;
+
+    static int n_large() {
+        static const int n = [] {
+            const char * e = getenv("GGML_CUDA_STAGE_RING");
+            return e ? std::max(1, std::min(MAX_LARGE, atoi(e))) : 5;
+        }();
+        return n;
+    }
 };
 
 // Host-memory transfers by kernels instead of SDMA (ported from GLM-5.3 rune builds 12 & 20):
@@ -3099,9 +3107,10 @@ static bool ggml_cuda_cpy_host_staged(
     ggml_cuda_stage_ring & r = rings[ctx_src->device][ctx_dst->device];
     std::lock_guard<std::mutex> lock(r.mtx);
     const bool is_small = (nbytes <= ggml_cuda_stage_ring::SMALL_THRESH);
+    const int n_large = ggml_cuda_stage_ring::n_large();
     ggml_cuda_stage_slot & s = is_small
         ? r.small_slots[r.next_small++ % ggml_cuda_stage_ring::N_SMALL]
-        : r.large_slots[r.next_large++ % ggml_cuda_stage_ring::N_LARGE];
+        : r.large_slots[r.next_large++ % n_large];
 
     if (s.used) {
         CUDA_CHECK(cudaEventSynchronize(s.h2d_done));
@@ -3123,7 +3132,7 @@ static bool ggml_cuda_cpy_host_staged(
         const size_t min_cap = is_small ? (ggml_cuda_stage_ring::SMALL_THRESH + GGML_CUDA_RING_TRAILER) : min_large_bytes;
         const size_t new_cap = std::max(min_cap, grow_mode != 0 ? std::max(slot_bytes, s.size + s.size / 2) : slot_bytes);
         ggml_cuda_stage_slot * slots_arr = is_small ? r.small_slots : r.large_slots;
-        const int n_arr = is_small ? ggml_cuda_stage_ring::N_SMALL : ggml_cuda_stage_ring::N_LARGE;
+        const int n_arr = is_small ? ggml_cuda_stage_ring::N_SMALL : n_large;
         for (int j = 0; j < n_arr; ++j) {
             ggml_cuda_stage_slot & sj = slots_arr[j];
             if (&sj != &s && !(grow_mode == 2 && sj.buf != nullptr && sj.size < new_cap)) {
@@ -3217,9 +3226,10 @@ static bool ggml_cuda_host_to_dev_staged(
     ggml_cuda_stage_ring & r = rings[ctx_dst->device];
     std::lock_guard<std::mutex> lock(r.mtx);
     const bool is_small = (nbytes <= ggml_cuda_stage_ring::SMALL_THRESH);
+    const int n_large = ggml_cuda_stage_ring::n_large();
     ggml_cuda_stage_slot & s = is_small
         ? r.small_slots[r.next_small++ % ggml_cuda_stage_ring::N_SMALL]
-        : r.large_slots[r.next_large++ % ggml_cuda_stage_ring::N_LARGE];
+        : r.large_slots[r.next_large++ % n_large];
 
     if (s.used) {
         CUDA_CHECK(cudaEventSynchronize(s.h2d_done));
