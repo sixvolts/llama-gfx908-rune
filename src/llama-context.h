@@ -475,6 +475,7 @@ private:
 
     bool decode_lane_swap(uint32_t lane); // swap lane <-> sched/gf_res_prev; creates the lane on first use
     void decode_lanes_reset_graphs();     // no lane may reuse its graph (memory module changed)
+    void invalidate_prev_graphs();        // drop cached host graph results without destroying lanes/buffers
 
     // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context
     llama_context * ctx_parent = nullptr;
@@ -487,7 +488,10 @@ private:
 
     sched_params sched_params_cur;
 
-    bool sched_need_reserve = true;
+    bool     sched_need_reserve                = true;
+    bool     sched_reserved_with_samplers      = false;
+    bool     sched_reserved_with_full_sampling = false;
+    uint32_t sched_reserved_max_sampler_nodes  = 0;
 
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved

@@ -26,7 +26,10 @@
 #include "base64.hpp"
 
 #include <algorithm>
+#include <cerrno>
+#include <climits>
 #include <cstddef>
+#include <cstdlib>
 #include <cinttypes>
 #include <deque>
 #include <exception>
@@ -4554,8 +4557,65 @@ private:
             }
         });
 
-        // generate the actual drafts (if any)
+        // Optional concurrency-adaptive draft length cap (LLAMA_SPEC_NMAX_BY_GEN="4:2" or "4:2,6:1"):
+        // shrinks per-slot draft depth at high concurrency to cut verify MoE/AllReduce amplification and draft steps.
         if (!drafting.empty()) {
+            static const std::vector<std::pair<size_t, int>> nmax_by_gen = []() {
+                std::vector<std::pair<size_t, int>> out;
+                const char * e = getenv("LLAMA_SPEC_NMAX_BY_GEN");
+                if (!e || !*e) {
+                    return out;
+                }
+                const char * p = e;
+                while (*p) {
+                    while (*p == ' ' || *p == ',') {
+                        ++p;
+                    }
+                    if (!*p) {
+                        break;
+                    }
+                    errno = 0;
+                    char * end1 = nullptr;
+                    long min_gen = std::strtol(p, &end1, 10);
+                    if (errno != 0 || end1 == p || *end1 != ':') {
+                        while (*p && *p != ',') {
+                            ++p;
+                        }
+                        continue;
+                    }
+                    errno = 0;
+                    char * end2 = nullptr;
+                    long cap = std::strtol(end1 + 1, &end2, 10);
+                    const bool end_ok = (*end2 == '\0' || *end2 == ',' || *end2 == ' ');
+                    if (errno == 0 && end2 > end1 + 1 && end_ok &&
+                            min_gen >= 1 && cap >= 1 && cap <= INT_MAX) {
+                        out.emplace_back((size_t) min_gen, (int) cap);
+                    }
+                    p = end2;
+                    while (*p && *p != ',') {
+                        ++p;
+                    }
+                }
+                std::stable_sort(out.begin(), out.end(), [](const auto & a, const auto & b) {
+                    return a.first < b.first;
+                });
+                return out;
+            }();
+            if (!nmax_by_gen.empty()) {
+                int cap = 0;
+                const size_t n_gen = generating.size();
+                for (const auto & [min_gen, c] : nmax_by_gen) {
+                    if (n_gen >= min_gen) {
+                        cap = c;
+                    }
+                }
+                if (cap > 0) {
+                    for (server_slot * slot : drafting) {
+                        auto & dp = common_speculative_get_draft_params(spec.get(), slot->id);
+                        dp.n_max = (dp.n_max > 0) ? std::min(dp.n_max, cap) : cap;
+                    }
+                }
+            }
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
             });
@@ -4677,7 +4737,22 @@ private:
                     return; // batch is full, skip remaining slots
                 }
                 if (prompt_sjf > 0.0 && prompt_done_in_batch) {
-                    return;
+                    // Co-batch additional short text prompts whose entire remaining prefill fits inside one ubatch,
+                    // avoiding 1-prompt-per-iteration serialization on concurrent short bursts while still preventing
+                    // multi-ubatch long prefills or multimodal encodes from delaying already-finished short prompts.
+                    if (!slot.is_processing() || !slot.task ||
+                            (slot.state != SLOT_STATE_PROCESSING_PROMPT && slot.state != SLOT_STATE_STARTED)) {
+                        return;
+                    }
+                    if (slot.task->tokens.n_media() > 0) {
+                        return;
+                    }
+                    const size_t done = (slot.state == SLOT_STATE_PROCESSING_PROMPT) ? (size_t) slot.prompt.n_tokens() : 0;
+                    const size_t rem  = slot.task->n_tokens() > done ? (slot.task->n_tokens() - done) : 1;
+                    const size_t short_cap = (size_t) std::min(n_ubatch, n_batch_prompt);
+                    if ((size_t) batch.size() + rem > short_cap) {
+                        return;
+                    }
                 }
 
                 if (!slot.is_processing() || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {

@@ -1153,6 +1153,17 @@ void llama_context::sched_reserve() {
         }
     }
 
+    sched_reserved_with_samplers      = !sampling.samplers.empty();
+    sched_reserved_with_full_sampling = false;
+    sched_reserved_max_sampler_nodes  = 0;
+    for (const auto & [seq_id, sampler] : sampling.samplers) {
+        sched_reserved_max_sampler_nodes = std::max(sched_reserved_max_sampler_nodes, llama_sampler_backend_n_nodes(sampler));
+        const int32_t pure_k = llama_sampler_get_pure_top_k(sampler);
+        if (!mtp_sign_table || pure_k <= 0 || pure_k > 64) {
+            sched_reserved_with_full_sampling = true;
+        }
+    }
+
     for (size_t i = 0; i < backend_ptrs.size(); ++i) {
         ggml_backend_t             backend = backend_ptrs[i];
         ggml_backend_buffer_type_t buft    = backend_buft[i];
@@ -2494,10 +2505,12 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
             LLAMA_LOG_WARN("%s: backend sampling not supported for this Meta output layout; using CPU\n", __func__);
             warned = true;
         }
-        if (sampling.samplers.count(seq_id) > 0) {
-            sched_need_reserve = true;
+        if (sampling.samplers.erase(seq_id) > 0) {
+            invalidate_prev_graphs();
+            if (moe_cache || sched_child || !ctx_children.empty()) {
+                sched_need_reserve = true;
+            }
         }
-        sampling.samplers.erase(seq_id);
         return false;
     }
 
@@ -2513,16 +2526,31 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
         sampler->iface->backend_init(sampler, buft, cparams.n_outputs_max_per_seq);
 
         if (is_meta_out && !llama_sampler_backend_has_active(sampler)) {
-            if (sampling.samplers.count(seq_id) > 0) {
-                sched_need_reserve = true;
+            if (sampling.samplers.erase(seq_id) > 0) {
+                invalidate_prev_graphs();
+                if (moe_cache || sched_child || !ctx_children.empty()) {
+                    sched_need_reserve = true;
+                }
             }
-            sampling.samplers.erase(seq_id);
             return false;
         }
 
-        sampling.samplers[seq_id] = sampler;
+        const uint32_t n_nodes = llama_sampler_backend_n_nodes(sampler);
+        const int32_t  pure_k  = llama_sampler_get_pure_top_k(sampler);
+        const bool     is_full = (!mtp_sign_table || pure_k <= 0 || pure_k > 64);
 
-        sched_need_reserve = true;
+        sampling.samplers[seq_id] = sampler;
+        invalidate_prev_graphs();
+
+        // Only force a full sched_reserve() (which drains GPUs and clears decode_lanes) when the reserved
+        // scheduler has not yet sized buffers/nodes for this sampler class or node count.
+        if (!sched || moe_cache || sched_child || !ctx_children.empty() ||
+            !sched_reserved_with_samplers ||
+            (is_full && !sched_reserved_with_full_sampling) ||
+            n_nodes > sched_reserved_max_sampler_nodes ||
+            graph_max_nodes() > sched_params_cur.max_nodes) {
+            sched_need_reserve = true;
+        }
 
         return true;
     }
@@ -2530,18 +2558,22 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     if (sampler && !can_offload) {
         LLAMA_LOG_WARN("%s: sampler '%s' for seq_id = %d, cannot be offloaded to the backend\n", __func__, llama_sampler_name(sampler), seq_id);
 
-        if (sampling.samplers.count(seq_id) > 0) {
-            sched_need_reserve = true;
+        if (sampling.samplers.erase(seq_id) > 0) {
+            invalidate_prev_graphs();
+            if (moe_cache || sched_child || !ctx_children.empty()) {
+                sched_need_reserve = true;
+            }
         }
-
-        sampling.samplers.erase(seq_id);
 
         return false;
     }
 
-    sampling.samplers.erase(seq_id);
-
-    sched_need_reserve = true;
+    if (sampling.samplers.erase(seq_id) > 0) {
+        invalidate_prev_graphs();
+        if (moe_cache || sched_child || !ctx_children.empty()) {
+            sched_need_reserve = true;
+        }
+    }
 
     return true;
 }
@@ -2646,6 +2678,27 @@ void llama_context::decode_lanes_reset_graphs() {
         if (l.sched) {
             ggml_backend_sched_reset(l.sched.get());
         }
+    }
+}
+
+void llama_context::invalidate_prev_graphs() {
+    gf_res_prev_active = nullptr;
+    gf_res_prev_active_no_out = nullptr;
+    if (gf_res_reserve) {
+        gf_res_reserve->reset();
+    }
+    for (auto & res : gf_res_prev) {
+        if (res) {
+            res->reset();
+        }
+    }
+    for (auto & l : decode_lanes) {
+        for (auto & r : l.res) {
+            if (r) {
+                r->reset();
+            }
+        }
+        l.res_active = nullptr;
     }
 }
 
@@ -4002,9 +4055,16 @@ uint32_t llama_context::graph_max_nodes() const {
     }
 
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
+    // pre-size for all n_seq_max slots once any sampler is attached so adding slots 2..N avoids sched_reserve()
+    uint32_t sum_sampler_nodes = 0;
+    uint32_t max_sampler_nodes = 0;
     for (const auto & [seq_id, sampler] : sampling.samplers) {
-        res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
+        const uint32_t n = llama_sampler_backend_n_nodes(sampler);
+        sum_sampler_nodes += n;
+        max_sampler_nodes  = std::max(max_sampler_nodes, n);
     }
+    const uint32_t eff_sampler_nodes = std::max(sum_sampler_nodes, max_sampler_nodes * cparams.n_seq_max);
+    res += eff_sampler_nodes * cparams.n_outputs_max_per_seq;
 
     if (cparams.training) {
         res *= 4;
